@@ -44,6 +44,7 @@ type BaseNodeMap = {
 	parameterExpansion: {
 		name: NodeMap['literal'];
 		braced: boolean;
+		indirect?: true;
 		operator: ParameterOperator;
 		operand?: WordNode;
 		children: (NodeMap['literal'] | WordNode)[];
@@ -221,7 +222,7 @@ export enum IrSeparator {
 export type IrWordPart =
 	| [kind: IrKind.Literal | IrKind.Escape | IrKind.Pattern, value: string]
 	| [kind: IrKind.Quoted, quote: NodeMap['quoted']['quote'], children: IrWordPart[]]
-	| [kind: IrKind.ParameterExpansion, name: string, operator: ParameterOperator, operand: IrWordNode | null]
+	| [kind: IrKind.ParameterExpansion, name: string, operator: ParameterOperator, operand: IrWordNode | null, indirect?: true]
 	| [kind: IrKind.CommandSubstitution, backticks: boolean, body: IrListNode | null]
 	| [kind: IrKind.ArithmeticExpansion, body: IrWordNode]
 	| [kind: IrKind.ProcessSubstitution, operator: '<' | '>', body: IrListNode | null];
@@ -502,12 +503,15 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		const start = index++;
 		const braced = source[index] === '{';
 		if (braced) index++;
+		const indirect = braced && source[index] === '!' && isNameStart(source.charAt(index + 1));
 		let operator: ParameterOperator = '';
-		if (braced && lengthParameter()) {
+		if (indirect) index++;
+		else if (braced && lengthParameter()) {
 			operator = '#';
 			index++;
 		}
-		const name = parameterName(braced);
+		// Indirection here supports identifiers, not array references.
+		const name = parameterName(braced && !indirect);
 		let operand: WordNode | undefined;
 		if (braced) {
 			if (source[index] !== '}') {
@@ -515,6 +519,7 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 				const matched = ([':-', ':=', ':?', ':+', '%%', '##', '-', '=', '?', '+', '%', '#'] as const)
 					.find(op => source.startsWith(op, index));
 				if (!matched) fail('Expected parameter expansion operator');
+				if (indirect && matched !== ':-') fail('Unsupported indirect parameter expansion operator');
 				operator = matched;
 				index += operator.length;
 				operand = word('}', doubleQuoted && !['#', '##', '%', '%%'].includes(operator), false, true);
@@ -522,10 +527,12 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 			if (source[index] !== '}') fail('Unterminated {} expansion');
 			index++;
 		}
-		return {
+		const expansion: NodeMap['parameterExpansion'] = {
 			kind: 'parameterExpansion', ...position(start), name, braced, operator,
 			...(operand ? { operand } : {}), children: operand ? [name, operand] : [name],
 		};
+		if (indirect) expansion.indirect = true;
+		return expansion;
 	}
 	function quoted(): WordPartNode {
 		if (source[index] === '`') return substitution();
@@ -1622,7 +1629,11 @@ function lowerWordPart(node: WordPartNode): IrWordPart {
 		case 'escape': return [IrKind.Escape, node.value];
 		case 'pattern': return [IrKind.Pattern, node.value];
 		case 'quoted': return [IrKind.Quoted, node.quote, node.children.map(lowerWordPart)];
-		case 'parameterExpansion': return [IrKind.ParameterExpansion, node.name.value, node.operator, node.operand ? lowerWord(node.operand, true) : null];
+		case 'parameterExpansion': {
+			const part: IrWordPart = [IrKind.ParameterExpansion, node.name.value, node.operator, node.operand ? lowerWord(node.operand, true) : null];
+			if (node.indirect) part.push(node.indirect);
+			return part;
+		}
 		case 'commandSubstitution': return [IrKind.CommandSubstitution, node.backticks, body(node.body)];
 		case 'arithmeticExpansion': return [IrKind.ArithmeticExpansion, lowerWord(node.body, true)];
 		case 'processSubstitution': return [IrKind.ProcessSubstitution, node.operator, body(node.body)];

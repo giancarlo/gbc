@@ -319,8 +319,68 @@ export default spec('cmd', s => {
 			a.equal(program().compile(source).output, source);
 		});
 
+		it.should('parse named indirection without changing direct expansions', (a: TestApi) => {
+			for (const [expression, name, indirect, fallback] of [
+				['${!key}', 'key', true, undefined],
+				['${!key:-<unset>}', 'key', true, '<unset>'],
+				['${!}', '!', undefined, undefined],
+				['${key:-<unset>}', 'key', undefined, '<unset>'],
+			] as const) {
+				const source = '"' + expression + '"';
+				const { ast, errors, output } = program().compile(source);
+				a.equalValues(errors, [], source);
+				a.equal(output, source);
+				const expansion = findNodeAtIndex(ast, 1);
+				a.assert(expansion?.kind === 'parameterExpansion', source);
+				a.equalValues([expansion.start, expansion.end, expansion.braced], [1, source.length - 1, true]);
+				a.equal(expansion.indirect, indirect);
+				a.equal(expansion.name.value, name);
+				a.equal(source.slice(expansion.name.start, expansion.name.end), name);
+				a.equal(expansion.operator, fallback === undefined ? '' : ':-');
+				a.equal(expansion.operand?.value, fallback);
+				if (expansion.operand)
+					a.equal(source.slice(expansion.operand.start, expansion.operand.end), fallback);
+				const argument = word(source);
+				a.equalValues([argument.literal, argument.value, argument.hasParameterExpansion], [false, undefined, true]);
+			}
+		});
+
+		it.should('retain nested commands in indirect fallback operands', (a: TestApi) => {
+			const source = 'echo first\nprintf "%s" "${!key:-$(printf "%s" "${other}")}"';
+			const parsed = program().parse(source);
+			a.equalValues(parsed.errors, []);
+			const nestedCommand = findNodeAtIndex(parsed.root, source.lastIndexOf('printf'));
+			a.assert(nestedCommand?.kind === 'literal');
+			a.equal(nestedCommand.value, 'printf');
+			const nestedName = findNodeAtIndex(parsed.root, source.indexOf('other'));
+			a.assert(nestedName?.kind === 'literal');
+			a.equal(nestedName.value, 'other');
+			a.equal(nestedName.line, 1);
+		});
+
+		it.should('parse an indirect fallback in a loop after a pipeline', (a: TestApi) => {
+			const source = "rg key config | head -n 3; for key in FIRST SECOND; do printf '%s' \"${!key:-<unset>}\"; done";
+			const parsed = program().parse(source);
+			a.equalValues(parsed.errors, []);
+			const list = parsed.root.children[0];
+			a.assert(list?.kind === 'list');
+			a.equalValues(list.children.map(node => node.kind), ['|', 'for']);
+			const loop = list.children[1];
+			a.assert(loop?.kind === 'for');
+			const command = loop.body.children[0];
+			a.assert(command?.kind === 'command');
+			const argument = command.parts[2];
+			a.assert(argument?.kind === 'word');
+			a.equal(argument.literal, false);
+			a.equal(source.slice(argument.start, argument.end), '"${!key:-<unset>}"');
+		});
+
 		it.should('diagnose invalid parameter expansions without losing prior commands', (a: TestApi) => {
-			for (const expansion of ['${}', '${name:}', '${name!value}', '${#name:-value}']) {
+			for (const expansion of [
+				'${}', '${name:}', '${name!value}', '${#name:-value}',
+				'${!key', '${!key:}', '${!key:-$(pwd &&)}',
+				'${!prefix*}', '${!array[@]}', '${!key:=other}',
+			]) {
 				const parsed = program().parse('echo ok; echo ' + expansion);
 				a.assert(parsed.errors.length > 0, expansion);
 				a.assert(compiler(parsed.root).startsWith('echo ok'), expansion);
@@ -466,6 +526,18 @@ export default spec('cmd', s => {
 			]]]);
 			a.equal(word('$(echo "$HOME")').hasParameterExpansion, false);
 			a.equalValues(program().ir(program().parse('').root), [2]);
+		});
+
+		it.should('retain parameter indirection and its fallback in IR', a => {
+			const cmd = program();
+			const source = '${!key:-fallback}';
+			const parsed = cmd.parse(source);
+			a.equalValues(parsed.errors, []);
+			a.equalValues(cmd.ir(parsed.root), [2, [IrKind.List, [], [IrKind.Command,
+				[IrKind.Word, source, IrWordFlags.ParameterExpansion, [[IrKind.ParameterExpansion, 'key', ':-',
+					[IrKind.Word, 'fallback', 0, [[IrKind.Literal, 'fallback']]], true,
+				]]],
+			]]]);
 		});
 
 		it.should('map nested diagnostics and recover on subsequent parses', (a: TestApi) => {
