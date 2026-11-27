@@ -117,7 +117,10 @@ type BaseNodeMap = {
 		closer: ')' | '}';
 		children: [Node];
 	};
-	'|': BinaryCommand;
+	'|': BinaryCommand & {
+		/** Bash |& duplicates stdout onto stderr after the left command's redirects. */
+		stderr?: true;
+	};
 	'&&': BinaryCommand;
 	'||': BinaryCommand;
 	list: {
@@ -265,11 +268,9 @@ export type IrGroupNode = [
 	opener: IrGroupOpener,
 	child: IrListNode,
 ];
-export type IrBinaryNode = [
-	kind: IrKind.Pipe | IrKind.And | IrKind.Or,
-	left: IrNode,
-	right: IrNode,
-];
+export type IrBinaryNode =
+	| [kind: IrKind.Pipe, left: IrNode, right: IrNode, stderr?: true]
+	| [kind: IrKind.And | IrKind.Or, left: IrNode, right: IrNode];
 export type IrListNode = [
 	kind: IrKind.List,
 	separators: IrSeparator[],
@@ -315,6 +316,7 @@ const operators = [
 	'>|',
 	'<&',
 	'>&',
+	'|&',
 	'|',
 	';',
 	'&',
@@ -827,6 +829,7 @@ const commandEndKinds = new Set<Kind>([
 	';',
 	'&',
 	'|',
+	'|&',
 	'&&',
 	'||',
 	')',
@@ -1349,8 +1352,9 @@ function createParser(source: string, options: ProgramOptions = {}) {
 					: parseCommand();
 		};
 		let left: Node = parsePipelineCommand();
-		while (current().kind === '|') {
+		for (;;) {
 			const operator = current();
+			if (operator.kind !== '|' && operator.kind !== '|&') break;
 			next();
 			const hereDocuments = consumeOperatorLinebreak();
 			const right = catchAndRecover(
@@ -1364,6 +1368,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 				start: left.start,
 				end: right.end,
 				children: [left, right],
+				...(operator.kind === '|&' && { stderr: true }),
 				...(hereDocuments && { hereDocuments }),
 			};
 		}
@@ -1579,7 +1584,8 @@ function compileNode(node: Node): string {
 		case '&&':
 		case '||': {
 			const linebreak = node.hereDocuments ? '\n' + node.hereDocuments.map(compileNode).join('') : ' ';
-			return `${compileNode(node.children[0])} ${node.kind}${linebreak}${compileNode(node.children[1])}`;
+			const operator = node.kind === '|' && node.stderr ? '|&' : node.kind;
+			return `${compileNode(node.children[0])} ${operator}${linebreak}${compileNode(node.children[1])}`;
 		}
 	}
 }
@@ -1758,8 +1764,11 @@ function lowerNode(node: Node): IrNode {
 			return lowerIf(node);
 		case 'group':
 			return lowerGroup(node);
-		case '|':
-			return [IrKind.Pipe, lowerNode(node.children[0]), lowerNode(node.children[1])];
+		case '|': {
+			const pipe: IrBinaryNode = [IrKind.Pipe, lowerNode(node.children[0]), lowerNode(node.children[1])];
+			if (node.stderr) pipe.push(node.stderr);
+			return pipe;
+		}
 		case '&&':
 			return [IrKind.And, lowerNode(node.children[0]), lowerNode(node.children[1])];
 		case '||':

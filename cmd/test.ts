@@ -78,6 +78,7 @@ export default spec('cmd', s => {
 				['if echo x; then\necho "a\nb"', [['if', 1, 0], ['"a\nb"', 1, 1]]],
 				['2>fi if true; then true; fi', [['if', 1, 0], ['fi', 0, 1]]],
 				['2<<<fi if true; then true; fi', [['if', 1, 0], ['fi', 0, 1]]],
+				['echo ok |& if true; then cat; fi', [['if', 1, 0], ['fi', 0, 1]]],
 				['demo() {\necho x\n}', [['{', 1, 0], ['}', 0, 1]]],
 				['(\necho first\necho second\n)', [['(', 1, 0], [')', 0, 1]]],
 				['demo() (\n(echo inner)\n)', [['(', 1, 0], ['(', 1, 0], [')', 0, 1], [')', 0, 1]]],
@@ -635,6 +636,7 @@ export default spec('cmd', s => {
 
 		it.should('scan command operators', a => {
 			a.equalValues(keywords, ['for', 'in', 'do', 'done', 'if', 'then', 'elif', 'else', 'fi']);
+			a.equalValues(kinds('echo ok|&cat'), ['word', 'word', '|&', 'word']);
 			a.equalValues(kinds('echo hello | cat && grep foo || (sed edit)'), [
 				'word',
 				'word',
@@ -679,6 +681,78 @@ export default spec('cmd', s => {
 			);
 		});
 
+		it.should('parse, compile, and lower a stderr pipeline', (a: TestApi) => {
+			const source = 'echo ok |& cat';
+			const cmd = program();
+			const parsed = cmd.parse(source);
+			a.equalValues(parsed.errors, []);
+			const list = parsed.root.children[0];
+			a.assert(list?.kind === 'list');
+			const pipeline = list.children[0];
+			a.assert(pipeline?.kind === '|');
+			a.equal(pipeline.stderr, true);
+			a.equal(compiler(parsed.root), source);
+			a.equalValues(cmd.ir(parsed.root), [
+				2,
+				[IrKind.List, [], [
+					IrKind.Pipe,
+					[IrKind.Command, [IrKind.Word, 'echo'], [IrKind.Word, 'ok']],
+					[IrKind.Command, [IrKind.Word, 'cat']],
+					true,
+				]],
+			]);
+		});
+
+		it.should('keep both commands in the task #57 browser test pipeline', (a: TestApi) => {
+			const title = 'coaxial uses only the transcript as the visible busy cue in Project Manager chat';
+			const log = 'dist/task-57/final-targeted-red.log';
+			const source = `BASELINE=1 node dist/task-57/browser.mjs "${title}" |& tee ${log}`;
+			const result = program().compile(source);
+			a.equalValues(result.errors, []);
+			const list = result.ast.children[0];
+			a.assert(list?.kind === 'list');
+			a.equal(list.children.length, 1);
+			const pipeline = list.children[0];
+			a.assert(pipeline?.kind === '|');
+			a.equal(pipeline.stderr, true);
+			a.equalValues(pipeline.children.map(operand => {
+				a.assert(operand.kind === 'command');
+				return operand.parts.map(part => part.kind === 'word' && part.value);
+			}), [
+				['BASELINE=1', 'node', 'dist/task-57/browser.mjs', title],
+				['tee', log],
+			]);
+			a.equal(result.output, source);
+		});
+
+		it.should('keep stderr on the correct edge of a mixed pipeline', (a: TestApi) => {
+			const source = '(echo ok) | cat 2>err |& # continue\ntee log';
+			const result = program().compile(source);
+			a.equalValues(result.errors, []);
+			a.equal(result.output, '(echo ok) | cat 2> err |& tee log');
+			const list = result.ast.children[0];
+			a.assert(list?.kind === 'list');
+			const outer = list.children[0];
+			a.assert(outer?.kind === '|');
+			a.equal(outer.stderr, true);
+			const [inner, right] = outer.children;
+			a.assert(inner.kind === '|');
+			a.equal(inner.stderr, undefined);
+			a.equalValues([...inner.children, right].map(child => source.slice(child.start, child.end)), [
+				'(echo ok)', 'cat 2>err', 'tee log',
+			]);
+		});
+
+		it.should('diagnose missing operands and split stderr operators', (a: TestApi) => {
+			const cmd = program();
+			for (const [source, offset] of [['|& cat', 0], ['echo ok |&', 10], ['echo ok | & cat', 10]] as const) {
+				const { errors } = cmd.parse(source);
+				a.equalValues(errors.map(({ message, position }) => [message, position.start]), [
+					['Expected command', offset],
+				], source);
+			}
+		});
+
 		it.should('parse linebreaks after logical and pipeline operators', (a: TestApi) => {
 			const cmd = program();
 			const source = 'true && # continue\n\necho ok |\ncat ||\necho failed\necho done';
@@ -716,7 +790,7 @@ export default spec('cmd', s => {
 
 		it.should('diagnose missing commands after operator linebreaks', a => {
 			const cmd = program();
-			for (const operator of ['&&', '||', '|']) {
+			for (const operator of ['&&', '||', '|', '|&']) {
 				const source = `true ${operator}\n\n`;
 				const parsed = cmd.parse(source);
 				a.equalValues(parsed.errors.map(({ message, position: { start, end } }) =>
