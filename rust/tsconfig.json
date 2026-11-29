@@ -1,0 +1,15 @@
+{
+	"extends": "../tsconfig.json",
+	"compilerOptions": {
+		"outDir": "../dist/rust"
+	},
+	"files": [
+		"index.ts",
+		"highlight.ts"
+	],
+	"references": [
+		{
+			"path": "../sdk"
+		}
+	]
+}
