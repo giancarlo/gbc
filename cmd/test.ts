@@ -1,5 +1,5 @@
 import { highlight as createHighlight, type HighlightToken } from './highlight.js';
-import { type TokenizerError } from '@cxl/gbc.sdk';
+import { childNodes, type TokenizerError } from '@cxl/gbc.sdk';
 import { TestApi, spec } from '@cxl/spec';
 import {
 	compiler,
@@ -1111,10 +1111,17 @@ export default spec('cmd', s => {
 			for (const source of ['"if" true; \'then\' echo; \\fi', 'echo if then elif else fi', 'if true; then echo if then elif else fi; fi']) {
 				a.equalValues(program().parse(source).errors, []);
 			}
-			const parsed = program({ dialect: 'ide' }).parse('if true; then echo; fi');
-			const list = parsed.root.children[0];
-			a.assert(list?.kind === 'list', 'Expected list');
-			a.equalValues(list.children.map(node => node.kind), ['command', 'command', 'command']);
+			for (const [dialect, source] of [
+				['posix', '"while" true; echo while do done; "done"'],
+				['ide', 'if true; then echo; fi'],
+				['ide', 'while true; do echo; done'],
+			] as const) {
+				const { root, errors } = program({ dialect }).parse(source);
+				a.equalValues(errors, []);
+				const list = root.children[0];
+				a.assert(list?.kind === 'list', 'Expected list');
+				a.equalValues(list.children.map(node => node.kind), ['command', 'command', 'command']);
+			}
 		});
 
 		it.should('report malformed conditional syntax', a => {
@@ -1123,7 +1130,83 @@ export default spec('cmd', s => {
 				'if true; then echo yes', 'if true; then echo yes; else fi',
 				'if true; then echo yes; elif then echo no; fi',
 				'then echo yes', 'else echo no', 'fi', 'if true; then echo; fi echo after',
-				'if true; then if true; then echo; fi else echo; fi',
+				'if true; then if true; then echo; fi echo after; else echo; fi',
+			]) a.ok(program().parse(source).errors.length, source);
+		});
+
+		it.should('parse nested if statements when a while loop is standalone or piped', (a: TestApi) => {
+			const cmd = program();
+			a.equalValues(cmd.parse('while true; do for x in a; do echo ok; done done').errors, []);
+			a.equalValues(cmd.parse('while true; do if true; then echo ok; fi done').errors, []);
+			function commands(node: Node): (string | undefined)[] {
+				if (node.kind === 'command') {
+					const head = node.parts[0];
+					return [head?.kind === 'word' ? head.value : undefined];
+				}
+				return childNodes(node)?.flatMap(commands) ?? [];
+			}
+			for (const [source, position, conditionCommands, bodyCommands, redirectCount] of [
+				['while true; do if true; then echo ok; fi; done', null, ['true'], ['true', 'echo'], 0],
+				['printf "%s\\n" file | while read -r path; do if test -f "$path"; then cat "$path"; fi; done', 1, ['read'], ['test', 'cat'], 0],
+				['while printf "%s\\n" file | grep file\ndo\nif true; then echo ok; fi\ndone <input', null, ['printf', 'grep'], ['true', 'echo'], 1],
+				['while false; do if true; then echo ok; fi; done | cat', 0, ['false'], ['true', 'echo'], 0],
+			] as const) {
+				const parsed = cmd.parse(source);
+				a.equalValues(parsed.errors.map(error => error.message), [], source);
+				const list = parsed.root.children[0];
+				a.assert(list?.kind === 'list', source);
+				const first = list.children[0];
+				const loop = position === null ? first : first?.kind === '|' ? first.children[position] : undefined;
+				a.assert(loop?.kind === 'while', source);
+				a.equal(loop.start, source.indexOf('while'));
+				a.equal(loop.end, position === 0 ? source.indexOf(' | cat') : source.length);
+				a.equal(loop.redirects.length, redirectCount);
+				a.equalValues(loop.children, [loop.condition, loop.body, ...loop.redirects]);
+				a.equalValues(commands(loop.children[0]), [...conditionCommands]);
+				a.equalValues(commands(loop.children[1]), [...bodyCommands]);
+				a.equal(loop.body.children[0]?.kind, 'if');
+				const reparse = cmd.parse(compiler(parsed.root));
+				a.equalValues(reparse.errors, []);
+				const ir = cmd.ir(parsed.root);
+				const firstIr = ir[1]?.[2];
+				const loopIr = position === null ? firstIr : firstIr?.[0] === IrKind.Pipe ? firstIr[position === 0 ? 1 : 2] : undefined;
+				a.equal(loopIr?.[0], IrKind.While);
+				a.equalValues(cmd.ir(reparse.root), ir);
+			}
+		});
+
+		it.should('compile while here-documents after a semicolon and newline', a => {
+			const cmd = program();
+			for (const source of [
+				'while false; do if true; then echo ok; fi; done <<EOF;\npayload\nEOF\n',
+				'while false; do cat <<EOF;\npayload\nEOF\ndone',
+				'while cat <<EOF; do\npayload\nEOF\necho ok; done',
+				'(while false; do echo ok; done <<EOF;\npayload\nEOF\n)',
+				'{ while false; do echo ok; done <<EOF;\npayload\nEOF\n}',
+				'for x in a; do while false; do echo ok; done <<EOF;\npayload\nEOF\ndone',
+			]) {
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, []);
+				a.ok(compiled.output.includes('\npayload\nEOF'), compiled.output);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(reparsed.root), cmd.ir(compiled.ast));
+			}
+		});
+
+		it.should('report malformed while syntax', a => {
+			for (const source of [
+				'while do echo ok; done',
+				'while true do echo ok; done',
+				'while true; do done',
+				'while true; do echo ok',
+				'while true; do if true; then echo ok; done',
+				'while true; do echo ok | if true; then cat; fi echo after; done',
+				'while true; do for x in a; do echo ok; done echo after; done',
+				'while true; do echo ok done',
+				'while true; do do echo ok; done',
+				'while true; do echo ok; done; done',
+				'printf file | while read -r path; do echo ok; done echo after',
 			]) a.ok(program().parse(source).errors.length, source);
 		});
 
@@ -1213,17 +1296,37 @@ export default spec('cmd', s => {
 			]);
 		});
 
+		it.should('preserve redirects after POSIX for loops', (a: TestApi) => {
+			const source = 'for x in a; do echo "$x"; done 2>summary';
+			const cmd = program();
+			const compiled = cmd.compile(source);
+			a.equalValues(compiled.errors, []);
+			const list = compiled.ast.children[0];
+			a.assert(list?.kind === 'list');
+			const loop = list.children[0];
+			a.assert(loop?.kind === 'for');
+			a.equal(loop.children.at(-1)?.kind, 'redirect');
+			a.equalValues(cmd.ir(cmd.parse(compiled.output).root), cmd.ir(compiled.ast));
+		});
+
 		it.should('report malformed POSIX for loops', a => {
 			const messages = (source: string) =>
 				program().parse(source).errors.map(error => error.message);
-			a.equalValues(messages('for; do echo; done'), ['Expected shell word']);
+			a.equalValues(messages('for; do echo; done'), [
+				'Expected shell word',
+				'Unexpected "do"',
+				'Unexpected "done"',
+			]);
 			a.equalValues(messages('for bad-name; do echo; done'), [
 				'Expected portable loop variable',
+				'Unexpected "do"',
+				'Unexpected "done"',
 			]);
 			a.equalValues(messages('for item do echo; done'), [
 				'Expected ";" or newline before "do"',
+				'Unexpected "done"',
 			]);
-			a.equalValues(messages('for item; echo; done'), ['Expected "do"']);
+			a.equalValues(messages('for item; echo; done'), ['Expected "do"', 'Unexpected "done"']);
 			a.equalValues(messages('for item; do echo'), ['Expected "done"']);
 			a.equalValues(messages('for item; do done'), ['Expected loop body']);
 		});

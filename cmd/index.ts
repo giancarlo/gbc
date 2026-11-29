@@ -104,7 +104,14 @@ type BaseNodeMap = {
 		variable: WordNode;
 		words?: WordNode[];
 		body: ListNode;
-		children: (WordNode | ListNode)[];
+		redirects?: RedirectNode[];
+		children: (WordNode | ListNode | RedirectNode)[];
+	};
+	while: {
+		condition: ListNode;
+		body: ListNode;
+		redirects: RedirectNode[];
+		children: [ListNode, ListNode, ...RedirectNode[]];
 	};
 	if: {
 		condition: ListNode;
@@ -128,6 +135,7 @@ type BaseNodeMap = {
 		children: Node[];
 		separators: (';' | '&' | 'newline')[];
 		hereDocuments?: HereDocumentNode[][];
+		leadingHereDocuments?: HereDocumentNode[];
 	};
 	root: { children: Node[] };
 };
@@ -163,6 +171,7 @@ type ParameterNode = NodeMap['parameter'];
 type TypeAliasNode = NodeMap['typealias'];
 type FunctionNode = NodeMap['function'];
 type ForNode = NodeMap['for'];
+type WhileNode = NodeMap['while'];
 type IfNode = NodeMap['if'];
 type GroupNode = NodeMap['group'];
 type ListNode = NodeMap['list'];
@@ -193,6 +202,7 @@ export enum IrKind {
 	CommandSubstitution,
 	ArithmeticExpansion,
 	ProcessSubstitution,
+	While,
 }
 
 export enum IrWordFlags {
@@ -291,6 +301,13 @@ export type IrForNode = [
 	variable: IrWordNode,
 	words: IrWordNode[] | null,
 	body: IrListNode,
+	...redirects: IrRedirectNode[],
+];
+export type IrWhileNode = [
+	kind: IrKind.While,
+	condition: IrListNode,
+	body: IrListNode,
+	...redirects: IrRedirectNode[],
 ];
 export type IrIfNode = [
 	kind: IrKind.If,
@@ -311,6 +328,7 @@ export type IrNode =
 	| IrGroupNode
 	| IrBinaryNode
 	| IrForNode
+	| IrWhileNode
 	| IrIfNode
 	| IrListNode;
 export type Ir = [version: 2, root?: IrListNode];
@@ -1274,14 +1292,38 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		if (!body.children.length)
 			pushError(error('Expected loop body', current()));
 		const done = consumeKeyword('done');
+		const redirects = parseRedirects();
 		return {
 			...keyword,
 			kind: 'for',
 			variable,
 			words,
 			body,
-			children: [variable, ...words ?? [], body],
-			end: done.end,
+			...(redirects.length && { redirects }),
+			children: [variable, ...words ?? [], body, ...redirects],
+			end: redirects.at(-1)?.end ?? done.end,
+		};
+	}
+
+	function parseWhile(): WhileNode {
+		const keyword = consumeKeyword('while');
+		const condition = parseList(['do']);
+		if (!condition.children.length)
+			pushError(error('Expected loop condition', current()));
+		consumeKeyword('do');
+		const body = parseList(['done']);
+		if (!body.children.length)
+			pushError(error('Expected loop body', current()));
+		const done = consumeKeyword('done');
+		const redirects = parseRedirects();
+		return {
+			...keyword,
+			kind: 'while',
+			condition,
+			body,
+			redirects,
+			children: [condition, body, ...redirects],
+			end: redirects.at(-1)?.end ?? done.end,
 		};
 	}
 
@@ -1380,8 +1422,9 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		const parsePipelineCommand = () => {
 			if (dialect === 'posix') {
 				if (isKeyword('if')) return parseIf();
+				if (isKeyword('while')) return parseWhile();
 				if (isKeyword('for')) return parseFor();
-				if (['then', 'elif', 'else', 'fi'].some(isKeyword))
+				if (['then', 'elif', 'else', 'fi', 'do', 'done'].some(isKeyword))
 					throw error(`Unexpected "${text(current())}"`, current());
 			}
 			return isTypeAlias()
@@ -1438,9 +1481,9 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		return left;
 	}
 
-	function validateConditionalSeparator(node: Node) {
-		if (node.kind === 'if' && !commandEndKinds.has(current().kind))
-			pushError(error('Expected separator after conditional', current()));
+	function validateListSeparator(stopWords: readonly string[]) {
+		if (dialect === 'posix' && !commandEndKinds.has(current().kind) && !stopWords.some(isKeyword))
+			pushError(error('Expected command separator', current()));
 	}
 
 	function parseList(stopWords: readonly string[] = []): ListNode {
@@ -1448,6 +1491,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		const children: Node[] = [];
 		const separators: ListNode['separators'] = [];
 		const hereDocuments: HereDocumentNode[][] = [];
+		let leadingHereDocuments: HereDocumentNode[] | undefined;
 		while (
 			current().kind !== 'eof' &&
 			current().kind !== ')' &&
@@ -1459,7 +1503,11 @@ function createParser(source: string, options: ProgramOptions = {}) {
 				continue;
 			}
 			if (current().kind === 'newline') {
-				next();
+				const bodies = next();
+				if (bodies.length) {
+					const documents = hereDocuments.at(-1) ?? (leadingHereDocuments ??= []);
+					documents.push(...bodies);
+				}
 				continue;
 			}
 			const child = catchAndRecover(
@@ -1480,20 +1528,14 @@ function createParser(source: string, options: ProgramOptions = {}) {
 			if (child) {
 				children.push(child);
 				hereDocuments.push([]);
-				validateConditionalSeparator(child);
+				validateListSeparator(stopWords);
 			}
 			if (current().kind === 'comment') next();
-			if (current().kind === ';' || current().kind === '&' || current().kind === 'newline') {
-				const newline = current().kind === 'newline';
-				separators.push(
-					current().kind === ';'
-						? ';'
-						: current().kind === '&'
-							? '&'
-							: 'newline',
-				);
+			const separator = current().kind;
+			if (separator === ';' || separator === '&' || separator === 'newline') {
+				separators.push(separator);
 				const bodies = next();
-				if (newline && child && bodies.length)
+				if (child && bodies.length)
 					hereDocuments[hereDocuments.length - 1] = bodies;
 			}
 		}
@@ -1504,6 +1546,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 			children,
 			separators,
 			hereDocuments,
+			...(leadingHereDocuments && { leadingHereDocuments }),
 			start: children[0]?.start ?? first.start,
 			end: last.end,
 		};
@@ -1547,21 +1590,38 @@ function extendHereDocumentSpans(node: Token<string> & { children?: readonly Nod
 		node.end = Math.max(node.end, extendHereDocumentSpans(child));
 	return node.end;
 }
+function compileList(node: ListNode) {
+	const leading = node.leadingHereDocuments?.map(compileNode).join('');
+	const commands = node.children
+		.map((child, index) => {
+			const separator = node.separators[index];
+			const documents = node.hereDocuments?.[index]?.map(compileNode).join('') ?? '';
+			return `${compileNode(child)}${
+				separator === 'newline' ? '\n' : separator ? ` ${separator}${documents ? '\n' : ' '}` : ''
+			}${documents}`;
+		})
+		.join('');
+	const output = node.hereDocuments?.at(-1)?.length ? commands : commands.trimEnd();
+	return leading ? `\n${leading}${output}` : output;
+}
+
+function compileTerminatedList(list: ListNode) {
+	const output = compileList(list);
+	if (output.endsWith('\n')) return output;
+	if (list.separators.at(-1) === 'newline') return `${output}\n`;
+	return `${output}${/[;&\n]$/.test(output) ? '' : ' ;'}`;
+}
+
+function compileRedirects(redirects: readonly RedirectNode[] = []) {
+	return redirects.map(redirect => ` ${compileNode(redirect)}`).join('');
+}
+
 function compileNode(node: Node): string {
 	switch (node.kind) {
 		case 'root':
 			return node.children.map(compileNode).join('\n');
 		case 'list':
-			return node.children
-				.map((child, index) => {
-					const separator = node.separators[index];
-					const documents = node.hereDocuments?.[index]?.map(compileNode).join('') ?? '';
-					return `${compileNode(child)}${
-						separator === 'newline' ? '\n' + documents : separator ? ` ${separator} ` : ''
-					}`;
-				})
-				.join('')
-				.trimEnd();
+			return compileList(node);
 		case 'literal':
 		case 'escape':
 		case 'pattern':
@@ -1578,7 +1638,7 @@ function compileNode(node: Node): string {
 			const body = compileNode(node.children[0]);
 			return node.opener === '('
 				? `(${body})`
-				: `{ ${body}${body.endsWith(';') ? '' : ' ;'} }`;
+				: `{ ${body}${/[;&\n]$/.test(body) ? '' : ' ;'} }`;
 		}
 		case 'command':
 			return [...node.parts.map(compileNode), ...node.redirects.map(compileNode)].join(' ');
@@ -1587,31 +1647,21 @@ function compileNode(node: Node): string {
 				throw new Error('Cannot emit typed function as POSIX shell');
 			if (!node.body)
 				throw new Error('Cannot emit IDE declaration as POSIX shell');
-			return `${compileNode(node.name)}() ${compileNode(node.body)}${
-				node.redirects.length
-					? ` ${node.redirects.map(compileNode).join(' ')}`
-					: ''
-			}`;
+			return `${compileNode(node.name)}() ${compileNode(node.body)}${compileRedirects(node.redirects)}`;
 		case 'for': {
 			const words = node.words?.map(word => compileNode(word)).join(' ');
 			const header = node.words
 				? `for ${compileNode(node.variable)} in${words ? ` ${words}` : ''}`
 				: `for ${compileNode(node.variable)}`;
-			const body = compileNode(node.body);
-			return `${header}; do ${body}${/[;&]$/.test(body) ? '' : ' ;'} done`;
+			return `${header}; do ${compileTerminatedList(node.body)} done${compileRedirects(node.redirects)}`;
 		}
+		case 'while':
+			return `while ${compileTerminatedList(node.condition)} do ${compileTerminatedList(node.body)} done${compileRedirects(node.redirects)}`;
 		case 'if': {
-			const list = (body: ListNode) => {
-				const output = compileNode(body);
-				if (body.separators.at(-1) === 'newline') return `${output}\n`;
-				return `${output}${/[;&\n]$/.test(output) ? '' : ' ;'}`;
-			};
 			const alternate = node.alternate?.kind === 'if'
 				? ` el${compileNode(node.alternate)}`
-				: `${node.alternate ? ` else ${list(node.alternate)}` : ''} fi`;
-			return `if ${list(node.condition)} then ${list(node.body)}${alternate}${
-				node.redirects.length ? ` ${node.redirects.map(compileNode).join(' ')}` : ''
-			}`;
+				: `${node.alternate ? ` else ${compileTerminatedList(node.alternate)}` : ''} fi`;
+			return `if ${compileTerminatedList(node.condition)} then ${compileTerminatedList(node.body)}${alternate}${compileRedirects(node.redirects)}`;
 		}
 		case 'redirect':
 			return `${node.io ? compileNode(node.io) : ''}${node.operator} ${compileNode(node.target)}`;
@@ -1801,6 +1851,14 @@ function lowerNode(node: Node): IrNode {
 				lowerWord(node.variable),
 				node.words?.map(word => lowerWord(word)) ?? null,
 				lowerList(node.body),
+				...(node.redirects?.map(lowerRedirect) ?? []),
+			];
+		case 'while':
+			return [
+				IrKind.While,
+				lowerList(node.condition),
+				lowerList(node.body),
+				...node.redirects.map(lowerRedirect),
 			];
 		case 'if':
 			return lowerIf(node);
