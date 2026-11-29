@@ -448,6 +448,76 @@ export default spec('cmd', s => {
 			a.equalValues(empty.operand?.children, []);
 		});
 
+		it.should('parse Bash pattern replacements without changing the source', (a: TestApi) => {
+			const cmd = program();
+			for (const [source, operator, pattern, replacement] of [
+				['plan=${plan/old\\/text/new text}', '/', 'old\\/text', 'new text'],
+				['${plan//old/new/text}', '//', 'old', 'new/text'],
+				['${plan////_}', '//', '/', '_'],
+				['${plan///}', '//', '/', undefined],
+				['"${plan/#"old/text"/new}"', '/#', '"old/text"', 'new'],
+				['${plan/#/new}', '/#', '', 'new'],
+				['${plan/%old}', '/%', 'old', undefined],
+				['${plan/old/}', '/', 'old', ''],
+				['"${plan/old/\\} text}"', '/', 'old', '\\} text'],
+				['"${plan/old/\'USD $ / item\'}"', '/', 'old', "'USD $ / item'"],
+			] as const) {
+				const { ast, errors, output } = cmd.compile(source);
+				a.equalValues(errors.map(error => error.message), [], source);
+				a.equal(output, source);
+				const expansion = findNodeAtIndex(ast, source.indexOf('${'));
+				a.assert(expansion?.kind === 'parameterExpansion' && expansion.operand);
+				a.equal(expansion.operator, operator);
+				a.equal(source.slice(expansion.operand.start, expansion.operand.end), pattern);
+				a.equal(expansion.replacement && source.slice(expansion.replacement.start, expansion.replacement.end), replacement);
+				a.equalValues(expansion.children, expansion.replacement
+					? [expansion.name, expansion.operand, expansion.replacement]
+					: [expansion.name, expansion.operand]);
+			}
+			a.equal(word('${plan/old/\'$(pwd)\'}').hasCommandSubstitution, false);
+		});
+
+		it.should('retain nested substitutions in pattern and replacement words', (a: TestApi) => {
+			const source = '"${plan/$(printf old/text)/${fallback:-`pwd`}}"';
+			const parsed = program().parse(source);
+			a.equalValues(parsed.errors, []);
+			for (const name of ['printf', 'pwd']) {
+				const nested = findNodeAtIndex(parsed.root, source.indexOf(name));
+				a.assert(nested?.kind === 'literal');
+				a.equal(nested.value, name);
+			}
+			const outer = word(source);
+			a.equalValues([outer.hasParameterExpansion, outer.hasCommandSubstitution, outer.hasBackticks], [true, true, true]);
+		});
+
+		it.should('lower both pattern replacement words to structured IR', a => {
+			const cmd = program();
+			const source = '${plan/old\\/text/$new}';
+			a.equalValues(cmd.ir(cmd.parse(source).root), [2, [IrKind.List, [], [IrKind.Command,
+				[IrKind.Word, source, IrWordFlags.ParameterExpansion, [[IrKind.ParameterExpansion, 'plan', '/',
+					[IrKind.Word, 'old/text', 0, [[IrKind.Literal, 'old'], [IrKind.Escape, '/'], [IrKind.Literal, 'text']]],
+					[IrKind.Word, '$new', IrWordFlags.ParameterExpansion, [[IrKind.ParameterExpansion, 'new', '', null]]],
+				]]],
+			]]]);
+		});
+
+		it.should('reject malformed pattern replacements', (a: TestApi) => {
+			const cmd = program();
+			for (const source of [
+				'${plan/old/new',
+				'${plan/old/"unfinished}',
+				'${plan/$(pwd &&)/new}',
+				'${plan/old/$(pwd &&)}',
+			]) a.assert(cmd.parse(source).errors.length > 0, source);
+		});
+
+		it.should('reject replacement quoting that can hide substitutions in Bash 4.2 compatibility mode', (a: TestApi) => {
+			for (const source of [
+				'"${plan/old/\'$(pwd)\'}"',
+				'"${plan/old/${fallback:-\'$(pwd)\'}}"',
+			]) a.assert(program().parse(source).errors.length > 0, source);
+		});
+
 		it.should('retain ordered quoting and inherited parameter operand quoting', (a: TestApi) => {
 			const quoted = word('"prefix${name:-\'fallback\'}suffix"').children[0];
 			a.assert(quoted?.kind === 'quoted');

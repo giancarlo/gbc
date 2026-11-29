@@ -47,6 +47,7 @@ type BaseNodeMap = {
 		indirect?: true;
 		operator: ParameterOperator;
 		operand?: WordNode;
+		replacement?: WordNode;
 		children: (NodeMap['literal'] | WordNode)[];
 	};
 	commandSubstitution: {
@@ -132,7 +133,15 @@ type BaseNodeMap = {
 };
 type BinaryCommand = { children: [Node, Node]; hereDocuments?: HereDocumentNode[] };
 export type NodeMap = MakeNodeMap<BaseNodeMap>;
-export type ParameterOperator = '' | '#' | ':-' | ':=' | ':?' | ':+' | '-' | '=' | '?' | '+' | '%' | '%%' | '##';
+const replacementOperators = ['//', '/#', '/%', '/'] as const;
+const parameterOperators = [':-', ':=', ':?', ':+', '%%', '##', '-', '=', '?', '+', '%', '#', ...replacementOperators] as const;
+type ReplacementOperator = (typeof replacementOperators)[number];
+type BasicParameterOperator = Exclude<ParameterOperator, ReplacementOperator>;
+export type ParameterOperator = '' | (typeof parameterOperators)[number];
+
+function isReplacementOperator(operator: ParameterOperator): operator is ReplacementOperator {
+	return operator.startsWith('/');
+}
 export type WordPartNode = NodeMap['literal' | 'escape' | 'pattern' | 'quoted' | 'parameterExpansion' | 'commandSubstitution' | 'arithmeticExpansion' | 'processSubstitution'];
 export type WordNode = NodeMap['word'];
 type RedirectOperator =
@@ -225,7 +234,8 @@ export enum IrSeparator {
 export type IrWordPart =
 	| [kind: IrKind.Literal | IrKind.Escape | IrKind.Pattern, value: string]
 	| [kind: IrKind.Quoted, quote: NodeMap['quoted']['quote'], children: IrWordPart[]]
-	| [kind: IrKind.ParameterExpansion, name: string, operator: ParameterOperator, operand: IrWordNode | null, indirect?: true]
+	| [kind: IrKind.ParameterExpansion, name: string, operator: BasicParameterOperator, operand: IrWordNode | null, indirect?: true]
+	| [kind: IrKind.ParameterExpansion, name: string, operator: ReplacementOperator, pattern: IrWordNode | null, replacement: IrWordNode | null]
 	| [kind: IrKind.CommandSubstitution, backticks: boolean, body: IrListNode | null]
 	| [kind: IrKind.ArithmeticExpansion, body: IrWordNode]
 	| [kind: IrKind.ProcessSubstitution, operator: '<' | '>', body: IrListNode | null];
@@ -395,8 +405,10 @@ function wordMetadata(children: WordPartNode[]) {
 					break;
 				case 'parameterExpansion':
 					state.hasParameterExpansion = state.hasNonliteralConstruct = true;
-					state.hasCommandSubstitution ||= part.operand?.hasCommandSubstitution ?? false;
-					state.hasBackticks ||= part.operand?.hasBackticks ?? false;
+					for (const child of part.children) if (child.kind === 'word') {
+						state.hasCommandSubstitution ||= child.hasCommandSubstitution;
+						state.hasBackticks ||= child.hasBackticks;
+					}
 					break;
 				case 'commandSubstitution':
 					state.hasCommandSubstitution = state.hasNonliteralConstruct = true;
@@ -428,6 +440,7 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 	const bounded = !expansions && token.end > token.start;
 	const limit = bounded ? token.end : source.length;
 	let index = token.start;
+	let compatReplacement = false;
 	const position = (start: number, end = index) => ({
 		start, end, source,
 		line: token.line + source.slice(token.start, start).split('\n').length - 1,
@@ -501,6 +514,17 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		else fail('Expected parameter name');
 		return literal(start, source.slice(start, index));
 	}
+	function parameterReplacement(operator: ReplacementOperator, doubleQuoted: boolean) {
+		const separatorStart = operator === '//' ? index + 1 : index;
+		const operand = word(() => source[index] === '}' || (index >= separatorStart && source[index] === '/'));
+		if (source[index] !== '/') return { operand };
+		index++;
+		const previous = compatReplacement;
+		compatReplacement ||= doubleQuoted;
+		const replacement = word('}');
+		compatReplacement = previous;
+		return { operand, replacement };
+	}
 	function parameter(doubleQuoted = false): NodeMap['parameterExpansion'] {
 		const start = index++;
 		const braced = source[index] === '{';
@@ -514,24 +538,29 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		}
 		// Indirection here supports identifiers, not array references.
 		const name = parameterName(braced && !indirect);
-		let operand: WordNode | undefined;
+		let words: { operand: WordNode; replacement?: WordNode } | undefined;
 		if (braced) {
 			if (source[index] !== '}') {
 				if (operator) fail('Unexpected operator after parameter length');
-				const matched = ([':-', ':=', ':?', ':+', '%%', '##', '-', '=', '?', '+', '%', '#'] as const)
-					.find(op => source.startsWith(op, index));
+				const matched = parameterOperators.find(op => source.startsWith(op, index));
 				if (!matched) fail('Expected parameter expansion operator');
 				if (indirect && matched !== ':-') fail('Unsupported indirect parameter expansion operator');
 				operator = matched;
 				index += operator.length;
-				operand = word('}', doubleQuoted && !['#', '##', '%', '%%'].includes(operator), false, true);
+				words = isReplacementOperator(operator)
+					? parameterReplacement(operator, doubleQuoted)
+					: { operand: word('}', doubleQuoted && !['#', '##', '%', '%%'].includes(operator), false, true) };
 			}
 			if (source[index] !== '}') fail('Unterminated {} expansion');
 			index++;
 		}
+		const children: NodeMap['parameterExpansion']['children'] = [name];
+		if (words) {
+			children.push(words.operand);
+			if (words.replacement) children.push(words.replacement);
+		}
 		const expansion: NodeMap['parameterExpansion'] = {
-			kind: 'parameterExpansion', ...position(start), name, braced, operator,
-			...(operand ? { operand } : {}), children: operand ? [name, operand] : [name],
+			kind: 'parameterExpansion', ...position(start), name, braced, operator, ...words, children,
 		};
 		if (indirect) expansion.indirect = true;
 		return expansion;
@@ -542,6 +571,7 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		const prefix = source[index] === '$';
 		if (prefix) index++;
 		const quote = source[index++] === "'" ? "'" : '"';
+		const contentStart = index;
 		const style = prefix ? quote === "'" ? "$'" : '$"' : quote;
 		const children: WordPartNode[] = [];
 		if (quote === '"') children.push(...word('"', true).children);
@@ -559,6 +589,11 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 			}
 		}
 		if (source[index] !== quote) fail('Unterminated string');
+		if (compatReplacement && quote === "'") {
+			const content = source.slice(contentStart, index).replaceAll('\\\n', '');
+			if (/["`]|[$][\w{([@*#?$!-]/.test(content))
+				fail('Ambiguous single quotes in double-quoted Bash replacement');
+		}
 		index++;
 		return { kind: 'quoted', ...position(start), quote: style, children };
 	}
@@ -600,8 +635,8 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 			return parameter(doubleQuoted);
 		return undefined;
 	}
-	function boundary(stop: string | undefined, doubleQuoted: boolean) {
-		if (bounded || stop) return false;
+	function boundary(doubleQuoted: boolean) {
+		if (bounded) return false;
 		const ch = source.charAt(index);
 		return (!processStart(doubleQuoted) && isControl(ch)) || (signature && ':,=?'.includes(ch));
 	}
@@ -609,13 +644,16 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		return expansions && !doubleQuoted && !arithmetic &&
 			('*?[]{}'.includes(ch) || (ch === '~' && index === start + 1));
 	}
-	function word(stop?: string, doubleQuoted = false, arithmetic = false, operand = false): WordNode {
+	function word(stop?: string | (() => boolean), doubleQuoted = false, arithmetic = false, operand = false): WordNode {
 		const start = index;
 		const children: WordPartNode[] = [];
 		let parentheses = 0;
 		while (index < limit) {
-			if (stop && !parentheses && source.startsWith(stop, index)) break;
-			if (boundary(stop, doubleQuoted)) break;
+			if (stop) {
+				if (!parentheses && (typeof stop === 'string'
+					? source.startsWith(stop, index)
+					: stop())) break;
+			} else if (boundary(doubleQuoted)) break;
 			const partStart = index;
 			const part = special(doubleQuoted, operand);
 			if (part) children.push(part);
@@ -914,8 +952,9 @@ function createParser(source: string, options: ProgramOptions = {}) {
 				for (const diagnostic of parser.errors)
 					pushError(error(diagnostic.message, original(diagnostic.position)));
 			} else if (node.kind === 'quoted') node.children.forEach(parseBodies);
-			else if (node.kind === 'parameterExpansion') node.operand?.children.forEach(parseBodies);
-			else if (node.kind === 'arithmeticExpansion') node.body.children.forEach(parseBodies);
+			else if (node.kind === 'parameterExpansion') {
+				for (const child of node.children) if (child.kind === 'word') child.children.forEach(parseBodies);
+			} else if (node.kind === 'arithmeticExpansion') node.body.children.forEach(parseBodies);
 		}
 		word.children.forEach(parseBodies);
 		return word;
@@ -1636,7 +1675,10 @@ function lowerWordPart(node: WordPartNode): IrWordPart {
 		case 'pattern': return [IrKind.Pattern, node.value];
 		case 'quoted': return [IrKind.Quoted, node.quote, node.children.map(lowerWordPart)];
 		case 'parameterExpansion': {
-			const part: IrWordPart = [IrKind.ParameterExpansion, node.name.value, node.operator, node.operand ? lowerWord(node.operand, true) : null];
+			const operand = node.operand ? lowerWord(node.operand, true) : null;
+			if (isReplacementOperator(node.operator))
+				return [IrKind.ParameterExpansion, node.name.value, node.operator, operand, node.replacement ? lowerWord(node.replacement, true) : null];
+			const part: IrWordPart = [IrKind.ParameterExpansion, node.name.value, node.operator, operand];
 			if (node.indirect) part.push(node.indirect);
 			return part;
 		}
