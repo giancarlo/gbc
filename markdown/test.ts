@@ -1,6 +1,6 @@
 import { highlight as createHighlight } from './highlight.js';
 import { TestApi, spec } from '@cxl/spec';
-import { compiler, program, render } from './index.js';
+import { compiler, program, render, type CompileOptions } from './index.js';
 import { createHighlighter, type HighlightOptions } from '@cxl/gbc.sdk';
 import tests from './test-commonmark.js';
 import highlightTests from './test-highlight.js';
@@ -68,6 +68,91 @@ export default spec('markdown', (a: TestApi) => {
 		a.equal(md.compile('```test\nvalue\n```').output, '<pre><code class="language-test"><span class="string">value\n</span></code></pre>\n');
 		a.equal(closed, 2);
 	});
+	a.test('replaces pipe-table markup without changing raw tables or highlighted fences', a => {
+		const pipe = '| Left | Right |\n| :--- | ---: |\n| [a & b](/x?q=1&v=2) | **<** |\n\n';
+		const rest = '<table><tr><td>Raw</td></tr></table>\n\n```md\n# Title\n```';
+		const resolveLanguage: HighlightOptions['resolveLanguage'] = name => name === 'md' ? highlight : undefined;
+		const options: CompileOptions = {
+			resolveLanguage,
+			renderHooks: {
+				table: (table, { renderNode }) => {
+					const row = (cells: typeof table.header | (typeof table.rows)[number]) =>
+						'<x-row>' + cells.map(cell =>
+							`<x-${cell.kind} data-align="${cell.alignment}">${cell.children.map(renderNode).join('')}</x-${cell.kind}>`,
+						).join('') + '</x-row>';
+					return '<x-table>' + row(table.header) + table.rows.map(row).join('') + '</x-table>';
+				},
+			},
+		};
+		const unaffected = render(rest, { resolveLanguage });
+		a.ok(unaffected.includes('<span class="heading">Title</span>'));
+		a.equal(render(pipe + rest, options),
+			'<x-table><x-row><x-th data-align="left">Left</x-th><x-th data-align="right">Right</x-th></x-row>' +
+			'<x-row><x-td data-align="left"><a href="/x?q=1&amp;v=2">a &amp; b</a></x-td>' +
+			'<x-td data-align="right"><strong>&lt;</strong></x-td></x-row></x-table>' + unaffected,
+		);
+	});
+
+	a.test('composes nested overrides and distinguishes fallback from suppression', a => {
+		let paragraphs = 0;
+		const options: CompileOptions = {
+			renderHooks: {
+				p: () => { paragraphs++; return undefined; },
+				em: (_em, { renderDefault }) => `<mark>${renderDefault()}</mark>`,
+				strong: () => '',
+				code: undefined,
+			},
+		};
+		const src = '> *& **hidden*** and `code`';
+		const expected = '<blockquote><p><mark><em>&amp; </em></mark> and <code>code</code></p></blockquote>\n';
+		const markdown = program(options);
+		const { root } = markdown.parse(src);
+		a.equal(paragraphs, 0);
+		a.equal(compiler(root, options), expected);
+		a.equal(markdown.compile(src).output, expected);
+		a.equal(render(src, options), expected);
+		a.equal(paragraphs, 3);
+	});
+
+	a.test('renders hooks in default lists and table cells', a => {
+		const lists: CompileOptions = {
+			renderHooks: {
+				li: (_li, { renderDefault }) => renderDefault().replace('<li>', '<li class="hook">'),
+				p: (_p, { renderDefault }) => `[${renderDefault()}]`,
+			},
+		};
+		a.equal(render('- tight', lists), '<ul><li class="hook">[tight]</li></ul>\n');
+		a.equal(render('2. loose\n\n3. item', lists),
+			'<ol start="2"><li class="hook">[<p>loose</p>]</li><li class="hook">[<p>item</p>]</li></ol>\n',
+		);
+		a.equal(render('| h |\n| :-: |\n| *cell* |', {
+			renderHooks: {
+				th: (_th, { renderDefault }) => renderDefault().replace('<th ', '<th class="hook" '),
+				td: (td, { renderNode }) => `<td data-align="${td.alignment}">${td.children.map(renderNode).join('')}</td>`,
+				em: (_em, { renderDefault }) => `<mark>${renderDefault()}</mark>`,
+			},
+		}), '<table><thead><tr><th class="hook" align="center">h</th></tr></thead>' +
+			'<tbody><tr><td data-align="center"><mark><em>cell</em></mark></td></tr></tbody></table>\n');
+	});
+
+	a.test('keeps list tightness when hooks explicitly render children', a => {
+		const ul: NonNullable<CompileOptions['renderHooks']>['ul'] =
+			(list, { renderNode }) => `<ul class="hook">${list.children.map(renderNode).join('')}</ul>`;
+		a.equal(render('- tight', { renderHooks: { ul } }),
+			'<ul class="hook"><li>tight</li></ul>\n',
+		);
+		const options: CompileOptions = {
+			renderHooks: {
+				ul,
+				li: (item, { renderNode }) => `<li class="hook">${item.children.map(renderNode).join('')}</li>`,
+			},
+		};
+		a.equal(render('- tight', options), '<ul class="hook"><li class="hook">tight</li></ul>\n');
+		a.equal(render('- loose\n\n- item', options),
+			'<ul class="hook"><li class="hook"><p>loose</p></li><li class="hook"><p>item</p></li></ul>\n',
+		);
+	});
+
 	a.test('embedded Markdown highlighting', highlightTests);
 	a.test('retains native context and stable folds across checkpoint windows', a => {
 		const value = '# One\nbody\n## Two\nbody\nTitle\n=====\nlast';

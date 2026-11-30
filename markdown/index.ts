@@ -54,6 +54,19 @@ type NodeMap = MakeNodeMap<NodeMapBase>;
 
 export type Node = NodeMap[keyof NodeMap];
 
+export interface RenderContext {
+	renderDefault(): string;
+	renderNode(node: Node): string;
+}
+
+export type RenderHooks = {
+	[Kind in keyof NodeMap]?: (node: NodeMap[Kind], context: RenderContext) => string | undefined;
+};
+
+export interface CompileOptions extends HighlightOptions {
+	renderHooks?: RenderHooks;
+}
+
 type BlockToken = ReturnType<ReturnType<typeof scannerBlock>['next']>;
 type InlineToken = ReturnType<ReturnType<typeof scannerInline>['next']>;
 type InlineBlockToken = Extract<
@@ -2062,9 +2075,13 @@ function parserBlock(
 	return root;
 }
 
-function renderChildren(children: Node[], tag?: string, options?: HighlightOptions) {
-	const text = children.map(node => compiler(node, options)).join('');
-	return tag ? `<${tag}>${text}</${tag}>` : text;
+type RenderPosition = 'child' | 'tight';
+type RenderNode = (node: Node, position?: RenderPosition) => string;
+
+function renderChildren(children: Node[], renderNode: RenderNode, tag?: string, position?: RenderPosition) {
+	let output = '';
+	for (const child of children) output += renderNode(child, position);
+	return tag ? `<${tag}>${output}</${tag}>` : output;
 }
 
 function escapeHtml(str: string) {
@@ -2146,34 +2163,21 @@ function nodeChildren(node: Node) {
 	}
 }
 
-function renderList(node: NodeMap['ul'] | NodeMap['ol'], options?: HighlightOptions) {
-	const result = [];
+function renderList(node: NodeMap['ul'] | NodeMap['ol'], renderNode: RenderNode) {
+	const position = node.loose ? 'child' : 'tight';
+	let output = '';
 	for (const li of node.children) {
 		if (li.kind !== 'li') break;
-		if (node.loose) result.push(renderChildren(li.children, li.kind, options));
-		else {
-			const children: string = li.children
-				.map(n =>
-					n.kind === 'p' ? renderChildren(n.children, undefined, options) : compiler(n, options),
-				)
-				.join('');
-			result.push(`<${li.kind}>${children}</${li.kind}>`);
-		}
+		output += renderNode(li, position);
 	}
-
-	return result.join('');
+	return output;
 }
 
-function renderTableCell<Kind extends 'td' | 'th'>(node: TableCell<Kind>, options?: HighlightOptions) {
-	const alignment = node.alignment ? ` align="${node.alignment}"` : '';
-	return `<${node.kind}${alignment}>${renderChildren(node.children, undefined, options)}</${node.kind}>`;
-}
-
-function renderTable(node: NodeMap['table'], options?: HighlightOptions) {
-	const header = node.header.map(cell => renderTableCell(cell, options)).join('');
+function renderTable(node: NodeMap['table'], renderNode: RenderNode) {
+	const header = renderChildren(node.header, renderNode, undefined, 'child');
 	const body = node.rows.length
 		? `<tbody>${node.rows
-				.map(row => `<tr>${row.map(cell => renderTableCell(cell, options)).join('')}</tr>`)
+				.map(row => renderChildren(row, renderNode, 'tr', 'child'))
 				.join('')}</tbody>`
 		: '';
 	return `<table><thead><tr>${header}</tr></thead>${body}</table>`;
@@ -2201,10 +2205,15 @@ function renderCode(value: string, language: string | undefined, options?: Highl
 	return result + escapeHtml(value.slice(end));
 }
 
-export function compiler(node: Node, options?: HighlightOptions): string {
+function renderBuiltin(
+	node: Node,
+	position?: RenderPosition,
+	renderNode: RenderNode = renderBuiltin,
+	options?: HighlightOptions,
+): string {
 	switch (node.kind) {
 		case 'root': {
-			const str = renderChildren(node.children, undefined, options);
+			const str = renderChildren(node.children, renderNode);
 			return str ? (str.endsWith('\n') ? str : str + '\n') : '';
 		}
 		case 'hr':
@@ -2229,27 +2238,36 @@ export function compiler(node: Node, options?: HighlightOptions): string {
 				: '';
 			return `<a href="${escapeHtml(
 				encodeUrl(node.href),
-			)}"${title}>${renderChildren(node.children, undefined, options)}</a>`;
+			)}"${title}>${renderChildren(node.children, renderNode)}</a>`;
 		}
 		case 'ol': {
 			const start = node.listStart;
 			const startStr = start && start !== '1' ? ` start="${start}"` : '';
-			return `<ol${startStr}>${renderList(node, options)}</ol>`;
+			return `<ol${startStr}>${renderList(node, renderNode)}</ol>`;
 		}
 		case 'blockquote': {
-			const value = renderChildren(node.children, undefined, options);
+			const value = renderChildren(node.children, renderNode);
 			return `<blockquote>${value || '\n'}</blockquote>`;
 		}
 		case 'em':
 		case 'strong':
+			return renderChildren(node.children, renderNode, node.kind);
 		case 'p':
-			return renderChildren(node.children, node.kind, options);
+			return renderChildren(node.children, renderNode, position === 'tight' ? undefined : 'p');
+		case 'li':
+			return position ? renderChildren(node.children, renderNode, 'li', position) : '';
 		case 'ul':
-			return `<ul>${renderList(node, options)}</ul>`;
+			return `<ul>${renderList(node, renderNode)}</ul>`;
 		case 'table':
-			return renderTable(node, options);
+			return renderTable(node, renderNode);
+		case 'td':
+		case 'th': {
+			if (!position) return '';
+			const alignment = node.alignment ? ` align="${node.alignment}"` : '';
+			return `<${node.kind}${alignment}>${renderChildren(node.children, renderNode)}</${node.kind}>`;
+		}
 		case 'heading':
-			return renderChildren(node.children, `h${node.level}`, options);
+			return renderChildren(node.children, renderNode, `h${node.level}`);
 		case 'block': {
 			const lang = node.info?.trimStart().split(/\s/, 1)[0];
 			const cls = lang
@@ -2259,7 +2277,7 @@ export function compiler(node: Node, options?: HighlightOptions): string {
 		}
 		case 'text':
 			return node.children
-				? renderChildren(node.children, undefined, options)
+				? renderChildren(node.children, renderNode)
 				: escapeHtml(decodeEntities(node.value));
 		case 'html':
 			return (
@@ -2271,7 +2289,39 @@ export function compiler(node: Node, options?: HighlightOptions): string {
 	}
 }
 
-export function program(options?: HighlightOptions) {
+function hasTightChildren(node: Node, position?: RenderPosition) {
+	return node.kind === 'ul' || node.kind === 'ol'
+		? !node.loose
+		: node.kind === 'li' && position === 'tight';
+}
+
+function createRenderer(options?: CompileOptions): RenderNode {
+	if (!options) return renderBuiltin;
+	const hooks = options.renderHooks;
+	if (!hooks) {
+		const renderNode: RenderNode = (node, position) => renderBuiltin(node, position, renderNode, options);
+		return renderNode;
+	}
+
+	const renderChild = (node: Node) => renderNode(node, 'child');
+	const renderTightChild = (node: Node) => renderNode(node, 'tight');
+	const renderNode = <Kind extends Node['kind']>(
+		node: Node & NodeMap[Kind] & { kind: Kind },
+		position?: RenderPosition,
+	): string => {
+		return hooks[node.kind]?.(node, {
+			renderDefault: () => renderBuiltin(node, position, renderNode, options),
+			renderNode: hasTightChildren(node, position) ? renderTightChild : renderChild,
+		}) ?? renderBuiltin(node, position, renderNode, options);
+	};
+	return renderNode;
+}
+
+export function compiler(node: Node, options?: CompileOptions): string {
+	return createRenderer(options)(node);
+}
+
+export function program(options?: CompileOptions) {
 	const api = ParserApi(scannerBlock);
 
 	function parse(src: string) {
@@ -2295,7 +2345,7 @@ export function program(options?: HighlightOptions) {
 	};
 }
 
-export function render(src: string, options?: HighlightOptions) {
+export function render(src: string, options?: CompileOptions) {
 	const md = program(options);
 	return md.compile(src).output;
 }
