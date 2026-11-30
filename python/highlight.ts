@@ -109,8 +109,8 @@ function* scan(window: HighlightWindow) {
 		}
 		const token = enrichHighlightToken(Object.assign(window.position(window.start + start, window.start + index, startLine), { kind }), kind);
 		if (kind === 'punctuation') {
-			token.foldStart = Number('([{'.includes(ch));
-			token.foldEnd = Number(')]}'.includes(ch));
+			token.foldStart = Number('[{'.includes(ch));
+			token.foldEnd = Number(']}'.includes(ch));
 		} else if (kind === 'string' && line > startLine) token.foldStart = token.foldEnd = 1;
 		yield token;
 	}

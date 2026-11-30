@@ -51,7 +51,19 @@ export default spec('python', it => {
 			a.equal(tokens[0] && text(tokens[0]), source);
 		}
 		const tokens = [...highlight().resume({ source: input('([{}]) "[]" # {}') })];
-		a.equalValues(tokens.map(token => [token.foldStart, token.foldEnd]), [[1, 0], [1, 0], [1, 0], [0, 1], [0, 1], [0, 1], [0, 0], [0, 0]]);
+		a.equalValues(tokens.map(token => [token.foldStart, token.foldEnd]), [[0, 0], [1, 0], [1, 0], [0, 1], [0, 1], [0, 0], [0, 0], [0, 0]]);
+	});
+	it.should('highlight multiline call parentheses without folding across a checkpoint', (a: TestApi) => {
+		const value = 'print(\n  42,\n)';
+		const source = input(value);
+		const highlighter = highlight();
+		const prefix = drain(highlighter.resume({ source, end: value.indexOf('\n') + 1 }));
+		const tokens = [...prefix.tokens, ...highlighter.resume({ source }, prefix.checkpoint)];
+		a.equalValues(
+			tokens.filter(token => ['(', ')'].includes(text(token)))
+				.map(token => [text(token), token.highlight, token.foldStart, token.foldEnd]),
+			[['(', 'punctuation', 0, 0], [')', 'punctuation', 0, 0]],
+		);
 	});
 	it.should('recover from incomplete strings and invalid characters', (a: TestApi) => {
 		for (const value of ['"unfinished', "'''unfinished", '$', '`', '\u0000'])

@@ -41,8 +41,20 @@ export default spec('go', it => {
 	it.should('fold multiline strings, comments and structural brackets only', (a: TestApi) => {
 		const tokens = [...highlight().resume({ source: input('([{}]) "[]" // {}\n`a\nb` /* x\ny */') })];
 		a.equalValues(tokens.map(token => [token.foldStart, token.foldEnd]), [
-			[1, 0], [1, 0], [1, 0], [0, 1], [0, 1], [0, 1], [0, 0], [0, 0], [1, 1], [1, 1],
+			[0, 0], [1, 0], [1, 0], [0, 1], [0, 1], [0, 0], [0, 0], [0, 0], [1, 1], [1, 1],
 		]);
+	});
+	it.should('highlight multiline call parentheses without folding across a checkpoint', (a: TestApi) => {
+		const value = 'println(\n  42,\n)';
+		const source = input(value);
+		const highlighter = highlight();
+		const prefix = drain(highlighter.resume({ source, end: value.indexOf('\n') + 1 }));
+		const tokens = [...prefix.tokens, ...highlighter.resume({ source }, prefix.checkpoint)];
+		a.equalValues(
+			tokens.filter(token => ['(', ')'].includes(text(token)))
+				.map(token => [text(token), token.highlight, token.foldStart, token.foldEnd]),
+			[['(', 'punctuation', 0, 0], [')', 'punctuation', 0, 0]],
+		);
 	});
 	it.should('recover from incomplete input and invalid characters', (a: TestApi) => {
 		for (const value of ['"unfinished', "'unfinished", '`unfinished', '/* unfinished', '$', '\u0000'])
