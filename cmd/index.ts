@@ -71,6 +71,8 @@ type BaseNodeMap = {
 	heredoc: {
 		value: string;
 		terminator: string;
+		quoted: boolean;
+		children: WordPartNode[];
 	};
 	command: {
 		parts: TermNode[];
@@ -167,6 +169,7 @@ type RedirectOperator =
 	| '>&';
 type RedirectNode = NodeMap['redirect'];
 type HereDocumentNode = NodeMap['heredoc'];
+type HereDocumentToken = Omit<HereDocumentNode, 'quoted' | 'children'>;
 type CommandNode = NodeMap['command'];
 type TypeNode = NodeMap['type'];
 type ParameterNode = NodeMap['parameter'];
@@ -455,24 +458,46 @@ function wordMetadata(children: WordPartNode[]) {
 	};
 }
 
-function readShellWord(token: Token<string>, signature = false, expansions = true): WordNode {
+function lastOffsetAtOrBefore<T>(values: readonly T[], offset: number, index: (value: T) => number) {
+	let low = 0, high = values.length;
+	while (low < high) {
+		const middle = Math.floor((low + high) / 2);
+		const value = values[middle];
+		if (value !== undefined && index(value) <= offset) low = middle + 1;
+		else high = middle;
+	}
+	return low - 1;
+}
+
+function lineStarts(source: string, start: number) {
+	const offsets = [start];
+	for (let index = source.indexOf('\n', start); index >= 0; index = source.indexOf('\n', index + 1))
+		offsets.push(index + 1);
+	return offsets;
+}
+
+type ScannerMode = 'word' | 'highlight';
+
+function readShellWord(token: Token<string>, signature = false, expansions = true, mode: ScannerMode | 'heredoc' = 'word'): WordNode {
 	const { source } = token;
-	const bounded = !expansions && token.end > token.start;
-	const limit = bounded ? token.end : source.length;
+	const hereDocument = mode === 'heredoc';
 	let index = token.start;
 	let compatReplacement = false;
+	let expansionStart = token.start;
+	const lines = hereDocument ? lineStarts(source, token.start) : undefined;
 	const position = (start: number, end = index) => ({
 		start, end, source,
-		line: token.line + source.slice(token.start, start).split('\n').length - 1,
+		line: token.line + (lines ? lastOffsetAtOrBefore(lines, start, offset => offset)
+			: source.slice(token.start, start).split('\n').length - 1),
 	});
 	function fail(message: string): never {
-		throw new CompilerError(message, position(token.start));
+		throw new CompilerError(message, position(expansionStart));
 	}
 	const literal = (start: number, value: string): NodeMap['literal'] => ({
 		kind: 'literal', ...position(start), value,
 	});
 	function enclosed() {
-		const scanner = createScanner(source);
+		const scanner = createScanner(source, undefined, mode === 'highlight' ? mode : 'word');
 		scanner.backtrack(position(index));
 		const state: HereDocumentState = { pending: undefined };
 		let depth = 1;
@@ -482,7 +507,7 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 			if (token.kind === 'eof') fail('Unterminated () expansion');
 			if (token.kind === '(') depth++;
 			if (token.kind === ')' && !--depth) return;
-			const document = takeHereDocument(token, state);
+			const document = takeHereDocument(token, state, scanner.word);
 			if (document) scanner.queueHereDocument(document);
 			if (token.kind === 'newline') {
 				scanner.consumeHereDocuments(token.end, token.line);
@@ -545,10 +570,22 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		compatReplacement = previous;
 		return { operand, replacement };
 	}
-	function parameter(doubleQuoted = false): NodeMap['parameterExpansion'] {
+	function parameterOperands(operator: ParameterOperator, doubleQuoted: boolean) {
+		return isReplacementOperator(operator)
+			? parameterReplacement(operator, doubleQuoted && !hereDocument)
+			: { operand: word('}', doubleQuoted && !['#', '##', '%', '%%'].includes(operator), false, true) };
+	}
+	function parameter(doubleQuoted = false): NodeMap['parameterExpansion'] | WordPartNode[] {
 		const start = index++;
 		const braced = source[index] === '{';
 		if (braced) index++;
+		function unsupported(message: string) {
+			if (!hereDocument) fail(message);
+			const operand = word('}', false, false, true);
+			if (source[index] !== '}') fail('Unterminated {} expansion');
+			index++;
+			return operand.children;
+		}
 		const indirect = braced && source[index] === '!' && isNameStart(source.charAt(index + 1));
 		let operator: ParameterOperator = '';
 		if (indirect) index++;
@@ -557,19 +594,23 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 			index++;
 		}
 		// Indirection here supports identifiers, not array references.
-		const name = parameterName(braced && !indirect);
+		let name: NodeMap['literal'];
+		try {
+			name = parameterName(braced && !indirect);
+		} catch (diagnostic) {
+			if (!(diagnostic instanceof CompilerError)) throw diagnostic;
+			return unsupported(diagnostic.message);
+		}
 		let words: { operand: WordNode; replacement?: WordNode } | undefined;
 		if (braced) {
 			if (source[index] !== '}') {
-				if (operator) fail('Unexpected operator after parameter length');
+				if (operator) return unsupported('Unexpected operator after parameter length');
 				const matched = parameterOperators.find(op => source.startsWith(op, index));
-				if (!matched) fail('Expected parameter expansion operator');
-				if (indirect && matched !== ':-') fail('Unsupported indirect parameter expansion operator');
+				if (!matched) return unsupported('Expected parameter expansion operator');
+				if (indirect && matched !== ':-') return unsupported('Unsupported indirect parameter expansion operator');
 				operator = matched;
 				index += operator.length;
-				words = isReplacementOperator(operator)
-					? parameterReplacement(operator, doubleQuoted)
-					: { operand: word('}', doubleQuoted && !['#', '##', '%', '%%'].includes(operator), false, true) };
+				words = parameterOperands(operator, doubleQuoted);
 			}
 			if (source[index] !== '}') fail('Unterminated {} expansion');
 			index++;
@@ -617,10 +658,10 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		index++;
 		return { kind: 'quoted', ...position(start), quote: style, children };
 	}
-	function escaped(doubleQuoted: boolean): NodeMap['escape'] {
+	function escaped(doubleQuoted: boolean, hereDocument: boolean): NodeMap['escape'] {
 		const start = index++;
 		const next = source.charAt(index);
-		if (next && (!doubleQuoted || '$`"\\\n'.includes(next))) index++;
+		if (next && (!doubleQuoted || (hereDocument ? '$`\\\n' : '$`"\\\n').includes(next))) index++;
 		const value = next === '\n' ? '' : index > start + 1 ? next : '\\';
 		return { kind: 'escape', ...position(start), value };
 	}
@@ -633,11 +674,11 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		return (!doubleQuoted && (ch === "'" || ch === '"' || (ch === '$' && (next === "'" || next === '"')))) ||
 			(operand && ch === '"');
 	}
-	function special(doubleQuoted: boolean, operand: boolean): WordPartNode | undefined {
+	function special(doubleQuoted: boolean, operand: boolean, hereDocument = false): WordPartNode | WordPartNode[] | undefined {
 		const start = index;
 		const ch = source.charAt(index);
 		const next = source.charAt(index + 1);
-		if (ch === '\\') return escaped(doubleQuoted);
+		if (ch === '\\') return escaped(doubleQuoted, hereDocument);
 		if (quoteStart(doubleQuoted, operand)) return quoted();
 		if (processStart(doubleQuoted) || ch === '`' || (ch === '$' && next === '(')) {
 			const part = substitution();
@@ -656,7 +697,6 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		return undefined;
 	}
 	function boundary(doubleQuoted: boolean) {
-		if (bounded) return false;
 		const ch = source.charAt(index);
 		return (!processStart(doubleQuoted) && isControl(ch)) || (signature && ':,=?'.includes(ch));
 	}
@@ -668,7 +708,7 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		const start = index;
 		const children: WordPartNode[] = [];
 		let parentheses = 0;
-		while (index < limit) {
+		while (index < source.length) {
 			if (stop) {
 				if (!parentheses && (typeof stop === 'string'
 					? source.startsWith(stop, index)
@@ -676,7 +716,8 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 			} else if (boundary(doubleQuoted)) break;
 			const partStart = index;
 			const part = special(doubleQuoted, operand);
-			if (part) children.push(part);
+			if (Array.isArray(part)) children.push(...part);
+			else if (part) children.push(part);
 			else {
 				const ch = source.charAt(index++);
 				if (arithmetic && ch === '(') parentheses++;
@@ -691,14 +732,97 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		}
 		return { kind: 'word', ...position(start), children, ...wordMetadata(children) };
 	}
-	return word();
+	if (!hereDocument) return word();
+	const children: WordPartNode[] = [];
+	function addSubstitution(part: WordPartNode) {
+		if (part.kind === 'commandSubstitution' ||
+			(part.kind === 'parameterExpansion' && part.children.some(child => child.kind === 'word' && child.hasCommandSubstitution)) ||
+			(part.kind === 'arithmeticExpansion' && part.body.hasCommandSubstitution) ||
+			(part.kind === 'quoted' && wordMetadata(part.children).hasCommandSubstitution)) children.push(part);
+	}
+	while (index < source.length) {
+		expansionStart = index;
+		const part = special(true, false, true);
+		if (!part) index++;
+		else if (Array.isArray(part)) part.forEach(addSubstitution);
+		else addSubstitution(part);
+	}
+	return { kind: 'word', ...position(token.start), children, ...wordMetadata(children) };
 }
 
-function createScanner(source: string, context?: ScannerContext) {
+interface SourceRange {
+	start: number;
+	end: number;
+}
+
+type SourcePosition = Pick<Token<string>, 'start' | 'end' | 'line'>;
+type OriginalPosition = (position: SourcePosition, includeLeadingGaps?: boolean) => SourcePosition & { source: string };
+
+function relocate(node: Node & { children?: readonly Node[] }, original: OriginalPosition, restoreRaw = false) {
+	const position = original(node, restoreRaw && node.kind === 'heredoc');
+	if (restoreRaw && node.kind === 'heredoc') {
+		const valueEnd = node.terminator && node.value
+			? original({ start: node.start, end: node.end - node.terminator.length, line: node.line }).end
+			: node.terminator ? position.start : position.end;
+		node.value = position.source.slice(position.start, valueEnd);
+		node.terminator = position.source.slice(valueEnd, position.end);
+	}
+	Object.assign(node, position);
+	if (node.children) for (const child of node.children) relocate(child, original, restoreRaw);
+}
+
+function hereDocumentInput(body: HereDocumentToken, gaps: SourceRange[]) {
+	const { source } = body;
+	const first = { index: 0, offset: body.start, line: body.line };
+	const locations = [first];
+	const chunks: string[] = [];
+	let cursor = body.start;
+	let length = 0;
+	let line = body.line;
+	for (const gap of gaps) {
+		chunks.push(source.slice(cursor, gap.start));
+		length += gap.start - cursor;
+		line += source.slice(gap.start, gap.end).split('\n').length - 1;
+		locations.push({ index: length, offset: gap.end - length, line });
+		cursor = gap.end;
+	}
+	chunks.push(source.slice(cursor, body.end - body.terminator.length));
+	function locate(index: number) {
+		return locations[lastOffsetAtOrBefore(locations, index, location => location.index)] ?? first;
+	}
+	const original: OriginalPosition = (position, includeLeadingGaps = false) => {
+		const location = locate(position.start - Number(includeLeadingGaps));
+		const start = location.offset + position.start;
+		return {
+			start,
+			end: position.end > position.start ? locate(position.end - 1).offset + position.end : start,
+			line: location.line + position.line,
+			source,
+		};
+	};
+	return { input: chunks.join(''), original };
+}
+
+interface QueuedHereDocument {
+	delimiter: string;
+	stripTabs: boolean;
+	quoted: boolean;
+	redirect?: RedirectNode;
+}
+
+function hereDocumentDelimiter(word: WordNode, stripTabs: boolean): QueuedHereDocument {
+	return {
+		delimiter: word.value ?? text(word),
+		stripTabs,
+		quoted: word.children.some(part => part.kind === 'quoted' || (part.kind === 'escape' && part.value !== '')),
+	};
+}
+
+function createScanner(source: string, context?: ScannerContext, mode: ScannerMode = 'word') {
 	const { current, eof, tk, matchString, matchUntil, error, skip, backtrack } = ScannerApi({
 		source, context,
 	});
-	const hereDocuments: { redirect?: RedirectNode; delimiter: string; stripTabs: boolean }[] = [];
+	const hereDocuments: QueuedHereDocument[] = [];
 	const words = new WeakMap<object, WordNode>();
 	let signature = false;
 	let delimiter = false;
@@ -706,7 +830,7 @@ function createScanner(source: string, context?: ScannerContext) {
 	function scanWord() {
 		const start = tk('word', 0);
 		let word: WordNode;
-		try { word = readShellWord(start, signature, !delimiter); }
+		try { word = readShellWord(start, signature, !delimiter, mode); }
 		catch (value) {
 			if (!(value instanceof CompilerError)) throw value;
 			throw error(value.message, value.position.end - start.start);
@@ -753,54 +877,77 @@ function createScanner(source: string, context?: ScannerContext) {
 	return {
 		next,
 		backtrack,
-		queueHereDocument(document: { delimiter: string; stripTabs: boolean; redirect?: RedirectNode }) {
+		queueHereDocument(document: QueuedHereDocument) {
 			hereDocuments.push(document);
 		},
-		consumeHereDocuments(start: number, line: number) {
+		consumeHereDocuments(start: number, line: number,
+			onBody?: (body: HereDocumentToken, document: QueuedHereDocument, gaps: SourceRange[]) => void) {
 			let cursor = start;
+			let bodyLine = line + 1;
 			const missing: string[] = [];
-			const bodies: HereDocumentNode[] = [];
+			const bodies: HereDocumentToken[] = [];
 			for (const document of hereDocuments.splice(0)) {
 				const bodyStart = cursor;
+				const firstLine = bodyLine;
+				const gaps: SourceRange[] = [];
 				let terminator = '';
 				while (cursor < source.length) {
-					const end = source.indexOf('\n', cursor);
-					const lineEnd = end < 0 ? source.length : end;
-					const value = source.slice(cursor, lineEnd).replace(/\r$/, '');
-					if ((document.stripTabs ? value.replace(/^\t+/, '') : value) === document.delimiter) {
-						terminator = source.slice(cursor, end < 0 ? lineEnd : end + 1);
+					const lineStart = cursor;
+					const gapCount = gaps.length;
+					if (document.stripTabs) {
+						while (source[cursor] === '\t') cursor++;
+						if (onBody && !document.quoted && cursor !== lineStart)
+							gaps.push({ start: lineStart, end: cursor });
+					}
+					let value = '';
+					for (;;) {
+						const end = source.indexOf('\n', cursor);
+						const lineEnd = end < 0 ? source.length : end;
+						const chunk = source.slice(cursor, lineEnd);
+						let trailing = lineEnd;
+						if (mode !== 'highlight' && !document.quoted && end >= 0) {
+							while (trailing > cursor && source[trailing - 1] === '\\') trailing--;
+						}
 						cursor = end < 0 ? lineEnd : end + 1;
+						if (end >= 0) bodyLine++;
+						if ((lineEnd - trailing) % 2) {
+							value += chunk.slice(0, -1);
+							if (onBody) gaps.push({ start: end - 1, end: cursor });
+						} else {
+							value += chunk;
+							break;
+						}
+					}
+					if (value.replace(/\r$/, '') === document.delimiter) {
+						terminator = source.slice(lineStart, cursor);
+						gaps.length = gapCount;
 						break;
 					}
-					cursor = end < 0 ? lineEnd : end + 1;
 				}
 				if (!terminator)
 					missing.push(document.delimiter);
-				const body: HereDocumentNode = {
+				const body: HereDocumentToken = {
 					kind: 'heredoc',
 					value: source.slice(bodyStart, cursor - terminator.length),
 					terminator,
 					start: bodyStart,
 					end: cursor,
-					line: line + source.slice(start, bodyStart).split('\n').length,
+					line: firstLine,
 					source,
 				};
-				if (document.redirect) {
-					document.redirect.body = body;
-					document.redirect.children.push(body);
-				}
+				onBody?.(body, document, gaps);
 				bodies.push(body);
 			}
 			backtrack({
 				start: cursor,
 				end: cursor,
-				line: line + source.slice(start, cursor).split('\n').length,
+				line: bodyLine,
 				source,
 			});
 			return { missing, bodies };
 		},
 		word(token: Token<string>) {
-			return words.get(token) ?? readShellWord(token);
+			return words.get(token) ?? readShellWord(token, false, true, mode);
 		},
 		setSignature(value: boolean) {
 			signature = value;
@@ -817,9 +964,9 @@ interface HereDocumentState {
 	pending: boolean | undefined;
 }
 
-function takeHereDocument(token: ScannerToken | TokenizerError, state: HereDocumentState) {
+function takeHereDocument(token: ScannerToken | TokenizerError, state: HereDocumentState, word: (token: Token<string>) => WordNode) {
 	if (token.kind === 'word' && state.pending !== undefined) {
-		const document = { delimiter: readShellWord(token, false, false).value ?? text(token), stripTabs: state.pending };
+		const document = hereDocumentDelimiter(word(token), state.pending);
 		state.pending = undefined;
 		return document;
 	}
@@ -831,18 +978,19 @@ function takeHereDocument(token: ScannerToken | TokenizerError, state: HereDocum
 export function highlightHereDocuments(source: string) {
 	const documents: { delimiter: string; stripTabs: boolean }[] = [];
 	const state: HereDocumentState = { pending: undefined };
-	for (const token of tokenize(scan, source)) {
-		const document = takeHereDocument(token, state);
-		if (document) documents.push(document);
+	const scanner = createScanner(source, undefined, 'highlight');
+	for (const token of tokenize(() => scanner, source)) {
+		const document = takeHereDocument(token, state, scanner.word);
+		if (document) documents.push({ delimiter: document.delimiter, stripTabs: document.stripTabs });
 	}
 	return documents;
 }
 
 export function scanHighlight(source: string, context?: ScannerContext) {
-	const scanner = createScanner(source, context);
+	const scanner = createScanner(source, context, 'highlight');
 	const state: HereDocumentState = { pending: undefined };
 	let queued = false;
-	let bodies: HereDocumentNode[] = [];
+	let bodies: HereDocumentToken[] = [];
 	let bodyIndex = 0;
 	function next() {
 		const body = bodies[bodyIndex];
@@ -851,7 +999,7 @@ export function scanHighlight(source: string, context?: ScannerContext) {
 			return body;
 		}
 		const token = scanner.next();
-		const document = takeHereDocument(token, state);
+		const document = takeHereDocument(token, state, scanner.word);
 		if (document) {
 			scanner.queueHereDocument(document);
 			queued = true;
@@ -919,7 +1067,30 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		return bodies;
 	}
 	function reportMissingHereDocuments(start: number, line: number) {
-		const { missing, bodies } = scanner.consumeHereDocuments(start, line);
+		const bodies: HereDocumentNode[] = [];
+		const { missing } = scanner.consumeHereDocuments(start, line, (token, document, gaps) => {
+			const redirect = document.redirect;
+			if (!redirect) return;
+			const body: HereDocumentNode = { ...token, quoted: document.quoted, children: [] };
+			if (!document.quoted && /[$`]/.test(body.value)) {
+				const { input, original } = hereDocumentInput(token, gaps);
+				if (/\$\((?!\()|`/.test(input)) {
+					try {
+						const word = readShellWord({ kind: 'word', start: 0, end: input.length, line: 0, source: input },
+							false, true, 'heredoc');
+						body.children = word.children;
+						parseBodies(body.children, input, original);
+						for (const part of body.children) relocate(part, original, true);
+					} catch (diagnostic) {
+						if (!(diagnostic instanceof CompilerError)) throw diagnostic;
+						pushError(error(diagnostic.message, original(diagnostic.position)));
+					}
+				}
+			}
+			redirect.body = body;
+			redirect.children.push(body);
+			bodies.push(body);
+		});
 		for (const delimiter of missing)
 			pushError(error(`Unterminated here document "${delimiter}"`, {
 				start: source.length,
@@ -930,53 +1101,54 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		return bodies;
 	}
 
-	function parseWord(): WordNode {
-		const token = current();
-		if (token.kind !== 'word') throw error('Expected shell word', token);
-		next();
-		const word = scanner.word(token);
-		function parseBodies(node: WordPartNode) {
+	function parseBodies(parts: WordPartNode[], inputSource = source, parentPosition?: OriginalPosition) {
+		function visit(node: WordPartNode) {
 			if (node.kind === 'commandSubstitution' || node.kind === 'processSubstitution') {
 				const offset = node.body.start;
 				const end = node.body.end;
 				const offsets: number[] = [];
-				let input = source.slice(offset, end);
+				let input = inputSource.slice(offset, end);
 				if (node.kind === 'commandSubstitution' && node.backticks) {
 					input = '';
 					for (let index = offset; index < end; index++) {
 						offsets.push(index);
-						if (source[index] === '\\' && '$`\\'.includes(source.charAt(index + 1))) index++;
-						input += source.charAt(index);
+						if (inputSource[index] === '\\' && '$`\\'.includes(inputSource.charAt(index + 1))) index++;
+						input += inputSource.charAt(index);
 					}
 					offsets.push(end);
 				}
 				const parser = createParser(input, options);
 				const root = parser.parse();
-				const line = source.slice(0, offset).split('\n').length - 1;
-				function original(position: Pick<Token<string>, 'start' | 'end' | 'line'>) {
+				const line = node.body.line;
+				function original(position: SourcePosition) {
 					const start = offsets[position.start] ?? offset + position.start;
 					return {
 						start,
 						end: offsets[position.end] ?? offset + position.end,
 						line: line + position.line,
-						source,
+						source: inputSource,
 					};
 				}
-				function relocate(child: Token<string> & { children?: readonly Node[] }) {
-					Object.assign(child, original(child));
-					if (child.children) for (const nested of child.children) relocate(nested);
-				}
-				relocate(root);
+				relocate(root, original);
 				node.body = root;
 				node.children = [root];
-				for (const diagnostic of parser.errors)
-					pushError(error(diagnostic.message, original(diagnostic.position)));
-			} else if (node.kind === 'quoted') node.children.forEach(parseBodies);
+				for (const diagnostic of parser.errors) {
+					const position = original(diagnostic.position);
+					pushError(error(diagnostic.message, parentPosition?.(position) ?? position));
+				}
+			} else if (node.kind === 'quoted') node.children.forEach(visit);
 			else if (node.kind === 'parameterExpansion') {
-				for (const child of node.children) if (child.kind === 'word') child.children.forEach(parseBodies);
-			} else if (node.kind === 'arithmeticExpansion') node.body.children.forEach(parseBodies);
+				for (const child of node.children) if (child.kind === 'word') child.children.forEach(visit);
+			} else if (node.kind === 'arithmeticExpansion') node.body.children.forEach(visit);
 		}
-		word.children.forEach(parseBodies);
+		parts.forEach(visit);
+	}
+	function parseWord(): WordNode {
+		const token = current();
+		if (token.kind !== 'word') throw error('Expected shell word', token);
+		next();
+		const word = scanner.word(token);
+		parseBodies(word.children);
 		return word;
 	}
 
@@ -1050,11 +1222,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		};
 		if (operator.kind === '<<' || operator.kind === '<<-') {
 			hasHereDocuments = true;
-			scanner.queueHereDocument({
-				redirect,
-				delimiter: target.value ?? text(target),
-				stripTabs: operator.kind === '<<-',
-			});
+			scanner.queueHereDocument({ ...hereDocumentDelimiter(target, operator.kind === '<<-'), redirect });
 		}
 		return redirect;
 	}

@@ -177,6 +177,8 @@ export default spec('cmd', s => {
 				'cat <<CMD\nCMD',
 				'cat <<CMD\n',
 				'cat <<CMD\r\nif true; then echo 42; fi\r\nCMD\r\necho after',
+				'cat <<CMD\ncontinued\\\nCMD\nif true; then echo body; fi\nCMD\necho after',
+				'echo $(cat <<EOF\ncontinued\\\nEOF\n)\nEOF\n)\n',
 			]) {
 				const source = highlightSource(value);
 				const expected = drain(embedded.resume({ source })).tokens;
@@ -988,6 +990,113 @@ export default spec('cmd', s => {
 					],
 					[IrKind.Command, [IrKind.Word, 'echo'], [IrKind.Word, 'done']],
 				],
+			]);
+		});
+
+		it.should('expose executable substitutions and their source positions in an expanding here document', (a: TestApi) => {
+			const source = [
+				'cat >known_hosts <<-EOF',
+				"\t${value//'$(ignored)'/b}",
+				'\t${items[$i]} ${value//a/"$(printf replacement)"}',
+				"\t'$(ssh-keyscan example.invalid)'",
+				'\t"`printf key`" ${key:-$(printf fallback)} $((1 + $(printf 2)))',
+				'\t\\$(ignored) \\`ignored\\` <(ignored) \\\\$(printf paired)',
+				'\t$\\',
+				'(printf "%s" "$(prin\\',
+				'tf nested)")',
+				'\tEO\\',
+				'F',
+				'echo after',
+			].join('\n');
+			const cmd = program();
+			const parsed = cmd.parse(source);
+			a.equalValues(parsed.errors, []);
+			const list = parsed.root.children[0];
+			a.assert(list?.kind === 'list');
+			const first = list.children[0];
+			a.assert(first?.kind === 'command');
+			const body = first.redirects[1]?.body;
+			a.assert(body?.kind === 'heredoc');
+			a.equal(body.quoted, false);
+			a.equal(body.start, source.indexOf('\t'));
+			a.equal(body.end, source.indexOf('echo after'));
+			a.equal(body.line, 1);
+			a.equal(body.value, source.slice(body.start, source.indexOf('\tEO')));
+			a.equal(body.terminator, '\tEO\\\nF\n');
+			a.equal(list.children.length, 2);
+			const substitutions = (node: Node & { children?: readonly Node[] }): Node[] => [
+				...(node.kind === 'commandSubstitution' ? [node] : []),
+				...(node.children?.flatMap(substitutions) ?? []),
+			];
+			const commands = substitutions(body);
+			a.equalValues(commands.map(node => [node.source === source, node.line, source.slice(node.start, node.end)]), [
+				[true, 2, '$(printf replacement)'],
+				[true, 3, '$(ssh-keyscan example.invalid)'],
+				[true, 4, '`printf key`'],
+				[true, 4, '$(printf fallback)'],
+				[true, 4, '$(printf 2)'],
+				[true, 5, '$(printf paired)'],
+				[true, 6, '$\\\n(printf "%s" "$(prin\\\ntf nested)")'],
+				[true, 7, '$(prin\\\ntf nested)'],
+			]);
+			const nested = commands.at(-1);
+			a.assert(nested?.kind === 'commandSubstitution');
+			const nestedList = nested.body.children[0];
+			a.assert(nestedList?.kind === 'list');
+			const nestedCommand = nestedList.children[0];
+			a.assert(nestedCommand?.kind === 'command');
+			const name = nestedCommand.parts[0];
+			a.assert(name?.kind === 'word');
+			a.equal(name.value, 'printf');
+			const index = source.indexOf('ssh-keyscan');
+			const executable = findNodeAtIndex(parsed.root, index);
+			a.equal(executable?.kind, 'literal');
+			a.equal(executable?.start, index);
+			a.equal(cmd.compile(source).output, source.replace('cat >known_hosts <<-EOF', 'cat > known_hosts <<- EOF'));
+		});
+
+		it.should('keep quoted here documents literal and bound expansion errors to the body', (a: TestApi) => {
+			for (const delimiter of ["'EOF'", '"EOF"', "E'O'F", '\\EOF']) {
+				const source = 'cat <<' + delimiter + '\n$(unterminated\nEOF\necho after';
+				const parsed = program().parse(source);
+				a.equalValues(parsed.errors, []);
+				const list = parsed.root.children[0];
+				a.assert(list?.kind === 'list');
+				const first = list.children[0];
+				a.assert(first?.kind === 'command');
+				const body = first.redirects[0]?.body;
+				a.assert(body?.kind === 'heredoc');
+				a.equal(body.quoted, true);
+				a.equal(body.value, '$(unterminated\n');
+				a.equalValues(body.children, []);
+				a.equal(list.children.length, 2);
+			}
+			const source = 'cat <<E\\\nOF\n$(unterminated\nEOF\necho after )';
+			const parsed = program().parse(source);
+			a.assert(parsed.errors.some(error => error.message === 'Unterminated () expansion' &&
+				error.position.start === source.indexOf('$(') && error.position.end <= source.lastIndexOf('EOF')));
+			const list = parsed.root.children[0];
+			a.assert(list?.kind === 'list');
+			const after = list.children[1];
+			a.assert(after?.kind === 'command');
+			a.equal(compiler(after), 'echo after');
+			a.equalValues(program().parse('cat <<EOF\n${value//a/b}\nEOF').errors, []);
+		});
+
+		it.should('preserve raw nested here documents inside a tab-stripped here document', (a: TestApi) => {
+			const source = "cat <<-OUTER\n\t$(cat <<'INNER' <<'EMPTY'\n\tcontents\n\tINNER\n\tEMPTY\n\t)\n\tOUTER";
+			const { root, errors } = program().parse(source);
+			a.equalValues(errors, []);
+			const documents = (node: Node & { children?: readonly Node[] }): Node[] => [
+				...(node.kind === 'heredoc' ? [node] : []),
+				...(node.children?.flatMap(documents) ?? []),
+			];
+			a.equalValues(documents(root).slice(1).map(node => {
+				a.assert(node.kind === 'heredoc');
+				return [node.line, node.start, node.value, node.terminator, source.slice(node.start, node.end)];
+			}), [
+				[2, source.indexOf('\tcontents'), '\tcontents\n', '\tINNER\n', '\tcontents\n\tINNER\n'],
+				[4, source.indexOf('\tEMPTY'), '', '\tEMPTY\n', '\tEMPTY\n'],
 			]);
 		});
 
