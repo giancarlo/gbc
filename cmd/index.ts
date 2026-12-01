@@ -103,6 +103,8 @@ type BaseNodeMap = {
 	for: {
 		variable: WordNode;
 		words?: WordNode[];
+		hereDocumentsBeforeIn?: HereDocumentNode[];
+		hereDocumentsBeforeDo?: HereDocumentNode[];
 		body: ListNode;
 		redirects?: RedirectNode[];
 		children: (WordNode | ListNode | RedirectNode)[];
@@ -1266,7 +1268,8 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		const variable = parseWord();
 		if (!isPortableName(variable))
 			throw error('Expected portable loop variable', variable);
-		const beforeIn = consumeLinebreak();
+		const hereDocumentsBeforeIn: HereDocumentNode[] = [];
+		const beforeIn = consumeLinebreak(hereDocumentsBeforeIn);
 		const hasIn = isKeyword('in');
 		const words: WordNode[] | undefined = hasIn ? [] : undefined;
 		if (words) {
@@ -1279,13 +1282,11 @@ function createParser(source: string, options: ProgramOptions = {}) {
 			)
 				words.push(parseWord());
 		}
-		let separated = !words && beforeIn;
-		if (current().kind === ';') {
-			next();
-			consumeLinebreak();
-			separated = true;
-		} else if (consumeLinebreak()) separated = true;
-		if (!separated)
+		const hasSemicolon = current().kind === ';';
+		if (hasSemicolon) next();
+		const hereDocumentsBeforeDo: HereDocumentNode[] = [];
+		const beforeDo = consumeLinebreak(hereDocumentsBeforeDo);
+		if (!hasSemicolon && !beforeDo && (hasIn || !beforeIn))
 			throw error('Expected ";" or newline before "do"', current());
 		consumeKeyword('do');
 		const body = parseList(['done']);
@@ -1298,6 +1299,8 @@ function createParser(source: string, options: ProgramOptions = {}) {
 			kind: 'for',
 			variable,
 			words,
+			...(hereDocumentsBeforeIn.length && { hereDocumentsBeforeIn }),
+			...(hereDocumentsBeforeDo.length && { hereDocumentsBeforeDo }),
 			body,
 			...(redirects.length && { redirects }),
 			children: [variable, ...words ?? [], body, ...redirects],
@@ -1616,6 +1619,19 @@ function compileRedirects(redirects: readonly RedirectNode[] = []) {
 	return redirects.map(redirect => ` ${compileNode(redirect)}`).join('');
 }
 
+function compileForHeader(node: ForNode): string {
+	const words = node.words?.map(word => compileNode(word)).join(' ');
+	const beforeIn = node.hereDocumentsBeforeIn
+		? '\n' + node.hereDocumentsBeforeIn.map(compileNode).join('')
+		: node.words ? ' ' : '';
+	const header = `for ${compileNode(node.variable)}${beforeIn}${
+		node.words ? `in${words ? ` ${words}` : ''}` : ''
+	}`;
+	if (node.hereDocumentsBeforeDo)
+		return `${header};\n${node.hereDocumentsBeforeDo.map(compileNode).join('')}`;
+	return !node.words && node.hereDocumentsBeforeIn ? header : `${header}; `;
+}
+
 function compileNode(node: Node): string {
 	switch (node.kind) {
 		case 'root':
@@ -1648,13 +1664,8 @@ function compileNode(node: Node): string {
 			if (!node.body)
 				throw new Error('Cannot emit IDE declaration as POSIX shell');
 			return `${compileNode(node.name)}() ${compileNode(node.body)}${compileRedirects(node.redirects)}`;
-		case 'for': {
-			const words = node.words?.map(word => compileNode(word)).join(' ');
-			const header = node.words
-				? `for ${compileNode(node.variable)} in${words ? ` ${words}` : ''}`
-				: `for ${compileNode(node.variable)}`;
-			return `${header}; do ${compileTerminatedList(node.body)} done${compileRedirects(node.redirects)}`;
-		}
+		case 'for':
+			return `${compileForHeader(node)}do ${compileTerminatedList(node.body)} done${compileRedirects(node.redirects)}`;
 		case 'while':
 			return `while ${compileTerminatedList(node.condition)} do ${compileTerminatedList(node.body)} done${compileRedirects(node.redirects)}`;
 		case 'if': {

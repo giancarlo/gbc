@@ -1270,6 +1270,36 @@ export default spec('cmd', s => {
 			]);
 		});
 
+		it.should('emit pending here documents at the for header newline', (a: TestApi) => {
+			const cmd = program();
+			const document = '\npayload\nEOF\n';
+			for (const [keyword, header, emittedHeader = header] of [
+				['while', `for x in a;${document}`],
+				['if', `for x in a${document}`, `for x in a;${document}`],
+				['if', `for x${document}in a; `],
+				['if', `for x${document}`],
+			] as const) {
+				const [startBody, end] = keyword === 'while' ? ['do', 'done'] : ['then', 'fi'];
+				const source = `${keyword} cat <<EOF; ${startBody} ${header}do echo ok; done; ${end}`;
+				const { ast, output, errors } = cmd.compile(source);
+				a.equalValues(errors, []);
+				const list = ast.children[0];
+				a.assert(list?.kind === 'list', 'Expected command list');
+				const outer = list.children[0];
+				a.assert(outer?.kind === keyword, 'Expected outer compound command');
+				const condition = outer.condition.children[0];
+				a.equal(outer.body.children[0]?.kind, 'for');
+				a.assert(condition?.kind === 'command', 'Expected condition command');
+				const redirect = condition.redirects[0];
+				a.equal(redirect?.body?.value, 'payload\n');
+				a.equal(redirect?.children.at(-1), redirect?.body);
+				a.equal(output, `${keyword} cat << EOF ; ${startBody} ${emittedHeader}do echo ok ; done ; ${end}`);
+				const reparsed = cmd.parse(output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(reparsed.root), cmd.ir(ast));
+			}
+		});
+
 		it.should('parse omitted, empty, and nested POSIX for lists', (a: TestApi) => {
 			const parsed = program().parse(
 				'for outer\ndo for inner in; do echo ok; done; done',
