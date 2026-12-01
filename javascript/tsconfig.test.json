@@ -1,5 +1,5 @@
 {
 	"extends": "./tsconfig.json",
-	"files": ["test.ts"],
+	"files": ["test.ts", "test-benchmark.ts", "test-fixtures.ts"],
 	"references": [{ "path": "." }]
 }

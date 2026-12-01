@@ -2,17 +2,9 @@ import { highlight as createHighlight } from './highlight.js';
 import { spec } from '@cxl/spec';
 import { text, tokenize } from '@cxl/gbc.sdk';
 import { scan } from './index.js';
+import { drain, highlightSource } from './test-fixtures.js';
 
 const highlight = createHighlight();
-
-const benchmarkSource = `export class Point {
-	constructor(x, y) {
-		this.x = x;
-		this.y = y;
-	}
-}
-export const length = ({ x, y }) => Math.sqrt(x ** 2 + y ** 2);
-`.repeat(100);
 
 const tokens = (source: string) =>
 	[...tokenize(scan, source)].map(token => [
@@ -367,46 +359,4 @@ export default spec('javascript', it => {
 		commented.backtrack(comment);
 		a.equal(commented.next().kind, 'regex');
 	});
-
-	it.should('tokenize editor-sized source', a =>
-		a.benchmark(() => [...tokenize(scan, benchmarkSource)].length, {
-			warmup: 50,
-			sampleTime: 20,
-			samples: 10,
-		}),
-	);
-	it.should('highlight editor-sized source', a =>
-		a.benchmark(() => [...highlight.resume({ source: highlightSource(benchmarkSource) })].length, {
-			warmup: 50,
-			sampleTime: 20,
-			samples: 10,
-			maxRegression: 15,
-		}),
-	);
-	it.should('highlight editor-sized JSX in checkpoint windows', async a => {
-		const jsx = createHighlight({ jsx: true });
-		const source = highlightSource('const view = <Panel title="hello">\n{items.map(item => <Row key={item.id}>{item.name}</Row>)}\n</Panel>;\n'.repeat(100));
-		await a.benchmark(() => {
-			let result = drain(jsx.resume({ source, end: 0 }));
-			let count = 0;
-			while (!result.checkpoint.done) {
-				result = drain(jsx.resume({ source, end: Math.min(source.length, result.checkpoint.offset + 4096) }, result.checkpoint));
-				count += result.tokens.length;
-			}
-			return count;
-		}, { warmup: 50, sampleTime: 20, samples: 10, maxRegression: 15 });
-	});
 });
-
-function highlightSource(value: string) {
-	return { id: {}, version: 1, length: value.length, read: (start: number, end: number) => value.slice(start, end), text: () => value };
-}
-
-function drain<Node, Result>(iterator: Generator<Node, Result>) {
-	const tokens: Node[] = [];
-	for (;;) {
-		const next = iterator.next();
-		if (next.done) return { tokens, checkpoint: next.value };
-		tokens.push(next.value);
-	}
-}
