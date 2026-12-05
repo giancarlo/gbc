@@ -513,11 +513,37 @@ export default spec('cmd', s => {
 			]) a.assert(cmd.parse(source).errors.length > 0, source);
 		});
 
+		it.should('keep escaped dollars literal in double-quoted Bash replacements', (a: TestApi) => {
+			const continuation = '\\\n';
+			for (const replacement of [
+				'\\$HOME',
+				'\\'.repeat(3) + '$HOME',
+				'\\$(pwd)',
+				'\\$' + continuation + '(pwd)',
+				'$\\' + continuation + '(pwd)',
+			]) {
+				const source = `"\${plan/old/'${replacement}'}"`;
+				const { ast, errors, output } = program().compile(source);
+				a.equalValues(errors, [], source);
+				a.equal(output, source);
+				const expansion = findNodeAtIndex(ast, source.indexOf('${'));
+				a.assert(expansion?.kind === 'parameterExpansion' && expansion.replacement);
+				a.equal(expansion.replacement.value, replacement);
+			}
+		});
+
 		it.should('reject replacement quoting that can hide substitutions in Bash 4.2 compatibility mode', (a: TestApi) => {
+			const continuation = '\\\n';
 			for (const source of [
 				'"${plan/old/\'$(pwd)\'}"',
 				'"${plan/old/${fallback:-\'$(pwd)\'}}"',
-			]) a.assert(program().parse(source).errors.length > 0, source);
+				'"${plan/old/\'\\\\$(pwd)\'}"',
+				`"\${plan/old/'\\\\${continuation}$(pwd)'}"`,
+				`"\${plan/old/'$${continuation}(pwd)'}"`,
+				`"\${plan/old/'$${continuation}${continuation}HOME'}"`,
+				`"\${plan/old/$'${'\\'.repeat(3)}$HOME'}"`,
+			]) a.assert(program().parse(source).errors.some(error =>
+				error.message === 'Ambiguous single quotes in double-quoted Bash replacement'), source);
 		});
 
 		it.should('retain ordered quoting and inherited parameter operand quoting', (a: TestApi) => {

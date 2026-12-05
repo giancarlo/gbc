@@ -478,6 +478,10 @@ function lineStarts(source: string, start: number) {
 
 type ScannerMode = 'word' | 'highlight';
 
+const replacementGuard = (dollar: RegExp) => new RegExp(/["`]/.source + '|' + dollar.source + /[\w{([@*#?$!-]/.source);
+const ansiReplacementGuard = replacementGuard(/\$/);
+const plainReplacementGuard = replacementGuard(/(?:^|[^\\])(?:\\\\)*\$(?:\\\n)*/);
+
 function readShellWord(token: Token<string>, signature = false, expansions = true, mode: ScannerMode | 'heredoc' = 'word'): WordNode {
 	const { source } = token;
 	const hereDocument = mode === 'heredoc';
@@ -651,9 +655,11 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		}
 		if (source[index] !== quote) fail('Unterminated string');
 		if (compatReplacement && quote === "'") {
-			const content = source.slice(contentStart, index).replaceAll('\\\n', '');
-			if (/["`]|[$][\w{([@*#?$!-]/.test(content))
-				fail('Ambiguous single quotes in double-quoted Bash replacement');
+			const content = source.slice(contentStart, index);
+			const ambiguous = prefix
+				? ansiReplacementGuard.test(content.replaceAll('\\\n', ''))
+				: plainReplacementGuard.test(content);
+			if (ambiguous) fail('Ambiguous single quotes in double-quoted Bash replacement');
 		}
 		index++;
 		return { kind: 'quoted', ...position(start), quote: style, children };
