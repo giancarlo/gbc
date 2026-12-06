@@ -546,6 +546,39 @@ export default spec('cmd', s => {
 				error.message === 'Ambiguous single quotes in double-quoted Bash replacement'), source);
 		});
 
+		it.should('check inert Bash replacement text for decoded ambiguity', (a: TestApi) => {
+			const cmd = program();
+			for (const replacement of [
+				"$'\\x22'",
+				"$'\\x{22}'",
+				"$'\\442'",
+				"$'\\x24'{",
+				"$'\\\\'\\\"",
+			]) {
+				const { errors } = cmd.parse('echo "${value/a/' + replacement + '}"');
+				a.assert(errors.some(error =>
+					error.message === 'Ambiguous single quotes in double-quoted Bash replacement'));
+			}
+		});
+
+		it.should('check inert Bash replacement text for literal preservation', a => {
+			const cmd = program();
+			for (const replacement of [
+				"'bright'",
+				"$'\\x62right'",
+				"pre$'middle'post",
+				"$'\\x24'$'\\x2e'",
+				"$'\\x24'$''.",
+				"$'\\x24'$\\\n'\\x2e'",
+				"$'\\x{2e}'",
+			]) {
+				const source = 'echo "${value/a/' + replacement + '}"';
+				const { errors, output } = cmd.compile(source);
+				a.equalValues(errors.map(error => error.message), []);
+				a.equal(output, source);
+			}
+		});
+
 		it.should('retain ordered quoting and inherited parameter operand quoting', (a: TestApi) => {
 			const quoted = word('"prefix${name:-\'fallback\'}suffix"').children[0];
 			a.assert(quoted?.kind === 'quoted');

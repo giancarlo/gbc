@@ -369,7 +369,26 @@ const portableName = /^[A-Za-z_]\w*$/;
 const ideCommandName = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*!?$/;
 const isSpecialParameter = (ch: string) => '@*#?$!-0123456789'.includes(ch);
 
-function decodeAnsiEscape(source: string, index: number) {
+function decodeBracedAnsiByte(source: string, index: number) {
+	let end = index + 2;
+	let code = 0;
+	while (/[0-9A-Fa-f]/.test(source.charAt(end)))
+		code = (code * 16 + parseInt(source.charAt(end++), 16)) & 0xff;
+	if (source[end] === '}') end++;
+	return {
+		value: '\\x',
+		end: index + 1,
+		replacementValue: String.fromCharCode(code),
+		replacementEnd: end,
+	};
+}
+
+function decodeAnsiEscape(source: string, index: number, replacement = false): {
+	value: string | undefined;
+	end: number;
+	replacementValue?: string;
+	replacementEnd?: number;
+} {
 	const ch = source[index];
 	if (!ch) return { value: '\\', end: index };
 	const simple: Record<string, string> = {
@@ -391,8 +410,14 @@ function decodeAnsiEscape(source: string, index: number) {
 	if (/[0-7]/.test(ch)) {
 		let end = index + 1;
 		while (end < index + 3 && /[0-7]/.test(source.charAt(end))) end++;
-		return { value: String.fromCharCode(parseInt(source.slice(index, end), 8)), end };
+		const code = parseInt(source.slice(index, end), 8);
+		return {
+			value: String.fromCharCode(code),
+			replacementValue: replacement && code > 0xff ? String.fromCharCode(code & 0xff) : undefined,
+			end,
+		};
 	}
+	if (replacement && ch === 'x' && source[index + 1] === '{') return decodeBracedAnsiByte(source, index);
 	if (ch === 'x' || ch === 'u' || ch === 'U') {
 		const limit = ch === 'x' ? 2 : ch === 'u' ? 4 : 8;
 		let end = index + 1;
@@ -630,37 +655,80 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		if (indirect) expansion.indirect = true;
 		return expansion;
 	}
+	function afterLineContinuations(next: number) {
+		while (source.startsWith('\\\n', next)) next += 2;
+		return next;
+	}
+	function ansiQuoteAt(start: number) {
+		if (source[start] !== '$') return;
+		const quote = afterLineContinuations(start + 1);
+		if (source[quote] === "'") return quote;
+	}
+	function ansiReplacementFollower(next: number): string {
+		for (;;) {
+			next = afterLineContinuations(next);
+			const quote = ansiQuoteAt(next);
+			if (quote === undefined) return source.charAt(next);
+			next = quote + 1;
+			const first = source.charAt(next);
+			if (first === "'") next++;
+			else if (first === '\\') {
+				const escape = decodeAnsiEscape(source, next + 1, true);
+				return (escape.replacementValue ?? escape.value ?? '').charAt(0);
+			} else return first;
+		}
+	}
+	function ambiguousAnsiReplacement(start: number, end: number, decoded: string) {
+		if (ansiReplacementGuard.test(source.slice(start, end).replaceAll('\\\n', '')) ||
+			ansiReplacementGuard.test(decoded)) return true;
+		if (decoded.endsWith('$')) return ansiReplacementGuard.exec('$' + ansiReplacementFollower(end + 1))?.index === 0;
+		if (!decoded.endsWith('\\')) return false;
+		let next = afterLineContinuations(end + 1);
+		if (source[next] !== '\\') return false;
+		while (source[next] === '\\') next++;
+		return ansiReplacementGuard.exec(source.slice(next, next + 2))?.index === 0;
+	}
+	function singleQuoted(prefix: boolean): WordPartNode[] {
+		const contentStart = index;
+		const children: WordPartNode[] = [];
+		const checkAnsiReplacement = compatReplacement && prefix;
+		let decoded = '';
+		let decodedEnd = contentStart;
+		while (index < source.length && source[index] !== "'") {
+			const partStart = index;
+			if (prefix && source[index] === '\\') {
+				const escape = decodeAnsiEscape(source, index + 1, checkAnsiReplacement);
+				index = escape.end;
+				const value = escape.value ?? '';
+				if (checkAnsiReplacement) {
+					decoded += escape.replacementValue ?? value;
+					decodedEnd = escape.replacementEnd ?? index;
+				}
+				children.push({ kind: 'escape', ...position(partStart), value });
+			} else {
+				while (index < source.length && source[index] !== "'" && !(prefix && source[index] === '\\')) index++;
+				const value = source.slice(partStart, index);
+				if (checkAnsiReplacement) decoded += source.slice(Math.max(decodedEnd, partStart), index);
+				children.push(literal(partStart, value));
+			}
+		}
+		if (source[index] === "'" && compatReplacement) {
+			const ambiguous = prefix
+				? ambiguousAnsiReplacement(contentStart, index, decoded)
+				: plainReplacementGuard.test(source.slice(contentStart, index));
+			if (ambiguous) fail('Ambiguous single quotes in double-quoted Bash replacement');
+		}
+		return children;
+	}
 	function quoted(): WordPartNode {
 		if (source[index] === '`') return substitution();
 		const start = index;
 		const prefix = source[index] === '$';
-		if (prefix) index++;
+		if (prefix) index = (compatReplacement ? ansiQuoteAt(index) : undefined) ?? index + 1;
 		const quote = source[index++] === "'" ? "'" : '"';
-		const contentStart = index;
 		const style = prefix ? quote === "'" ? "$'" : '$"' : quote;
-		const children: WordPartNode[] = [];
-		if (quote === '"') children.push(...word('"', true).children);
-		else {
-			while (index < source.length && source[index] !== quote) {
-				const partStart = index;
-				if (prefix && source[index] === '\\') {
-					const escape = decodeAnsiEscape(source, index + 1);
-					index = escape.end;
-					children.push({ kind: 'escape', ...position(partStart), value: escape.value ?? '' });
-				} else {
-					while (index < source.length && source[index] !== quote && !(prefix && source[index] === '\\')) index++;
-					children.push(literal(partStart, source.slice(partStart, index)));
-				}
-			}
-		}
+		const children = quote === '"' ? word('"', true).children : singleQuoted(prefix);
 		if (source[index] !== quote) fail('Unterminated string');
-		if (compatReplacement && quote === "'") {
-			const content = source.slice(contentStart, index);
-			const ambiguous = prefix
-				? ansiReplacementGuard.test(content.replaceAll('\\\n', ''))
-				: plainReplacementGuard.test(content);
-			if (ambiguous) fail('Ambiguous single quotes in double-quoted Bash replacement');
-		}
 		index++;
 		return { kind: 'quoted', ...position(start), quote: style, children };
 	}
@@ -678,6 +746,7 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 		const ch = source.charAt(index);
 		const next = source.charAt(index + 1);
 		return (!doubleQuoted && (ch === "'" || ch === '"' || (ch === '$' && (next === "'" || next === '"')))) ||
+			(!doubleQuoted && compatReplacement && next === '\\' && ansiQuoteAt(index) !== undefined) ||
 			(operand && ch === '"');
 	}
 	function special(doubleQuoted: boolean, operand: boolean, hereDocument = false): WordPartNode | WordPartNode[] | undefined {
