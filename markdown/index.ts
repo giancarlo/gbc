@@ -2135,7 +2135,7 @@ function plainText(nodes: Node[]): string {
 		.map(n => {
 			const children = nodeChildren(n);
 			if (children) return plainText(children);
-			if (n.kind === 'text') return n.value;
+			if (n.kind === 'text' || n.kind === 'code') return n.value;
 			return '';
 		})
 		.join('');

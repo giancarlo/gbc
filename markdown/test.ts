@@ -261,6 +261,16 @@ export default spec('markdown', (a: TestApi) => {
 
 	const sections: Record<string, MdTest[]> = {};
 	const testProgram = program();
+	a.test('preserves code spans in image alt text', a => {
+		a.equal(
+			render('![`logo.png`](/logo.png)'),
+			'<p><img src="/logo.png" alt="logo.png" /></p>\n',
+		);
+		a.equal(
+			render('![Preview of **`a&"b.png`**](/preview.png)'),
+			'<p><img src="/preview.png" alt="Preview of a&amp;&quot;b.png" /></p>\n',
+		);
+	});
 	a.test('link destinations', it => {
 		const cases: [string, string][] = [
 			[
