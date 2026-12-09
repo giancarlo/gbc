@@ -418,14 +418,13 @@ function decodeAnsiEscape(source: string, index: number, replacement = false): {
 		};
 	}
 	if (replacement && ch === 'x' && source[index + 1] === '{') return decodeBracedAnsiByte(source, index);
-	if (ch === 'x' || ch === 'u' || ch === 'U') {
-		const limit = ch === 'x' ? 2 : ch === 'u' ? 4 : 8;
-		let end = index + 1;
-		while (end < index + 1 + limit && /[0-9A-Fa-f]/.test(source.charAt(end))) end++;
-		if (end > index + 1) {
-			const value = parseInt(source.slice(index + 1, end), 16);
-			return { value: String.fromCodePoint(value), end };
-		}
+	const limit = ch === 'x' ? 2 : ch === 'u' ? 4 : ch === 'U' ? 8 : 0;
+	let end = index + 1;
+	while (end < index + 1 + limit && /[0-9A-Fa-f]/.test(source.charAt(end))) end++;
+	if (end > index + 1) {
+		const value = parseInt(source.slice(index + 1, end), 16);
+		if (value > 0x10ffff && !replacement) return { value: undefined, end };
+		return { value: String.fromCodePoint(value), end };
 	}
 	if (ch === 'c' && source[index + 1])
 		return { value: String.fromCharCode(source.charCodeAt(index + 1) % 32), end: index + 2 };
@@ -507,7 +506,13 @@ const replacementGuard = (dollar: RegExp) => new RegExp(/["`]/.source + '|' + do
 const ansiReplacementGuard = replacementGuard(/\$/);
 const plainReplacementGuard = replacementGuard(/(?:^|[^\\])(?:\\\\)*\$(?:\\\n)*/);
 
-function readShellWord(token: Token<string>, signature = false, expansions = true, mode: ScannerMode | 'heredoc' = 'word'): WordNode {
+function readShellWord(
+	token: Token<string>,
+	signature = false,
+	expansions = true,
+	mode: ScannerMode | 'heredoc' = 'word',
+	reportDiagnostic?: (diagnostic: CompilerError) => void,
+): WordNode {
 	const { source } = token;
 	const hereDocument = mode === 'heredoc';
 	let index = token.start;
@@ -699,7 +704,12 @@ function readShellWord(token: Token<string>, signature = false, expansions = tru
 			if (prefix && source[index] === '\\') {
 				const escape = decodeAnsiEscape(source, index + 1, checkAnsiReplacement);
 				index = escape.end;
-				const value = escape.value ?? '';
+				if (escape.value === undefined)
+					reportDiagnostic?.(new CompilerError(
+						'Out-of-range Unicode escape in ANSI-C quote',
+						position(partStart),
+					));
+				const value = escape.value ?? source.slice(partStart, index);
 				if (checkAnsiReplacement) {
 					decoded += escape.replacementValue ?? value;
 					decodedEnd = escape.replacementEnd ?? index;
@@ -898,22 +908,32 @@ function createScanner(source: string, context?: ScannerContext, mode: ScannerMo
 		source, context,
 	});
 	const hereDocuments: QueuedHereDocument[] = [];
-	const words = new WeakMap<object, WordNode>();
+	const words = new WeakMap<Token<string>, WordNode | {
+		kind: 'wordWithDiagnostics';
+		word: WordNode;
+		diagnostics: CompilerError[];
+	}>();
+	let hasDiagnostics = false;
 	let signature = false;
 	let delimiter = false;
 
 	function scanWord() {
 		const start = tk('word', 0);
 		let word: WordNode;
-		try { word = readShellWord(start, signature, !delimiter, mode); }
-		catch (value) {
+		let diagnostics: CompilerError[] | undefined;
+		try {
+			word = readShellWord(start, signature, !delimiter, mode, diagnostic => {
+				(diagnostics ??= []).push(diagnostic);
+			});
+		} catch (value) {
 			if (!(value instanceof CompilerError)) throw value;
 			throw error(value.message, value.position.end - start.start);
 		}
 		delimiter = false;
 		const token = tk('word', word.end - word.start);
 		backtrack({ ...token, line: token.line + text(token).split('\n').length - 1 });
-		words.set(token, word);
+		words.set(token, diagnostics ? { kind: 'wordWithDiagnostics', word, diagnostics } : word);
+		hasDiagnostics ||= diagnostics !== undefined;
 		return token;
 	}
 
@@ -1022,7 +1042,13 @@ function createScanner(source: string, context?: ScannerContext, mode: ScannerMo
 			return { missing, bodies };
 		},
 		word(token: Token<string>) {
-			return words.get(token) ?? readShellWord(token, false, true, mode);
+			const cached = words.get(token);
+			if (!cached) return readShellWord(token, false, true, mode);
+			return cached.kind === 'wordWithDiagnostics' ? cached.word : cached;
+		},
+		diagnostics(token: Token<string>) {
+			const cached = hasDiagnostics ? words.get(token) : undefined;
+			return cached?.kind === 'wordWithDiagnostics' ? cached.diagnostics : undefined;
 		},
 		setSignature(value: boolean) {
 			signature = value;
@@ -1135,8 +1161,11 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		backtrack,
 	} = api;
 	function next() {
-		const bodies = current().kind === 'newline'
-			? reportMissingHereDocuments(current().end, current().line)
+		const token = current();
+		const diagnostics = scanner.diagnostics(token);
+		if (diagnostics) for (const diagnostic of diagnostics) pushError(diagnostic);
+		const bodies = token.kind === 'newline'
+			? reportMissingHereDocuments(token.end, token.line)
 			: [];
 		readNext();
 		return bodies;
@@ -1152,7 +1181,8 @@ function createParser(source: string, options: ProgramOptions = {}) {
 				if (/\$\((?!\()|`/.test(input)) {
 					try {
 						const word = readShellWord({ kind: 'word', start: 0, end: input.length, line: 0, source: input },
-							false, true, 'heredoc');
+							false, true, 'heredoc', diagnostic =>
+								pushError(error(diagnostic.message, original(diagnostic.position))));
 						body.children = word.children;
 						parseBodies(body.children, input, original);
 						for (const part of body.children) relocate(part, original, true);

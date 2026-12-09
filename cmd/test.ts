@@ -1902,6 +1902,21 @@ export default spec('cmd', s => {
 			});
 		});
 
+		it.should('recover from out-of-range Unicode in an ANSI-C quote', (a: TestApi) => {
+			const escape = '\\U00110000';
+			const source = `echo $'${escape}'; echo $'\\U0010FFFF'`;
+			const parsed = program().parse(source);
+			const start = source.indexOf(escape);
+			a.equalValues(parsed.errors.map(({ message, position }) => [message, position.start, position.end]), [
+				['Out-of-range Unicode escape in ANSI-C quote', start, start + escape.length],
+			]);
+			const list = parsed.root.children[0];
+			a.assert(list?.kind === 'list');
+			const after = list.children.at(-1);
+			a.assert(after?.kind === 'command');
+			a.equalValues(after.parts.map(part => part.kind === 'word' && part.value), ['echo', '\u{10FFFF}']);
+		});
+
 		it.should('parse embedded braces as one expanded shell word', (a: TestApi) => {
 			const source = 'rg path/{a,b}';
 			const parsed = program().parse(source);
