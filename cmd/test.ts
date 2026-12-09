@@ -561,6 +561,16 @@ export default spec('cmd', s => {
 			}
 		});
 
+		it.should('diagnose out-of-range Unicode in continued ANSI-C Bash replacements', (a: TestApi) => {
+			const cmd = program();
+			const continued = "$\\\n'\\U00110000'";
+			for (const replacement of [continued, "$'\\x24'" + continued]) {
+				const source = 'echo "${value/a/' + replacement + '}"';
+				a.assert(cmd.parse(source).errors.some(error =>
+					error.message === 'Out-of-range Unicode escape in ANSI-C quote'), source);
+			}
+		});
+
 		it.should('check inert Bash replacement text for literal preservation', a => {
 			const cmd = program();
 			for (const replacement of [

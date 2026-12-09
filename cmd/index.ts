@@ -423,7 +423,7 @@ function decodeAnsiEscape(source: string, index: number, replacement = false): {
 	while (end < index + 1 + limit && /[0-9A-Fa-f]/.test(source.charAt(end))) end++;
 	if (end > index + 1) {
 		const value = parseInt(source.slice(index + 1, end), 16);
-		if (value > 0x10ffff && !replacement) return { value: undefined, end };
+		if (value > 0x10ffff) return { value: undefined, end };
 		return { value: String.fromCodePoint(value), end };
 	}
 	if (ch === 'c' && source[index + 1])
