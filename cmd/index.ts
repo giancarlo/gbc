@@ -383,6 +383,11 @@ function decodeBracedAnsiByte(source: string, index: number) {
 	};
 }
 
+function decodeAnsiControl(source: string, index: number, replacement: boolean) {
+	const escapedBackslash = replacement && source.startsWith('\\\\', index + 1);
+	return { value: String.fromCharCode(source.charCodeAt(index + 1) % 32), end: index + (escapedBackslash ? 3 : 2) };
+}
+
 function decodeAnsiEscape(source: string, index: number, replacement = false): {
 	value: string | undefined;
 	end: number;
@@ -426,8 +431,7 @@ function decodeAnsiEscape(source: string, index: number, replacement = false): {
 		if (value > 0x10ffff) return { value: undefined, end };
 		return { value: String.fromCodePoint(value), end };
 	}
-	if (ch === 'c' && source[index + 1])
-		return { value: String.fromCharCode(source.charCodeAt(index + 1) % 32), end: index + 2 };
+	if (ch === 'c' && source[index + 1]) return decodeAnsiControl(source, index, replacement);
 	return { value: `\\${ch}`, end: index + 1 };
 }
 
@@ -504,7 +508,9 @@ type ScannerMode = 'word' | 'highlight';
 
 const replacementGuard = (dollar: RegExp) => new RegExp(/["`]/.source + '|' + dollar.source + /[\w{([@*#?$!-]/.source);
 const ansiReplacementGuard = replacementGuard(/\$/);
-const plainReplacementGuard = replacementGuard(/(?:^|[^\\])(?:\\\\)*\$(?:\\\n)*/);
+const unescapedReplacementDollar = /(?:^|[^\\])(?:\\\\)*\$/;
+const decodedReplacementGuard = replacementGuard(unescapedReplacementDollar);
+const plainReplacementGuard = replacementGuard(new RegExp(unescapedReplacementDollar.source + /(?:\\\n)*/.source));
 
 function readShellWord(
 	token: Token<string>,
@@ -517,6 +523,7 @@ function readShellWord(
 	const hereDocument = mode === 'heredoc';
 	let index = token.start;
 	let compatReplacement = false;
+	let ansiReplacementEscapeAt = -1;
 	let expansionStart = token.start;
 	const lines = hereDocument ? lineStarts(source, token.start) : undefined;
 	const position = (start: number, end = index) => ({
@@ -684,14 +691,35 @@ function readShellWord(
 		}
 	}
 	function ambiguousAnsiReplacement(start: number, end: number, decoded: string) {
-		if (ansiReplacementGuard.test(source.slice(start, end).replaceAll('\\\n', '')) ||
-			ansiReplacementGuard.test(decoded)) return true;
-		if (decoded.endsWith('$')) return ansiReplacementGuard.exec('$' + ansiReplacementFollower(end + 1))?.index === 0;
+		if (ansiReplacementGuard.test(source.slice(start, end).replaceAll('\\\n', ''))) return true;
+		const decodedEndsInBackslash = decoded.endsWith('\\');
+		if (start === ansiReplacementEscapeAt) decoded = '\\' + decoded;
+		if (decodedReplacementGuard.test(decoded)) return true;
+		if (decoded.endsWith('$')) {
+			const follower = ansiReplacementFollower(end + 1);
+			return ansiReplacementGuard.exec('$' + follower)?.index === 0 &&
+				decodedReplacementGuard.test(decoded + follower);
+		}
 		if (!decoded.endsWith('\\')) return false;
-		let next = afterLineContinuations(end + 1);
-		if (source[next] !== '\\') return false;
-		while (source[next] === '\\') next++;
-		return ansiReplacementGuard.exec(source.slice(next, next + 2))?.index === 0;
+		let tailStart = decoded.length - 1;
+		while (decoded[tailStart - 1] === '\\') tailStart--;
+		const decodedEscape = (decoded.length - tailStart) % 2 !== 0;
+		const nextStart = afterLineContinuations(end + 1);
+		let next = nextStart;
+		let continued = false;
+		while (source.startsWith('\\\\', next)) {
+			const pairEnd = next + 2;
+			next = afterLineContinuations(pairEnd);
+			continued ||= next !== pairEnd;
+		}
+		const nextQuote = ansiQuoteAt(next);
+		if (nextQuote !== undefined && decodedEscape) ansiReplacementEscapeAt = nextQuote + 1;
+		const rawEscape = source[next] === '\\';
+		if (rawEscape) next++;
+		if (next === nextStart) return false;
+		if (source[next] !== '$') return decodedEndsInBackslash && !continued && ansiReplacementGuard.test(source.charAt(next));
+		if (decodedEscape !== rawEscape) return false;
+		return ansiReplacementGuard.exec('$' + ansiReplacementFollower(next + 1))?.index === 0;
 	}
 	function singleQuoted(prefix: boolean): WordPartNode[] {
 		const contentStart = index;
