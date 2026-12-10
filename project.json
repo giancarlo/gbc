@@ -17,7 +17,9 @@
 		"tasks": {
 			"steps": {
 				"code_review": {
-					"additionalInstructions": "Identify features that can be reused by other packages that belong in sdk."
+					"agent": {
+						"additionalInstructions": "Identify features that can be reused by other packages that belong in sdk."
+					}
 				}
 			}
 		}
