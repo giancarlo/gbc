@@ -61,6 +61,109 @@ export default spec('cmd', s => {
 	});
 
 	s.test('public highlighting contract', it => {
+		it.test('defers unterminated backticks inside double quotes until end of input', (a: TestApi) => {
+			const source = highlightSource('"`"\n\\');
+			const prefix = drain(highlight.resume({ source, end: 4 }));
+			a.equal(prefix.checkpoint.committed, 0);
+			a.equalValues(prefix.tokens, []);
+			const { tokens } = drain(highlight.resume({ source }, prefix.checkpoint));
+			a.equal(tokens.length, 1);
+			const error = tokens.find(isHighlightError);
+			a.assert(error);
+			a.equal(error.error.message, 'Unterminated string');
+			a.equalValues([error.start, error.end, error.line], [0, source.length, 0]);
+			a.equalValues(tokens, drain(highlight.resume({ source })).tokens);
+		});
+
+		it.test('commits after a quoted backtick substitution closes', a => {
+			const command = '"`echo "a\nb"`"\n';
+			const source = highlightSource(command + 'echo after');
+			const inside = drain(highlight.resume({ source, end: command.indexOf('\n') + 1 }));
+			a.equal(inside.checkpoint.committed, 0);
+			a.equalValues(inside.tokens, []);
+			const closed = drain(highlight.resume({ source, end: command.length }, inside.checkpoint));
+			a.equal(closed.checkpoint.committed, command.length);
+			const suffix = drain(highlight.resume({ source }, closed.checkpoint));
+			const tokens = [...closed.tokens, ...suffix.tokens];
+			a.equalValues(tokens.filter(isHighlightError), []);
+			a.equalValues(tokens, drain(highlight.resume({ source })).tokens);
+		});
+
+		it.test('keeps checkpoint boundaries consistent with quoted parameter operands', a => {
+			for (const expansion of [
+				"${name#'`'}", "${name##'`'}", '${name%`echo "a\nb"`}', "${name/'`'/x}", '${name:-\'`echo "a\nb"`\'}',
+				"${name#<(printf %s prefix # don't add a newline\n)}",
+				"${name#<(echo ># comment\n(echo a)# don't\n)}",
+				"${name#<({ echo ok; }# don't parse this\n)}",
+				'${name#<(printf %s prefix}#suffix)}',
+				"${name#<(cat <<EOF\nit's body text\nEOF\n)}",
+				'${name#<(cat <<EOF && (\nhello\nEOF\necho ok\n)\n)}',
+				"${name#<((cat <<EOF)\nit's body text\nEOF\n)}",
+				"${name#<(cat <<OUTER && echo $(cat <<INNER\ninner\nINNER\n)\nit's outer text\nOUTER\n)}",
+				'${name#<(echo $((1 << 8\n)))}',
+				'${name#<(echo $(((1 << 8\n) + 1)))}',
+				"${name#<(echo $(cat <<EOF\nit's body text\nEOF\n))}",
+				'${dir:-C:\\}', '${name#<(printf %s $(echo prefix)#suffix)}', "${value/a/$\\\n'it\\'s'}",
+				'$${name#\'`echo \'}"\ntext\'`', "$$${name#'`'}", '${name#<(printf %s ${fallback:-tag #1})}',
+				"${value/a/${fallback:-$\\\n'it\\'s'}}",
+				"${name#$'\\c''}",
+				"${name/a/$'\\c\\\\'}",
+				'${x:-$(echo `echo hi # )\n`)}',
+				'$((`echo 1 # ))\n` + 1))',
+				'$((1 + $(echo 2 # `\n)))',
+				'$(( ${n#)} + "1 +\n2" ))',
+				'$(( ${n#))} + "1 +\n2" ))',
+				"${text/a/$(( ${n#$\\\n'it\\'s'} + 1 ))}",
+				"${text/a/$(( ( $\\\n'it\\'s' ) + 1 ))}",
+				'${x:-$${name#foo}',
+			]) {
+				const command = `echo "${expansion}"\n`;
+				const source = highlightSource(command + 'echo "`echo "a\nb"`"\necho after');
+				const full = drain(highlight.resume({ source })).tokens;
+				a.equalValues(full.filter(isHighlightError), []);
+				a.equal(drain(highlight.resume({ source, end: command.length })).checkpoint.committed, command.length);
+				for (let end = 0; end < source.length; end++) {
+					const prefix = drain(highlight.resume({ source, end }));
+					const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+					a.equalValues([...prefix.tokens, ...suffix.tokens], full);
+				}
+			}
+		});
+
+		it.test('treats parameters literally in quoted heredoc delimiters', a => {
+			const delimiter = "${name:-'`'}";
+			for (const [operator, indent] of [['<<', ''], ['<<-', '\t']]) {
+				const document = `cat ${operator}"${delimiter}"\n${indent}hello\n${indent}${delimiter}\n`;
+				for (const command of [document, `echo "$(${document})"\n`, `value=$(${document})\n`,
+					...['$', '<', '>'].map(prefix => `value=\${fallback:-${prefix}(${document})}\n`),
+				]) {
+					const source = highlightSource(command + 'echo next');
+					const prefix = drain(highlight.resume({ source, end: command.length }));
+					a.equal(prefix.checkpoint.committed, command.length);
+					if (command === document) a.equal(prefix.tokens.find(token => token.kind === 'heredoc')?.end, command.length);
+					const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+					const tokens = [...prefix.tokens, ...suffix.tokens];
+					a.equalValues(tokens.filter(isHighlightError), []);
+					a.equalValues(tokens, drain(highlight.resume({ source })).tokens);
+				}
+			}
+		});
+
+		it.test('keeps command substitution boundaries in unquoted assignments', a => {
+			for (const command of [
+				'value=$(echo hi # "use ` for command substitution"\n)\n', 'value=$(cat <<EOF\n"`"\nEOF\n)\n',
+				'value=${fallback:-`echo ok # $(\n`}\n', 'value=${fallback:-PID=$$(worker #1)}\n',
+			]) {
+				const source = highlightSource(command + 'echo next');
+				const prefix = drain(highlight.resume({ source, end: command.length }));
+				a.equal(prefix.checkpoint.committed, command.length);
+				const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+				const tokens = [...prefix.tokens, ...suffix.tokens];
+				a.equalValues(tokens.filter(isHighlightError), []);
+				a.equalValues(tokens, drain(highlight.resume({ source })).tokens);
+			}
+		});
+
 		it.test('marks fold boundaries without folding literal delimiters', a => {
 			const cases: [string, [string, number, number][]][] = [
 				[

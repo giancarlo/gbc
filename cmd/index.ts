@@ -11,6 +11,8 @@ import {
 	type Token,
 	tokenize,
 } from '@cxl/gbc.sdk';
+import { doubleQuotedEscape, isNameStart, isSpecialParameter, isReplacementOperator, parameterHeader, parameterOperandDoubleQuoted, type ParameterOperator, type ReplacementOperator } from './parameter.js';
+export type { ParameterOperator } from './parameter.js';
 export { each, findNodeAtIndex, tokenize, type Token };
 
 export type Dialect = 'posix' | 'ide';
@@ -145,15 +147,7 @@ type BaseNodeMap = {
 };
 type BinaryCommand = { children: [Node, Node]; hereDocuments?: HereDocumentNode[] };
 export type NodeMap = MakeNodeMap<BaseNodeMap>;
-const replacementOperators = ['//', '/#', '/%', '/'] as const;
-const parameterOperators = [':-', ':=', ':?', ':+', '%%', '##', '-', '=', '?', '+', '%', '#', ...replacementOperators] as const;
-type ReplacementOperator = (typeof replacementOperators)[number];
 type BasicParameterOperator = Exclude<ParameterOperator, ReplacementOperator>;
-export type ParameterOperator = '' | (typeof parameterOperators)[number];
-
-function isReplacementOperator(operator: ParameterOperator): operator is ReplacementOperator {
-	return operator.startsWith('/');
-}
 export type WordPartNode = NodeMap['literal' | 'escape' | 'pattern' | 'quoted' | 'parameterExpansion' | 'commandSubstitution' | 'arithmeticExpansion' | 'processSubstitution'];
 export type WordNode = NodeMap['word'];
 type RedirectOperator =
@@ -364,10 +358,8 @@ const operators = [
 const isSpace = (ch: string) => ch === ' ' || ch === '\t' || ch === '\r';
 const isControl = (ch: string) =>
 	ch === '' || ch === '\n' || isSpace(ch) || '|&;()<>'.includes(ch);
-const isNameStart = (ch: string) => /[A-Za-z_]/.test(ch);
 const portableName = /^[A-Za-z_]\w*$/;
 const ideCommandName = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*!?$/;
-const isSpecialParameter = (ch: string) => '@*#?$!-0123456789'.includes(ch);
 
 function decodeBracedAnsiByte(source: string, index: number) {
 	let end = index + 2;
@@ -534,8 +526,8 @@ function readShellWord(
 	function fail(message: string): never {
 		throw new CompilerError(message, position(expansionStart));
 	}
-	const literal = (start: number, value: string): NodeMap['literal'] => ({
-		kind: 'literal', ...position(start), value,
+	const literal = (start: number, value: string, end = index): NodeMap['literal'] => ({
+		kind: 'literal', ...position(start, end), value,
 	});
 	function enclosed() {
 		const scanner = createScanner(source, undefined, mode === 'highlight' ? mode : 'word');
@@ -579,27 +571,6 @@ function readShellWord(
 			return { kind: 'processSubstitution', ...position(start), operator, body, children: [body] };
 		return { kind: 'commandSubstitution', ...position(start), backticks, body, children: [body] };
 	}
-	function lengthParameter() {
-		const next = source.charAt(index + 1);
-		return source[index] === '#' && (isNameStart(next) || /\d/.test(next) ||
-			(isSpecialParameter(next) && source[index + 2] === '}'));
-	}
-	function parameterName(braced: boolean) {
-		const start = index;
-		if (isNameStart(source.charAt(index))) {
-			while (/\w/.test(source.charAt(index))) index++;
-			if (braced && source[index] === '[') {
-				const subscript = /^(?:\d+|[A-Za-z_]\w*|[@*])\]/.exec(source.slice(index + 1));
-				if (!subscript) fail('Expected static array subscript followed by "]"');
-				index += subscript[0].length + 1;
-			}
-		} else if (/\d/.test(source.charAt(index))) {
-			index++;
-			if (braced) while (/\d/.test(source.charAt(index))) index++;
-		} else if (source[index] && isSpecialParameter(source.charAt(index))) index++;
-		else fail('Expected parameter name');
-		return literal(start, source.slice(start, index));
-	}
 	function parameterReplacement(operator: ReplacementOperator, doubleQuoted: boolean) {
 		const separatorStart = operator === '//' ? index + 1 : index;
 		const operand = word(() => source[index] === '}' || (index >= separatorStart && source[index] === '/'));
@@ -614,45 +585,23 @@ function readShellWord(
 	function parameterOperands(operator: ParameterOperator, doubleQuoted: boolean) {
 		return isReplacementOperator(operator)
 			? parameterReplacement(operator, doubleQuoted && !hereDocument)
-			: { operand: word('}', doubleQuoted && !['#', '##', '%', '%%'].includes(operator), false, true) };
+			: { operand: word('}', parameterOperandDoubleQuoted(operator, doubleQuoted), false, true) };
 	}
 	function parameter(doubleQuoted = false): NodeMap['parameterExpansion'] | WordPartNode[] {
-		const start = index++;
-		const braced = source[index] === '{';
-		if (braced) index++;
-		function unsupported(message: string) {
-			if (!hereDocument) fail(message);
+		const start = index;
+		const header = parameterHeader(source, start);
+		index = header.end;
+		if (header.error !== undefined) {
+			if (!hereDocument) fail(header.error);
 			const operand = word('}', false, false, true);
 			if (source[index] !== '}') fail('Unterminated {} expansion');
 			index++;
 			return operand.children;
 		}
-		const indirect = braced && source[index] === '!' && isNameStart(source.charAt(index + 1));
-		let operator: ParameterOperator = '';
-		if (indirect) index++;
-		else if (braced && lengthParameter()) {
-			operator = '#';
-			index++;
-		}
-		// Indirection here supports identifiers, not array references.
-		let name: NodeMap['literal'];
-		try {
-			name = parameterName(braced && !indirect);
-		} catch (diagnostic) {
-			if (!(diagnostic instanceof CompilerError)) throw diagnostic;
-			return unsupported(diagnostic.message);
-		}
-		let words: { operand: WordNode; replacement?: WordNode } | undefined;
+		const { nameStart, nameEnd, operator, braced, indirect } = header;
+		const name = literal(nameStart, source.slice(nameStart, nameEnd), nameEnd);
+		const words = header.end > nameEnd ? parameterOperands(operator, doubleQuoted) : undefined;
 		if (braced) {
-			if (source[index] !== '}') {
-				if (operator) return unsupported('Unexpected operator after parameter length');
-				const matched = parameterOperators.find(op => source.startsWith(op, index));
-				if (!matched) return unsupported('Expected parameter expansion operator');
-				if (indirect && matched !== ':-') return unsupported('Unsupported indirect parameter expansion operator');
-				operator = matched;
-				index += operator.length;
-				words = parameterOperands(operator, doubleQuoted);
-			}
 			if (source[index] !== '}') fail('Unterminated {} expansion');
 			index++;
 		}
@@ -773,7 +722,7 @@ function readShellWord(
 	function escaped(doubleQuoted: boolean, hereDocument: boolean): NodeMap['escape'] {
 		const start = index++;
 		const next = source.charAt(index);
-		if (next && (!doubleQuoted || (hereDocument ? '$`\\\n' : '$`"\\\n').includes(next))) index++;
+		if (next && (!doubleQuoted || doubleQuotedEscape(next, hereDocument))) index++;
 		const value = next === '\n' ? '' : index > start + 1 ? next : '\\';
 		return { kind: 'escape', ...position(start), value };
 	}
