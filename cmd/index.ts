@@ -920,7 +920,10 @@ interface QueuedHereDocument {
 	delimiter: string;
 	stripTabs: boolean;
 	quoted: boolean;
-	redirect?: RedirectNode;
+}
+
+interface ParserHereDocument extends QueuedHereDocument {
+	redirect: RedirectNode;
 }
 
 function hereDocumentDelimiter(word: WordNode, stripTabs: boolean): QueuedHereDocument {
@@ -931,11 +934,13 @@ function hereDocumentDelimiter(word: WordNode, stripTabs: boolean): QueuedHereDo
 	};
 }
 
-function createScanner(source: string, context?: ScannerContext, mode: ScannerMode = 'word') {
+function createScanner<Document extends QueuedHereDocument>(
+	source: string, context?: ScannerContext, mode: ScannerMode = 'word',
+) {
 	const { current, eof, tk, matchString, matchUntil, error, skip, backtrack } = ScannerApi({
 		source, context,
 	});
-	const hereDocuments: QueuedHereDocument[] = [];
+	const hereDocuments: Document[] = [];
 	const words = new WeakMap<Token<string>, WordNode | {
 		kind: 'wordWithDiagnostics';
 		word: WordNode;
@@ -997,11 +1002,11 @@ function createScanner(source: string, context?: ScannerContext, mode: ScannerMo
 	return {
 		next,
 		backtrack,
-		queueHereDocument(document: QueuedHereDocument) {
+		queueHereDocument(document: Document) {
 			hereDocuments.push(document);
 		},
 		consumeHereDocuments(start: number, line: number,
-			onBody?: (body: HereDocumentToken, document: QueuedHereDocument, gaps: SourceRange[]) => void) {
+			onBody?: (body: HereDocumentToken, document: Document, gaps: SourceRange[]) => void) {
 			let cursor = start;
 			let bodyLine = line + 1;
 			const missing: string[] = [];
@@ -1169,8 +1174,8 @@ const commandEndKinds = new Set<Kind>([
 ]);
 
 function createParser(source: string, options: ProgramOptions = {}) {
-	let scanner!: ReturnType<typeof createScanner>;
-	const api = ParserApi(src => (scanner = createScanner(src)));
+	let scanner: ReturnType<typeof createScanner<ParserHereDocument>>;
+	const api = ParserApi(src => (scanner = createScanner<ParserHereDocument>(src)));
 	api.start(source);
 	const dialect = options.dialect ?? 'posix';
 	const aliases = new Set<string>();
@@ -1199,7 +1204,6 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		const bodies: HereDocumentNode[] = [];
 		const { missing } = scanner.consumeHereDocuments(start, line, (token, document, gaps) => {
 			const redirect = document.redirect;
-			if (!redirect) return;
 			const body: HereDocumentNode = { ...token, quoted: document.quoted, children: [] };
 			if (!document.quoted && /[$`]/.test(body.value)) {
 				const { input, original } = hereDocumentInput(token, gaps);
