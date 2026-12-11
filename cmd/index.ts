@@ -965,11 +965,8 @@ function createScanner(source: string, context?: ScannerContext, mode: ScannerMo
 		return token;
 	}
 
-	function isProcessSubstitution(offset = 0) {
-		return (
-			(current(offset) === '<' || current(offset) === '>') &&
-			current(offset + 1) === '('
-		);
+	function isProcessSubstitution() {
+		return (current() === '<' || current() === '>') && current(1) === '(';
 	}
 
 	function next() {
