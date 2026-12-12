@@ -89,6 +89,139 @@ export default spec('cmd', s => {
 			a.equalValues(tokens, drain(highlight.resume({ source })).tokens);
 		});
 
+		it.test('recovers checkpoint boundaries after invalid parameter headers', a => {
+			const cases: [command: string, errorEnd: number, message: string, pendingEnd?: number][] = [
+				['echo ${name@\n', 11, 'Expected parameter expansion operator'],
+				['echo "${name\n', 12, 'Expected parameter expansion operator'],
+				['echo "${name" # quote: "\n', 12, 'Expected parameter expansion operator'],
+				['echo ${!name# "ignored\n', 12, 'Unsupported indirect parameter expansion operator'],
+				['echo "${name{# "two\nlines"\n', 12, 'Expected parameter expansion operator', 20],
+				['echo "${name{}# "two\nlines"\n', 12, 'Expected parameter expansion operator', 21],
+				['echo "${name@"\nend of quote"\n', 12, 'Expected parameter expansion operator', 15],
+			];
+			for (const [command, errorEnd, message, pendingEnd] of cases) {
+				const source = highlightSource(command + 'echo next\n');
+				const full = drain(highlight.resume({ source })).tokens;
+				if (pendingEnd !== undefined) {
+					const pending = drain(highlight.resume({ source, end: pendingEnd }));
+					a.equal(pending.checkpoint.committed, 0);
+					a.equalValues(pending.tokens, []);
+				}
+				const prefix = drain(highlight.resume({ source, end: command.length }));
+				a.equal(prefix.checkpoint.committed, command.length);
+				a.equalValues(prefix.tokens.filter(isHighlightError).map(({ error }) => {
+					const { start, end, line } = error.position;
+					return [error.message, start, end, line];
+				}), [[message, 5, errorEnd, 0]]);
+				const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+				a.equalValues(suffix.tokens.map(({ kind, start, end }) => [kind, start - command.length, end - command.length]),
+					[['word', 0, 4], ['word', 5, 9], ['newline', 9, 10]]);
+				for (let end = 0; end < source.length; end++) {
+					const prefix = drain(highlight.resume({ source, end }));
+					const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+					a.equalValues([...prefix.tokens, ...suffix.tokens], full);
+				}
+			}
+		});
+
+		it.test('retains here-document delimiter mode after invalid parameter headers', a => {
+			for (const [begin, errorStart, errorEnd] of [
+				['cat <<$(echo ${name@', 6, 19],
+				['cat <<-<(echo ${name ', 7, 20],
+				['cat << >(echo ${name@', 7, 20],
+			] as const) {
+				const source = highlightSource(begin + '${tag\n}\necho next\n');
+				const full = drain(highlight.resume({ source })).tokens;
+				a.equalValues(full.filter(isHighlightError).map(({ error }) => {
+					const { start, end, line } = error.position;
+					return [error.message, start, end, line];
+				}), [['Expected parameter expansion operator', errorStart, errorEnd, 0]]);
+				for (let end = 0; end < source.length; end++) {
+					const prefix = drain(highlight.resume({ source, end }));
+					a.equal(prefix.checkpoint.committed, 0);
+					a.equalValues(prefix.tokens, []);
+					const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+					a.equalValues(suffix.tokens, full);
+				}
+			}
+		});
+
+		it.test('tracks delimiter mode across recovery comments and operators', a => {
+			for (const [command, pendingEnd, errors] of [
+				['cat <<$(echo ${!name# ignored\n${tag\n}\n', 30,
+					[['Unsupported indirect parameter expansion operator', 6, 20, 0]]],
+				['cat <<$(echo ${!name# ignored\n${tag <<EOF\n}\n', 30,
+					[['Unsupported indirect parameter expansion operator', 6, 20, 0]]],
+				['cat <<$(echo ${}${name@\n', 0,
+					[['Expected parameter name', 6, 15, 0], ['Expected parameter expansion operator', 16, 22, 0]]],
+				['echo $(cat <<\n}${tag\n', 0,
+					[['Expected parameter expansion operator', 5, 20, 0]]],
+			] satisfies [string, number, (string | number)[][]][]) {
+				const source = highlightSource(command + 'echo next\n');
+				const prefix = drain(highlight.resume({ source, end: command.length }));
+				a.equal(prefix.checkpoint.committed, command.length);
+				a.equalValues(prefix.tokens.filter(isHighlightError).map(({ error }) => {
+					const { start, end, line } = error.position;
+					return [error.message, start, end, line];
+				}), errors);
+				const full = drain(highlight.resume({ source })).tokens;
+				for (let end = 0; end < source.length; end++) {
+					const prefix = drain(highlight.resume({ source, end }));
+					if (end <= pendingEnd) a.equal(prefix.checkpoint.committed, 0);
+					const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+					a.equalValues([...prefix.tokens, ...suffix.tokens], full);
+				}
+			}
+		});
+
+		it.test('keeps parameters literal inside here-document delimiter arithmetic', a => {
+			for (const delimiter of ['$(( ${tag\n} ))', '$(( (${tag\n}) ))', '$((1))${tag\n}', '$(((1)))${tag\n}', '$((1) + 2))${tag\n}']) {
+				const source = highlightSource('cat <<' + delimiter + '\necho next\n');
+				const full = drain(highlight.resume({ source })).tokens;
+				a.equalValues(full.map(({ kind }) => kind), ['word', '<<', 'word', 'newline', 'heredoc']);
+				for (let end = 0; end < source.length; end++) {
+					const prefix = drain(highlight.resume({ source, end }));
+					a.equal(prefix.checkpoint.committed, 0);
+					a.equalValues(prefix.tokens, []);
+					const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+					a.equalValues(suffix.tokens, full);
+				}
+			}
+		});
+
+		it.test('retains delimiter mode at newlines inside command substitutions', a => {
+			for (const command of [
+				'echo $(cat <<\n${tag\n}\n)\n',
+				'echo $(cat << # delimiter\n${tag\n}\n)\n',
+				'echo $(cat <<-# delimiter\n${tag\n}\n)\n',
+				'echo $(cat <<\n$${tag:-hello ${name@\n}}\n)\n',
+			]) {
+				const source = highlightSource(command + 'echo next\n');
+				const full = drain(highlight.resume({ source })).tokens;
+				a.equalValues(full.map(({ kind }) => kind), ['word', 'word', 'newline', 'word', 'word', 'newline']);
+				for (let end = 0; end < source.length; end++) {
+					const prefix = drain(highlight.resume({ source, end }));
+					if (end < command.length) a.equal(prefix.checkpoint.committed, 0);
+					const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+					a.equalValues([...prefix.tokens, ...suffix.tokens], full);
+				}
+			}
+		});
+
+		it.test('keeps a delimiter pending across a comment adjacent to <<-', a => {
+			const command = 'cat <<-# comment\n${tag\n}\n';
+			const source = highlightSource(command + 'echo next\n');
+			const full = drain(highlight.resume({ source })).tokens;
+			a.equalValues(full.map(({ kind }) => kind),
+				['word', '<<-', 'comment', 'newline', 'word', 'newline', 'word', 'word', 'newline']);
+			for (let end = 0; end < source.length; end++) {
+				const prefix = drain(highlight.resume({ source, end }));
+				a.equal(prefix.checkpoint.committed, end < command.length ? 0 : command.length);
+				const suffix = drain(highlight.resume({ source }, prefix.checkpoint));
+				a.equalValues([...prefix.tokens, ...suffix.tokens], full);
+			}
+		});
+
 		it.test('keeps checkpoint boundaries consistent with quoted parameter operands', a => {
 			for (const expansion of [
 				"${name#'`'}", "${name##'`'}", '${name%`echo "a\nb"`}', "${name/'`'/x}", '${name:-\'`echo "a\nb"`\'}',

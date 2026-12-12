@@ -33,18 +33,18 @@ const commandPrefixes = new Set(['if', 'then', 'elif', 'else', 'do']);
 const substitutionPrefix = (ch: string) => ch === '$' || ch === '<' || ch === '>';
 
 interface HereWordState {
-	hereWord?: '<' | '<<' | 'pending' | 'word';
+	last: string;
+	hereWord?: '<' | '<<' | 'pending' | 'word' | 'process';
 }
 
 interface ShellFrame extends HereWordState {
 	kind: string;
 	escape: boolean | 'control' | 'controlBackslash';
 	ansi: boolean;
-	last: string;
-	parameterStart?: number;
+	parameterPrefix?: string;
 	doubleQuoted?: boolean;
 	arithmeticProbe?: boolean;
-	arithmetic?: boolean;
+	arithmetic?: 'expansion' | 'group';
 	commandWord?: boolean;
 	comment?: boolean;
 	hereOwner?: number;
@@ -60,9 +60,9 @@ interface ShellState extends HereWordState {
 	escape: boolean;
 	word: boolean;
 	comment: boolean;
-	last: string;
 	probe: 'start' | 'dot' | 'dots' | 'rest' | 'name' | 'optional' | 'space' | undefined;
 	header: string;
+	headerDelimiter: boolean;
 	line: string;
 	documents: { delimiter: string; stripTabs: boolean }[];
 	commandStart: boolean;
@@ -99,24 +99,28 @@ function documentBoundary(state: ShellState, ch: string): boolean {
 	return false;
 }
 
+function literalParameterWord(state: ShellState, parent: ShellFrame | undefined) {
+	return parent?.literalParameters || (parent ?? state).hereWord === 'word';
+}
+
 function openFrame(state: ShellState, kind: string, ansi = false) {
 	const frame: ShellFrame = { kind, escape: false, ansi, last: '' };
-	if (kind === '"' || kind === '}') {
+	if (kind === '"') {
 		const parent = state.frames.at(-1);
 		if (parent?.continuedAnsi) frame.continuedAnsi = true;
-		if (parent?.literalParameters || (parent ?? state).hereWord === 'word') frame.literalParameters = true;
+		if (literalParameterWord(state, parent)) frame.literalParameters = true;
 	}
 	state.frames.push(frame);
 	return frame;
 }
 
 function openParameter(state: ShellState, doubleQuoted: boolean) {
-	const frame: ShellFrame = { kind: '}', escape: false, ansi: false, last: '', parameterStart: state.header.length - 2, doubleQuoted };
+	const frame: ShellFrame = { kind: '}', escape: false, ansi: false, last: '', parameterPrefix: '${', doubleQuoted };
 	const parent = state.frames.at(-1);
 	if (parent?.continuedAnsi) frame.continuedAnsi = true;
-	if (parent?.literalParameters || parent?.hereWord === 'word') {
+	if (literalParameterWord(state, parent)) {
 		frame.literalParameters = true;
-		frame.parameterStart = undefined;
+		frame.parameterPrefix = undefined;
 		frame.doubleQuoted = false;
 	}
 	state.frames.push(frame);
@@ -132,36 +136,32 @@ function openProcess(state: ShellState, prefix: string) {
 	state.frames.push(frame);
 }
 
-function startParameterOperand(state: ShellState, frame: ShellFrame, start: number, ch: string) {
-	if (ch === '}' && state.frames.at(-2)?.kind === '"') return true;
-	if (!'\n\'"`\\{}('.includes(ch)) { frame.last = ch; return false; }
-	const header = parameterHeader(state.header, start);
-	if (header.error !== undefined) {
-		state.frames.pop();
-		const parent = state.frames.at(-1);
-		if (parent) {
-			parent.last = frame.last;
-			frameBoundary(state, parent, ch);
-		}
+function startParameterOperand(state: ShellState, frame: ShellFrame, prefix: string, ch: string) {
+	const source = prefix + ch;
+	if (!'\n\'"`\\{}('.includes(ch)) {
+		frame.parameterPrefix = source;
+		frame.last = ch;
 		return false;
 	}
-	frame.parameterStart = undefined;
+	const header = parameterHeader(source, 0);
+	if (header.error !== undefined) return state.header.length - source.length + header.end;
+	frame.parameterPrefix = undefined;
 	if (frame.last === '$') {
-		const end = state.header.length - 1;
+		const end = source.length - 1;
 		let dollar = end;
-		while (dollar > header.end && state.header[dollar - 1] === '$') dollar--;
+		while (dollar > header.end && source[dollar - 1] === '$') dollar--;
 		if ((end - dollar) % 2 === 0) frame.last = '';
 	}
 	if (!frame.continuedAnsi && frame.doubleQuoted && isReplacementOperator(header.operator)) {
 		const from = header.end + Number(header.operator === '//');
-		frame.continuedAnsi = state.header.indexOf('/', from) >= 0;
+		frame.continuedAnsi = source.indexOf('/', from) >= 0;
 	}
 	frame.doubleQuoted = parameterOperandDoubleQuoted(header.operator, frame.doubleQuoted === true);
 	return true;
 }
 
-function parameterBoundary(state: ShellState, frame: ShellFrame, ch: string) {
-	const { doubleQuoted = false, last } = frame;
+function parameterBoundary(state: ShellState, frame: ShellFrame, ch: string, doubleQuoted: boolean) {
+	const { last } = frame;
 	if (ch === '"' || ch === '`' || (ch === "'" && !doubleQuoted)) openFrame(state, ch, last === '$' || last === '$\n');
 	else if (ch === '{' && last === '$') openParameter(state, doubleQuoted);
 	else if (ch === '(' && last === '$') openProcess(state, last);
@@ -173,47 +173,58 @@ function processHereOwner(state: ShellState, frame: ShellFrame) {
 	return frame.hereOwner === undefined ? frame : state.frames[frame.hereOwner] ?? frame;
 }
 
+function pendingHereWord({ hereWord }: HereWordState) {
+	return hereWord === 'pending' || hereWord === '<<' ? 'pending' : undefined;
+}
+
+function processLineBoundary(state: ShellState, frame: ShellFrame) {
+	const owner = processHereOwner(state, frame);
+	if (owner.processHere !== undefined) state.documents = highlightHereDocuments(state.header.slice(owner.processHere));
+	owner.processHere = undefined;
+	frame.hereWord = pendingHereWord(frame);
+	frame.commandWord = frame.comment = false;
+	frame.last = '\n';
+}
+
 function processBoundary(state: ShellState, frame: ShellFrame, ch: string) {
 	if (frame.arithmeticProbe) {
 		frame.arithmeticProbe = false;
 		if (ch === '(') {
-			frame.arithmetic = true;
+			frame.arithmetic = 'expansion';
 			frame.commandWord = undefined;
-			if (state.frames.at(-2)?.continuedAnsi) frame.continuedAnsi = true;
-			return false;
+			const parent = state.frames.at(-2);
+			if (parent?.continuedAnsi) frame.continuedAnsi = true;
+			frame.literalParameters = literalParameterWord(state, parent);
+			return true;
 		}
 	}
 	if (ch === '\n' && !frame.escape) {
-		const owner = processHereOwner(state, frame);
-		if (owner.processHere !== undefined) state.documents = highlightHereDocuments(state.header.slice(owner.processHere));
-		owner.processHere = undefined;
-		frame.hereWord = undefined;
+		processLineBoundary(state, frame);
+		return true;
 	}
 	if (frame.comment || (ch === '#' && !frame.commandWord)) {
-		frame.comment = ch !== '\n';
-		if (!frame.comment) frame.last = ch;
+		frame.comment = true;
 		return true;
 	}
 	if (!frame.escape && (ch === '<' || frame.hereWord !== undefined)) {
-		hereWordBoundary(frame, ch);
+		if (hereWordBoundary(frame, ch, frame.commandWord)) return true;
 		if (frame.hereWord === '<<') processHereOwner(state, frame).processHere ??= state.header.length - 2;
 	}
-	frame.commandWord = frame.escape === true || (ch === '}' ? frame.commandWord : !' \t\r\n();&|<>'.includes(ch)) ||
+	frame.commandWord = frame.escape === true || (ch === '}' ? frame.commandWord : !' \t\r();&|<>'.includes(ch)) ||
 		(ch === '(' && substitutionPrefix(frame.last));
 	return false;
 }
 
 function groupBoundary(state: ShellState, frame: ShellFrame, ch: string) {
-	if (ch === '"' || ch === "'" || (ch === '`' && !frame.literalParameters))
+	if (ch === '"' || ch === "'" || ch === '`')
 		openFrame(state, ch, frame.last === '$' || frame.last === '$\n');
-	else if (ch === '{' && frame.last === '$' && (frame.commandWord !== undefined || frame.arithmetic)) openParameter(state, false);
-	else if (ch === '(' && (frame.commandWord !== undefined || (!frame.literalParameters && substitutionPrefix(frame.last)))) openProcess(state, frame.last);
-	else if (ch === (frame.kind === ')' ? '(' : '{')) {
-		const child = openFrame(state, frame.kind);
-		if (frame.arithmetic) {
-			child.arithmetic = true;
-			child.continuedAnsi = frame.continuedAnsi;
-		}
+	else if (ch === '{' && frame.last === '$') openParameter(state, false);
+	else if (ch === '(' && (frame.commandWord !== undefined || substitutionPrefix(frame.last))) openProcess(state, frame.last);
+	else if (ch === '(') {
+		const child = openFrame(state, ')');
+		child.arithmetic = 'group';
+		child.continuedAnsi = frame.continuedAnsi;
+		child.literalParameters = frame.literalParameters;
 	}
 }
 
@@ -249,22 +260,30 @@ function consumeFrameEscape(state: ShellState, frame: ShellFrame, ch: string) {
 }
 
 function consumeSecondDollar(frame: ShellFrame) {
-	if (frame.last !== '$' || frame.literalParameters) return false;
+	if (frame.last !== '$' || frame.literalParameters || frame.hereWord === 'word') return false;
 	frame.last = '';
 	return true;
 }
 
-function frameBoundary(state: ShellState, frame: ShellFrame, ch: string): void {
-	if (frame.parameterStart !== undefined && !startParameterOperand(state, frame, frame.parameterStart, ch)) return;
+function closesFrame(frame: ShellFrame, ch: string) {
+	return ch === frame.kind && (frame.arithmetic !== 'expansion' || frame.last === ')');
+}
+
+function frameBoundary(state: ShellState, frame: ShellFrame, ch: string): number | undefined {
+	if (frame.parameterPrefix !== undefined) {
+		const operand = startParameterOperand(state, frame, frame.parameterPrefix, ch);
+		if (typeof operand === 'number') return operand;
+		if (!operand) return;
+	}
 	if (frame.commandWord !== undefined && processBoundary(state, frame, ch)) return;
 	if (consumeFrameEscape(state, frame, ch) || (ch === '$' && consumeSecondDollar(frame))) return;
 	if (ch === '\\' && (frame.kind !== "'" || frame.ansi)) {
 		frame.escape = true;
 		return;
 	}
-	else if (ch === frame.kind) { state.frames.pop(); return; }
-	else if (frame.doubleQuoted !== undefined) parameterBoundary(state, frame, ch);
-	else if (frame.kind === ')' || frame.kind === '}') groupBoundary(state, frame, ch);
+	else if (closesFrame(frame, ch)) { state.frames.pop(); return; }
+	else if (frame.doubleQuoted !== undefined) parameterBoundary(state, frame, ch, frame.doubleQuoted);
+	else if (frame.kind === ')') groupBoundary(state, frame, ch);
 	else if (frame.kind === '"') {
 		if (ch === '`') openFrame(state, ch);
 		else if (frame.last === '$' && ch === '(') openProcess(state, frame.last);
@@ -277,11 +296,21 @@ function boundary(state: ShellState, ch: string): boolean {
 	if (state.documents.length) {
 		const nested = state.frames.length !== 0;
 		if (nested) state.header += ch;
-		return documentBoundary(state, ch) && !nested;
+		return documentBoundary(state, ch) && !nested && state.hereWord !== 'pending';
 	}
 	state.header += ch;
 	const frame = state.frames.at(-1);
-	if (frame) { frameBoundary(state, frame, ch); return false; }
+	if (frame) {
+		const recovery = frameBoundary(state, frame, ch);
+		if (recovery === undefined) return false;
+		const suffix = state.header.slice(recovery);
+		state.header = state.header.slice(0, recovery);
+		state.frames.length = 0;
+		state.word = false;
+		if (state.hereWord === 'word') state.hereWord = 'pending';
+		for (let i = 0; i < suffix.length; i++) if (boundary(state, suffix.charAt(i))) return true;
+		return false;
+	}
 
 	if (state.escape) { state.escape = false; state.last = ''; return false; }
 	if (state.comment && ch !== '\n') return false;
@@ -289,12 +318,13 @@ function boundary(state: ShellState, ch: string): boolean {
 		state.comment = false;
 		state.word = false;
 		state.last = '';
-		state.hereWord = undefined;
+		state.hereWord = pendingHereWord(state);
 		signatureProbe(state, ch);
 		if (state.probe !== undefined) return false;
-		state.documents = highlightHereDocuments(state.header);
+		state.documents = highlightHereDocuments(state.header, state.headerDelimiter);
 		state.header = '';
-		return state.documents.length === 0;
+		state.headerDelimiter = state.hereWord === 'pending';
+		return state.documents.length === 0 && !state.headerDelimiter;
 	}
 	wordBoundary(state, ch);
 	return false;
@@ -302,32 +332,50 @@ function boundary(state: ShellState, ch: string): boolean {
 
 function wordBoundary(state: ShellState, ch: string) {
 	signatureProbe(state, ch);
-	if (ch === '<' || state.hereWord !== undefined) hereWordBoundary(state, ch);
+	if (ch === '#' && !state.word) {
+		state.comment = true;
+		return;
+	}
+	if ((ch === '<' || state.hereWord !== undefined) && hereWordBoundary(state, ch, state.word)) return;
 	if (ch === '\\') { state.escape = true; state.word = true; }
-	else if (ch === '#' && !state.word) state.comment = true;
 	else if (ch === '"' || ch === "'" || ch === '`') {
 		openFrame(state, ch, state.last === '$'); state.word = true;
 	} else if (ch === '(' && substitutionPrefix(state.last)) {
 		openProcess(state, state.last); state.word = true;
-	}
-	else if (ch === '{' && state.last === '$') openFrame(state, '}');
+	} else if (ch === '$' && state.last === '$' && state.hereWord !== 'word') {
+		state.last = '';
+		return;
+	} else if (ch === '{' && state.last === '$') openParameter(state, false);
 	else if (ch === '(') { state.probe = 'start'; state.word = false; }
-	else state.word = !' \t\r();&|<>'.includes(ch) && (state.word || ch !== '{' && ch !== '}');
+	else state.word = !' \t\r();&|<>'.includes(ch) && (state.word || ch !== '}');
 	state.last = ch;
 }
 
-function hereWordBoundary(state: HereWordState, ch: string) {
+function hereWordProcess(state: HereWordState) {
+	return state.hereWord === 'process' || state.last === '$';
+}
+
+function hereWordBoundary(state: HereWordState, ch: string, word: boolean | undefined) {
 	const mode = state.hereWord;
-	if (ch === '<') state.hereWord = mode === '<' ? '<<' : mode === '<<' ? undefined : '<';
-	else if ('>();&|'.includes(ch)) state.hereWord = undefined;
-	else if (mode === 'pending' || mode === '<<') {
-		state.hereWord = ' \t\r'.includes(ch) || (mode === '<<' && ch === '-') ? 'pending' : 'word';
+	if (ch === '(' && hereWordProcess(state)) state.hereWord = 'word';
+	else if ('<>'.includes(ch) && (mode === 'pending' || mode === 'word')) state.hereWord = 'process';
+	else if (ch === '<') {
+		if (mode === '<' || (mode === 'process' && state.last === '<')) state.hereWord = '<<';
+		else state.hereWord = mode === '<<' ? undefined : '<';
+	} else if (ch === '>' && mode === '<<') state.hereWord = 'process';
+	else if ((word ? '>();&|' : '>();&|}').includes(ch)) state.hereWord = undefined;
+	else if (mode === '<<' && ch === '-') {
+		state.hereWord = 'pending';
+		state.last = ch;
+		return true;
+	} else if (mode === 'pending' || mode === '<<') {
+		state.hereWord = ' \t\r'.includes(ch) ? 'pending' : 'word';
 	} else if (mode !== 'word' || ' \t\r'.includes(ch)) state.hereWord = undefined;
 }
 
 export const highlight = (options?: HighlightOptions) => createHighlighter((): ShellState => ({
 	scanner: { line: 0, endLine: 0 }, buffer: { start: 0, line: 0, fragment: undefined }, frames: [], escape: false, word: false, comment: false,
-	last: '', probe: undefined, header: '', line: '', documents: [],
+	last: '', probe: undefined, header: '', headerDelimiter: false, line: '', documents: [],
 	commandStart: true, redirectTarget: false, commandName: false, parentheses: [],
 }), function* (window, previous) {
 	const state = { ...previous, scanner: { ...previous.scanner }, frames: previous.frames.map(frame => ({ ...frame })), documents: [...previous.documents], parentheses: [...previous.parentheses] };

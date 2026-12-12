@@ -6,7 +6,6 @@ import {
 	ParserApi,
 	ScannerApi,
 	type ScannerContext,
-	type TokenizerError,
 	text,
 	type Token,
 	tokenize,
@@ -884,7 +883,7 @@ function hereDocumentDelimiter(word: WordNode, stripTabs: boolean): QueuedHereDo
 }
 
 function createScanner<Document extends QueuedHereDocument>(
-	source: string, context?: ScannerContext, mode: ScannerMode = 'word',
+	source: string, context?: ScannerContext, mode: ScannerMode = 'word', delimiter = false,
 ) {
 	const { current, eof, tk, matchString, matchUntil, error, skip, backtrack } = ScannerApi({
 		source, context,
@@ -897,7 +896,6 @@ function createScanner<Document extends QueuedHereDocument>(
 	}>();
 	let hasDiagnostics = false;
 	let signature = false;
-	let delimiter = false;
 
 	function scanWord() {
 		const start = tk('word', 0);
@@ -1044,7 +1042,7 @@ interface HereDocumentState {
 	pending: boolean | undefined;
 }
 
-function takeHereDocument(token: ScannerToken | TokenizerError, state: HereDocumentState, word: (token: Token<string>) => WordNode) {
+function takeHereDocument(token: ScannerToken, state: HereDocumentState, word: (token: Token<string>) => WordNode) {
 	if (token.kind === 'word' && state.pending !== undefined) {
 		const document = hereDocumentDelimiter(word(token), state.pending);
 		state.pending = undefined;
@@ -1055,11 +1053,12 @@ function takeHereDocument(token: ScannerToken | TokenizerError, state: HereDocum
 	return undefined;
 }
 
-export function highlightHereDocuments(source: string) {
+export function highlightHereDocuments(source: string, delimiter?: boolean) {
 	const documents: { delimiter: string; stripTabs: boolean }[] = [];
 	const state: HereDocumentState = { pending: undefined };
-	const scanner = createScanner(source, undefined, 'highlight');
+	const scanner = createScanner(source, undefined, 'highlight', delimiter);
 	for (const token of tokenize(() => scanner, source)) {
+		if (token.kind === 'tokenizer-error') continue;
 		const document = takeHereDocument(token, state, scanner.word);
 		if (document) documents.push({ delimiter: document.delimiter, stripTabs: document.stripTabs });
 	}
