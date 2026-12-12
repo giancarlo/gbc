@@ -3,7 +3,13 @@ import { readFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 
 registerHooks({ resolve(specifier, context, next) {
-	const packages = { '@cxl/gbc.sdk': 'sdk/index', '@cxl/gbc.javascript': 'javascript/index', '@cxl/gbc.html/highlight': 'html/highlight' };
+	const packages = {
+		'@cxl/gbc.sdk': 'sdk/index',
+		'@cxl/gbc.sdk/frontend.js': 'sdk/frontend',
+		'@cxl/gbc.sdk/llvm.js': 'sdk/llvm',
+		'@cxl/gbc.javascript': 'javascript/index',
+		'@cxl/gbc.html/highlight': 'html/highlight',
+	};
 	return next(packages[specifier] ? new URL(`./dist/${packages[specifier]}.js`, import.meta.url).href : specifier, context);
 } });
 const path = new URL('./spec/highlight.json', import.meta.url);
