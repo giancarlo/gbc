@@ -937,7 +937,7 @@ function hereDocumentDelimiter(word: WordNode, stripTabs: boolean): QueuedHereDo
 	};
 }
 
-function createScanner<Document extends QueuedHereDocument = QueuedHereDocument, CaseEnd extends ';;' = never>(
+function createScanner<Document extends QueuedHereDocument, CaseEnd extends ';;' = never>(
 	source: string, context?: ScannerContext, mode: ScannerMode = 'word', delimiter = false,
 	caseEnd?: CaseEnd, caseRedirects?: CaseRedirectCheck,
 ) {
