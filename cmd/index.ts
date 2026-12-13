@@ -1956,8 +1956,7 @@ function createParser(source: string, options: ProgramOptions = {}, caseRedirect
 
 	function recordCombinedOutputRedirect(token: Token<string>, command: Node | undefined) {
 		if (!caseRedirects || caseRedirects.combinedRedirect) return;
-		let offset = token.end;
-		while (source.startsWith('\\\n', offset)) offset += 2;
+		const offset = afterLineContinuations(source, token.end);
 		if (source[offset] === '>') caseRedirects.combinedRedirect = command ?? token;
 	}
 
