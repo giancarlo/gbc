@@ -1,9 +1,11 @@
 import {
+	childNodes,
 	each,
 	CompilerError,
 	findNodeAtIndex,
 	type MakeNodeMap,
 	ParserApi,
+	type Position,
 	ScannerApi,
 	type ScannerContext,
 	text,
@@ -19,7 +21,8 @@ export interface ProgramOptions {
 	dialect?: Dialect;
 }
 
-export type ScannerToken = ReturnType<ReturnType<typeof createScanner>['next']>;
+type ScannedToken = ReturnType<ReturnType<typeof createScanner>['next']>;
+export type ScannerToken = ReturnType<ReturnType<typeof scan>['next']>;
 export type Kind = ScannerToken['kind'];
 
 export const keywords: readonly string[] = ['for', 'in', 'do', 'done', 'if', 'then', 'elif', 'else', 'fi'];
@@ -99,9 +102,9 @@ type BaseNodeMap = {
 		name: WordNode;
 		parameters: ParameterNode[];
 		returnType?: TypeNode;
-		body?: GroupNode;
+		body?: GroupNode | CaseNode;
 		redirects: RedirectNode[];
-		children: (WordNode | ParameterNode | TypeNode | GroupNode | RedirectNode)[];
+		children: (WordNode | ParameterNode | TypeNode | GroupNode | CaseNode | RedirectNode)[];
 	};
 	for: {
 		variable: WordNode;
@@ -124,6 +127,13 @@ type BaseNodeMap = {
 		alternate?: ListNode | IfNode;
 		redirects: RedirectNode[];
 		children: (ListNode | IfNode | RedirectNode)[];
+	};
+	case: {
+		selector: WordNode;
+		arms: CaseArm[];
+		redirects: RedirectNode[];
+		headerHereDocuments?: HereDocumentNode[];
+		children: [WordNode, ...(WordNode | ListNode | RedirectNode)[]];
 	};
 	group: {
 		opener: '(' | '{';
@@ -171,6 +181,12 @@ type FunctionNode = NodeMap['function'];
 type ForNode = NodeMap['for'];
 type WhileNode = NodeMap['while'];
 type IfNode = NodeMap['if'];
+type CaseNode = NodeMap['case'];
+type CaseArm = {
+	patterns: WordNode[];
+	body: ListNode;
+	followingHereDocuments?: HereDocumentNode[];
+};
 type GroupNode = NodeMap['group'];
 type ListNode = NodeMap['list'];
 type RootNode = NodeMap['root'];
@@ -201,6 +217,7 @@ export enum IrKind {
 	ArithmeticExpansion,
 	ProcessSubstitution,
 	While,
+	Case,
 }
 
 export enum IrWordFlags {
@@ -278,6 +295,7 @@ export type IrFunctionNode = [
 		| IrParameterNode
 		| IrTypeNode
 		| IrGroupNode
+		| IrCaseNode
 		| IrRedirectNode
 	)[],
 ];
@@ -314,6 +332,13 @@ export type IrIfNode = [
 	alternate: IrListNode | IrIfNode | null,
 	...redirects: IrRedirectNode[],
 ];
+type IrCaseArm = [patterns: IrWordNode[], body: IrListNode];
+export type IrCaseNode = [
+	kind: IrKind.Case,
+	selector: IrWordNode,
+	arms: IrCaseArm[],
+	...redirects: IrRedirectNode[],
+];
 export type IrNode =
 	| IrWordPart
 	| IrWordNode
@@ -328,6 +353,7 @@ export type IrNode =
 	| IrForNode
 	| IrWhileNode
 	| IrIfNode
+	| IrCaseNode
 	| IrListNode;
 export type Ir = [version: 2, root?: IrListNode];
 
@@ -359,6 +385,7 @@ const isControl = (ch: string) =>
 	ch === '' || ch === '\n' || isSpace(ch) || '|&;()<>'.includes(ch);
 const portableName = /^[A-Za-z_]\w*$/;
 const ideCommandName = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*!?$/;
+const withoutContinuations = (value: string) => value.replace(/\\\n/g, '');
 
 function decodeBracedAnsiByte(source: string, index: number) {
 	let end = index + 2;
@@ -503,14 +530,27 @@ const unescapedReplacementDollar = /(?:^|[^\\])(?:\\\\)*\$/;
 const decodedReplacementGuard = replacementGuard(unescapedReplacementDollar);
 const plainReplacementGuard = replacementGuard(new RegExp(unescapedReplacementDollar.source + /(?:\\\n)*/.source));
 
+interface CaseRedirectCheck {
+	status: 'absent' | 'encountered' | 'parsed';
+	combinedRedirect?: Position;
+	legacySyntaxChanged?: true;
+}
+
+function afterLineContinuations(source: string, next: number) {
+	while (source.startsWith('\\\n', next)) next += 2;
+	return next;
+}
+
 function readShellWord(
 	token: Token<string>,
-	signature = false,
-	expansions = true,
-	mode: ScannerMode | 'heredoc' = 'word',
-	reportDiagnostic?: (diagnostic: CompilerError) => void,
+	signature: boolean,
+	expansions: boolean,
+	mode: ScannerMode | 'heredoc',
+	reportDiagnostic: (diagnostic: CompilerError) => void,
+	caseRedirects: CaseRedirectCheck | undefined,
 ): WordNode {
 	const { source } = token;
+	const shell = caseRedirects !== undefined;
 	const hereDocument = mode === 'heredoc';
 	let index = token.start;
 	let compatReplacement = false;
@@ -542,30 +582,40 @@ function readShellWord(
 			const document = takeHereDocument(token, state, scanner.word);
 			if (document) scanner.queueHereDocument(document);
 			if (token.kind === 'newline') {
-				scanner.consumeHereDocuments(token.end, token.line);
+				scanner.consumeHereDocuments(token.end, token.line, source.length);
 			}
 		}
 	}
-	function substitution(): WordPartNode {
+	function substitution(opener: number | undefined): WordPartNode {
 		const start = index;
 		const operator = source.charAt(index);
-		const backticks = operator === '`';
-		index += backticks ? 1 : 2;
-		if (!backticks && operator === '$' && source[index] === '(') {
-			index++;
+		const backticks = opener === undefined;
+		index = backticks ? start + 1 : opener + 1;
+		const arithmeticOpen = operator === '$' && shell && source[index] === '\\'
+			? afterLineContinuations(source, index) : index;
+		if (operator === '$' && source[arithmeticOpen] === '(') {
+			index = arithmeticOpen + 1;
 			const body = word('))', false, true);
 			if (!source.startsWith('))', index)) fail('Unterminated () expansion');
 			index += 2;
 			return { kind: 'arithmeticExpansion', ...position(start), body, children: [body] };
 		}
 		const bodyStart = index;
+		let body: RootNode | undefined;
 		if (backticks) {
 			while (index < source.length && source[index] !== '`')
 				index += source[index] === '\\' && source[index + 1] ? 2 : 1;
 			if (source[index] !== '`') fail('Unterminated string');
 			index++;
+		} else if (shell && expansions) {
+			const parser = createParser(source, undefined, caseRedirects);
+			const result = parser.parseSubstitution(position(bodyStart));
+			index = result.end;
+			if (!result.body) fail('Unterminated () expansion');
+			body = result.body;
+			for (const diagnostic of parser.errors) reportDiagnostic(diagnostic);
 		} else enclosed();
-		const body: RootNode = { kind: 'root', ...position(bodyStart, index - 1), children: [] };
+		body ??= { kind: 'root', ...position(bodyStart, index - 1), children: [] };
 		if (operator === '<' || operator === '>')
 			return { kind: 'processSubstitution', ...position(start), operator, body, children: [body] };
 		return { kind: 'commandSubstitution', ...position(start), backticks, body, children: [body] };
@@ -615,18 +665,14 @@ function readShellWord(
 		if (indirect) expansion.indirect = true;
 		return expansion;
 	}
-	function afterLineContinuations(next: number) {
-		while (source.startsWith('\\\n', next)) next += 2;
-		return next;
-	}
 	function ansiQuoteAt(start: number) {
 		if (source[start] !== '$') return;
-		const quote = afterLineContinuations(start + 1);
+		const quote = afterLineContinuations(source, start + 1);
 		if (source[quote] === "'") return quote;
 	}
 	function ansiReplacementFollower(next: number): string {
 		for (;;) {
-			next = afterLineContinuations(next);
+			next = afterLineContinuations(source, next);
 			const quote = ansiQuoteAt(next);
 			if (quote === undefined) return source.charAt(next);
 			next = quote + 1;
@@ -652,12 +698,12 @@ function readShellWord(
 		let tailStart = decoded.length - 1;
 		while (decoded[tailStart - 1] === '\\') tailStart--;
 		const decodedEscape = (decoded.length - tailStart) % 2 !== 0;
-		const nextStart = afterLineContinuations(end + 1);
+		const nextStart = afterLineContinuations(source, end + 1);
 		let next = nextStart;
 		let continued = false;
 		while (source.startsWith('\\\\', next)) {
 			const pairEnd = next + 2;
-			next = afterLineContinuations(pairEnd);
+			next = afterLineContinuations(source, pairEnd);
 			continued ||= next !== pairEnd;
 		}
 		const nextQuote = ansiQuoteAt(next);
@@ -681,7 +727,7 @@ function readShellWord(
 				const escape = decodeAnsiEscape(source, index + 1, checkAnsiReplacement);
 				index = escape.end;
 				if (escape.value === undefined)
-					reportDiagnostic?.(new CompilerError(
+					reportDiagnostic(new CompilerError(
 						'Out-of-range Unicode escape in ANSI-C quote',
 						position(partStart),
 					));
@@ -706,12 +752,11 @@ function readShellWord(
 		}
 		return children;
 	}
-	function quoted(): WordPartNode {
-		if (source[index] === '`') return substitution();
+	function quoted(opener: number): WordPartNode {
 		const start = index;
-		const prefix = source[index] === '$';
-		if (prefix) index = (compatReplacement ? ansiQuoteAt(index) : undefined) ?? index + 1;
-		const quote = source[index++] === "'" ? "'" : '"';
+		const prefix = opener !== start;
+		index = opener + 1;
+		const quote = source[opener] === "'" ? "'" : '"';
 		const style = prefix ? quote === "'" ? "$'" : '$"' : quote;
 		const children = quote === '"' ? word('"', true).children : singleQuoted(prefix);
 		if (source[index] !== quote) fail('Unterminated string');
@@ -725,24 +770,36 @@ function readShellWord(
 		const value = next === '\n' ? '' : index > start + 1 ? next : '\\';
 		return { kind: 'escape', ...position(start), value };
 	}
-	function processStart(doubleQuoted: boolean) {
-		return !doubleQuoted && '<>'.includes(source.charAt(index)) && source[index + 1] === '(';
+	function substitutionOpener() {
+		return shell && source[index + 1] === '\\' ? afterLineContinuations(source, index + 1) : index + 1;
+	}
+	function parenthesizedSubstitution(doubleQuoted: boolean) {
+		const ch = source[index];
+		if (ch === '$' || (!doubleQuoted && (ch === '<' || ch === '>'))) {
+			const opener = substitutionOpener();
+			if (source[opener] === '(') return opener;
+		}
 	}
 	function quoteStart(doubleQuoted: boolean, operand: boolean) {
-		const ch = source.charAt(index);
-		const next = source.charAt(index + 1);
-		return (!doubleQuoted && (ch === "'" || ch === '"' || (ch === '$' && (next === "'" || next === '"')))) ||
-			(!doubleQuoted && compatReplacement && next === '\\' && ansiQuoteAt(index) !== undefined) ||
-			(operand && ch === '"');
+		const ch = source[index];
+		if (ch === '"' && operand) return index;
+		if (doubleQuoted) return;
+		if (ch === "'" || ch === '"') return index;
+		if (ch !== '$') return;
+		const next = source[index + 1];
+		if (next === "'" || next === '"') return index + 1;
+		if (next === '\\' && (shell || compatReplacement)) return ansiQuoteAt(index);
 	}
 	function special(doubleQuoted: boolean, operand: boolean, hereDocument = false): WordPartNode | WordPartNode[] | undefined {
 		const start = index;
 		const ch = source.charAt(index);
 		const next = source.charAt(index + 1);
 		if (ch === '\\') return escaped(doubleQuoted, hereDocument);
-		if (quoteStart(doubleQuoted, operand)) return quoted();
-		if (processStart(doubleQuoted) || ch === '`' || (ch === '$' && next === '(')) {
-			const part = substitution();
+		const quote = quoteStart(doubleQuoted, operand);
+		if (quote !== undefined) return quoted(quote);
+		const opener = parenthesizedSubstitution(doubleQuoted);
+		if (opener !== undefined || ch === '`') {
+			const part = substitution(opener);
 			return expansions ? part : literal(start, source.slice(start, index));
 		}
 		if (ch !== '$') return;
@@ -757,30 +814,28 @@ function readShellWord(
 			return parameter(doubleQuoted);
 		return undefined;
 	}
-	function boundary(doubleQuoted: boolean) {
-		const ch = source.charAt(index);
-		return (!processStart(doubleQuoted) && isControl(ch)) || (signature && ':,=?'.includes(ch));
-	}
 	function pattern(ch: string, start: number, doubleQuoted: boolean, arithmetic: boolean) {
 		return expansions && !doubleQuoted && !arithmetic &&
 			('*?[]{}'.includes(ch) || (ch === '~' && index === start + 1));
+	}
+	function atWordStop(stop: string | (() => boolean) | undefined, parentheses: number) {
+		return stop ? !parentheses && (typeof stop === 'string' ? source.startsWith(stop, index) : stop())
+			: signature && ':,=?'.includes(source.charAt(index));
 	}
 	function word(stop?: string | (() => boolean), doubleQuoted = false, arithmetic = false, operand = false): WordNode {
 		const start = index;
 		const children: WordPartNode[] = [];
 		let parentheses = 0;
 		while (index < source.length) {
-			if (stop) {
-				if (!parentheses && (typeof stop === 'string'
-					? source.startsWith(stop, index)
-					: stop())) break;
-			} else if (boundary(doubleQuoted)) break;
+			if (atWordStop(stop, parentheses)) break;
 			const partStart = index;
 			const part = special(doubleQuoted, operand);
 			if (Array.isArray(part)) children.push(...part);
 			else if (part) children.push(part);
 			else {
-				const ch = source.charAt(index++);
+				const ch = source.charAt(index);
+				if (!stop && isControl(ch)) break;
+				index++;
 				if (arithmetic && ch === '(') parentheses++;
 				if (arithmetic && ch === ')' && parentheses) parentheses--;
 				const isPattern = pattern(ch, start, doubleQuoted, arithmetic);
@@ -882,20 +937,29 @@ function hereDocumentDelimiter(word: WordNode, stripTabs: boolean): QueuedHereDo
 	};
 }
 
-function createScanner<Document extends QueuedHereDocument>(
+function createScanner<Document extends QueuedHereDocument = QueuedHereDocument, CaseEnd extends ';;' = never>(
 	source: string, context?: ScannerContext, mode: ScannerMode = 'word', delimiter = false,
+	caseEnd?: CaseEnd, caseRedirects?: CaseRedirectCheck,
 ) {
-	const { current, eof, tk, matchString, matchUntil, error, skip, backtrack } = ScannerApi({
+	const shell = caseEnd !== undefined;
+	const { current, eof, tk, lineToken, matchString, matchUntil, error, skip, backtrack } = ScannerApi({
 		source, context,
 	});
 	const hereDocuments: Document[] = [];
-	const words = new WeakMap<Token<string>, WordNode | {
+	type CachedWord = WordNode | {
 		kind: 'wordWithDiagnostics';
 		word: WordNode;
 		diagnostics: CompilerError[];
-	}>();
+	};
+	const words = new WeakMap<Token<string>, CachedWord>();
 	let hasDiagnostics = false;
 	let signature = false;
+
+	function word(token: Token<'word'>): WordNode;
+	function word(token: Token<'word'>) {
+		const cached = words.get(token);
+		return cached?.kind === 'wordWithDiagnostics' ? cached.word : cached;
+	}
 
 	function scanWord() {
 		const start = tk('word', 0);
@@ -904,7 +968,7 @@ function createScanner<Document extends QueuedHereDocument>(
 		try {
 			word = readShellWord(start, signature, !delimiter, mode, diagnostic => {
 				(diagnostics ??= []).push(diagnostic);
-			});
+			}, caseRedirects);
 		} catch (value) {
 			if (!(value instanceof CompilerError)) throw value;
 			throw error(value.message, value.position.end - start.start);
@@ -918,11 +982,63 @@ function createScanner<Document extends QueuedHereDocument>(
 	}
 
 	function isProcessSubstitution() {
-		return (current() === '<' || current() === '>') && current(1) === '(';
+		if (current() !== '<' && current() !== '>') return false;
+		if (current(1) === '(') return true;
+		return shell && current(1) === '\\' &&
+			source[afterLineContinuations(source, tk('word', 0).start + 1)] === '(';
+	}
+
+	function skipTokenSpace() {
+		for (;;) {
+			const ch = current();
+			if (isSpace(ch)) skip();
+			else if (ch === '\\' && shell && current(1) === '\n') lineToken('continuation', 2);
+			else return;
+		}
+	}
+
+	function continuedOperatorWidth(operator: string) {
+		const { start } = tk(operator, 0);
+		let end = start + 1;
+		for (let i = 1; i < operator.length; i++) {
+			end = afterLineContinuations(source, end);
+			if (source[end++] !== operator[i]) return 0;
+		}
+		return end - start;
+	}
+
+	function continuedOperatorToken<Kind extends string>(operator: Kind, width: number) {
+		const token = tk(operator, width);
+		delimiter = operator === '<<' || operator === '<<-';
+		backtrack({ ...token, line: token.line + (width - operator.length) / 2 });
+		return token;
+	}
+
+	function scanOperator() {
+		const continued = caseEnd && (current(1) === '\\' || current(2) === '\\');
+		if (caseEnd && current() === ';') {
+			if (matchString(caseEnd)) {
+				delimiter = false;
+				return tk(caseEnd, 2);
+			}
+			const width = continued ? continuedOperatorWidth(caseEnd) : 0;
+			if (width) return continuedOperatorToken(caseEnd, width);
+		}
+		for (const operator of operators) {
+			const width = matchString(operator);
+			if (width) {
+				delimiter = operator === '<<' || operator === '<<-';
+				return tk(operator, width);
+			}
+			if (continued && current() === operator[0]) {
+				const foldedWidth = continuedOperatorWidth(operator);
+				if (foldedWidth) return continuedOperatorToken(operator, foldedWidth);
+			}
+		}
 	}
 
 	function next() {
-		while (isSpace(current())) skip();
+		skipTokenSpace();
 		if (eof()) return tk('eof', 0);
 		if (current() === '\n') return tk('newline', 1);
 		if (current() === '#') return tk('comment', matchUntil(ch => ch === '\n'));
@@ -936,14 +1052,7 @@ function createScanner<Document extends QueuedHereDocument>(
 		}
 		if (isProcessSubstitution()) return scanWord();
 		if (current() === '{' && !isControl(current(1))) return scanWord();
-		for (const operator of operators) {
-			const consumed = matchString(operator);
-			if (consumed) {
-				delimiter = operator === '<<' || operator === '<<-';
-				return tk(operator, consumed);
-			}
-		}
-		return scanWord();
+		return scanOperator() ?? scanWord();
 	}
 
 	return {
@@ -952,7 +1061,7 @@ function createScanner<Document extends QueuedHereDocument>(
 		queueHereDocument(document: Document) {
 			hereDocuments.push(document);
 		},
-		consumeHereDocuments(start: number, line: number,
+		consumeHereDocuments(start: number, line: number, limit: number,
 			onBody?: (body: HereDocumentToken, document: Document, gaps: SourceRange[]) => void) {
 			let cursor = start;
 			let bodyLine = line + 1;
@@ -963,7 +1072,7 @@ function createScanner<Document extends QueuedHereDocument>(
 				const firstLine = bodyLine;
 				const gaps: SourceRange[] = [];
 				let terminator = '';
-				while (cursor < source.length) {
+				while (cursor < limit) {
 					const lineStart = cursor;
 					const gapCount = gaps.length;
 					if (document.stripTabs) {
@@ -1018,11 +1127,7 @@ function createScanner<Document extends QueuedHereDocument>(
 			});
 			return { missing, bodies };
 		},
-		word(token: Token<string>) {
-			const cached = words.get(token);
-			if (!cached) return readShellWord(token, false, true, mode);
-			return cached.kind === 'wordWithDiagnostics' ? cached.word : cached;
-		},
+		word,
 		diagnostics(token: Token<string>) {
 			const cached = hasDiagnostics ? words.get(token) : undefined;
 			return cached?.kind === 'wordWithDiagnostics' ? cached.diagnostics : undefined;
@@ -1042,7 +1147,9 @@ interface HereDocumentState {
 	pending: boolean | undefined;
 }
 
-function takeHereDocument(token: ScannerToken, state: HereDocumentState, word: (token: Token<string>) => WordNode) {
+function takeHereDocument(
+	token: ScannerToken, state: HereDocumentState, word: (token: Token<'word'>) => WordNode,
+) {
 	if (token.kind === 'word' && state.pending !== undefined) {
 		const document = hereDocumentDelimiter(word(token), state.pending);
 		state.pending = undefined;
@@ -1084,7 +1191,7 @@ export function scanHighlight(source: string, context?: ScannerContext) {
 			queued = true;
 		}
 		if (queued && token.kind === 'newline') {
-			bodies = scanner.consumeHereDocuments(token.end, token.line).bodies;
+			bodies = scanner.consumeHereDocuments(token.end, token.line, source.length).bodies;
 			bodyIndex = 0;
 			queued = false;
 		}
@@ -1093,7 +1200,7 @@ export function scanHighlight(source: string, context?: ScannerContext) {
 	return { next, backtrack: scanner.backtrack };
 }
 
-function isRedirectKind(kind: Kind): kind is RedirectOperator {
+function isRedirectKind(kind: ScannedToken['kind']): kind is RedirectOperator {
 	return (
 		kind === '>' ||
 		kind === '>>' ||
@@ -1107,11 +1214,12 @@ function isRedirectKind(kind: Kind): kind is RedirectOperator {
 		kind === '>&'
 	);
 }
-const commandEndKinds = new Set<Kind>([
+const commandEndKinds = new Set<ScannedToken['kind']>([
 	'eof',
 	'comment',
 	'newline',
 	';',
+	';;',
 	'&',
 	'|',
 	'|&',
@@ -1121,11 +1229,39 @@ const commandEndKinds = new Set<Kind>([
 	'}',
 ]);
 
-function createParser(source: string, options: ProgramOptions = {}) {
-	let scanner: ReturnType<typeof createScanner<ParserHereDocument>>;
-	const api = ParserApi(src => (scanner = createScanner<ParserHereDocument>(src)));
-	api.start(source);
+function startsArithmeticGroup(node: GroupNode) {
+	return /^\((?:\\\n)*\(/.test(text(node));
+}
+
+function endsWithCompoundCommand(node: Node | undefined): boolean {
+	switch (node?.kind) {
+		case '|':
+		case '&&':
+		case '||':
+			return endsWithCompoundCommand(node.children[1]);
+		case 'case':
+		case 'if':
+		case 'for':
+		case 'while':
+			return !node.redirects?.length;
+		case 'function':
+			return !!node.body && !node.redirects.length;
+		case 'command':
+			return !node.redirects.length && node.parts.length === 1 && node.parts[0]?.kind === 'group';
+		default:
+			return false;
+	}
+}
+
+function createParser(source: string, options: ProgramOptions = {}, caseRedirects?: CaseRedirectCheck) {
+	let scanner: ReturnType<typeof createScanner<ParserHereDocument, ';;'>>;
 	const dialect = options.dialect ?? 'posix';
+	const api = ParserApi(() => scanner);
+	function initialize(start?: Position) {
+		scanner = createScanner<ParserHereDocument, ';;'>(source, undefined, 'word', false, caseRedirects ? ';;' : undefined, caseRedirects);
+		if (start) scanner.backtrack(start);
+		api.start(source);
+	}
 	const aliases = new Set<string>();
 	let hasHereDocuments = false;
 	const {
@@ -1148,9 +1284,9 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		readNext();
 		return bodies;
 	}
-	function reportMissingHereDocuments(start: number, line: number) {
+	function reportMissingHereDocuments(start: number, line: number, limit = source.length) {
 		const bodies: HereDocumentNode[] = [];
-		const { missing } = scanner.consumeHereDocuments(start, line, (token, document, gaps) => {
+		const { missing } = scanner.consumeHereDocuments(start, line, limit, (token, document, gaps) => {
 			const redirect = document.redirect;
 			const body: HereDocumentNode = { ...token, quoted: document.quoted, children: [] };
 			if (!document.quoted && /[$`]/.test(body.value)) {
@@ -1159,7 +1295,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 					try {
 						const word = readShellWord({ kind: 'word', start: 0, end: input.length, line: 0, source: input },
 							false, true, 'heredoc', diagnostic =>
-								pushError(error(diagnostic.message, original(diagnostic.position))));
+								pushError(error(diagnostic.message, original(diagnostic.position))), caseRedirects);
 						body.children = word.children;
 						parseBodies(body.children, input, original);
 						for (const part of body.children) relocate(part, original, true);
@@ -1175,9 +1311,9 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		});
 		for (const delimiter of missing)
 			pushError(error(`Unterminated here document "${delimiter}"`, {
-				start: source.length,
-				end: source.length,
-				line: source.split('\n').length - 1,
+				start: limit,
+				end: limit,
+				line: limit < source.length ? line : source.split('\n').length - 1,
 				source,
 			}));
 		return bodies;
@@ -1186,6 +1322,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 	function parseBodies(parts: WordPartNode[], inputSource = source, parentPosition?: OriginalPosition) {
 		function visit(node: WordPartNode) {
 			if (node.kind === 'commandSubstitution' || node.kind === 'processSubstitution') {
+				if (caseRedirects && (node.kind === 'processSubstitution' || !node.backticks)) return;
 				const offset = node.body.start;
 				const end = node.body.end;
 				const offsets: number[] = [];
@@ -1199,7 +1336,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 					}
 					offsets.push(end);
 				}
-				const parser = createParser(input, options);
+				const parser = createParser(input, options, caseRedirects);
 				const root = parser.parse();
 				const line = node.body.line;
 				function original(position: SourcePosition) {
@@ -1234,13 +1371,14 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		return word;
 	}
 
+	function keywordText(token: Token<'word'>) {
+		const word = text(token);
+		return caseRedirects ? withoutContinuations(word) : word;
+	}
+
 	function isKeyword(value: string) {
 		const token = current();
-		return (
-			token.kind === 'word' &&
-			token.end - token.start === value.length &&
-			source.startsWith(value, token.start)
-		);
+		return token.kind === 'word' && keywordText(token) === value;
 	}
 
 	function consumeKeyword(value: string) {
@@ -1287,22 +1425,21 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		};
 	}
 
-	function parseRedirect(io?: WordNode): RedirectNode {
+	function parseRedirect(kind: RedirectOperator, io?: WordNode): RedirectNode {
 		const operator = current();
-		if (!isRedirectKind(operator.kind)) throw error('Expected redirect', operator);
 		next();
 		const target = parseWord();
 		const redirect: RedirectNode = {
 			...operator,
 			kind: 'redirect',
-			operator: operator.kind,
+			operator: kind,
 			io,
 			target,
 			children: io ? [io, target] : [target],
 			start: io?.start ?? operator.start,
 			end: target.end,
 		};
-		if (operator.kind === '<<' || operator.kind === '<<-') {
+		if (kind === '<<' || kind === '<<-') {
 			hasHereDocuments = true;
 			scanner.queueHereDocument({ ...hereDocumentDelimiter(target, operator.kind === '<<-'), redirect });
 		}
@@ -1451,12 +1588,21 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		}
 	}
 
+	function parseFunctionCompoundBody() {
+		const token = current();
+		if (token.kind === '(' || token.kind === '{') return parseGroup();
+		if (token.kind === 'word' && caseRedirects && keywordText(token) === 'case')
+			return parseCase(token, caseRedirects, false);
+	}
+
 	function parseFunctionBody() {
-		if (current().kind === '(' || current().kind === '{') return parseGroup();
+		const body = parseFunctionCompoundBody();
+		if (body) return body;
 		if (current().kind === 'newline' || current().kind === 'comment') {
 			const boundary = current();
 			consumeLinebreak();
-			if (current().kind === '(' || current().kind === '{') return parseGroup();
+			const body = parseFunctionCompoundBody();
+			if (body) return body;
 			if (dialect === 'ide') {
 				backtrack(boundary);
 				return;
@@ -1473,20 +1619,25 @@ function createParser(source: string, options: ProgramOptions = {}) {
 	function parseRedirects() {
 		const redirects: RedirectNode[] = [];
 		while (true) {
-			if (isRedirectKind(current().kind)) {
-				redirects.push(parseRedirect());
+			const token = current();
+			if (isRedirectKind(token.kind)) {
+				redirects.push(parseRedirect(token.kind));
 				continue;
 			}
-			if (current().kind !== 'word' || !/^\d+$/.test(text(current()))) break;
-			const token = current();
+			if (token.kind !== 'word' || !isFileDescriptor(token)) break;
 			const io = parseWord();
-			if (!isRedirectKind(current().kind) || io.end !== current().start) {
+			const operator = current();
+			if (!isRedirectKind(operator.kind) || io.end !== operator.start) {
 				backtrack(token);
 				break;
 			}
-			redirects.push(parseRedirect(io));
+			redirects.push(parseRedirect(operator.kind, io));
 		}
 		return redirects;
+	}
+
+	function isFileDescriptor(token: Token<'word'>) {
+		return /^\d+$/.test(keywordText(token));
 	}
 
 	function parseFunction(): FunctionNode {
@@ -1494,6 +1645,10 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		const { parameters, returnType, end } = parseFunctionSignature();
 		const body = parseFunctionBody();
 		const redirects = body ? parseRedirects() : [];
+		if (returnType && caseRedirects) {
+			caseRedirects.legacySyntaxChanged = true;
+			throw error('Unsupported function return annotation in shell script containing a case statement', returnType);
+		}
 		return {
 			...name,
 			kind: 'function',
@@ -1513,8 +1668,8 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		};
 	}
 
-	function parseFor(): ForNode {
-		const keyword = consumeKeyword('for');
+	function parseFor(keyword: Token<'word'>): ForNode {
+		next();
 		const variable = parseWord();
 		if (!isPortableName(variable))
 			throw error('Expected portable loop variable', variable);
@@ -1558,8 +1713,8 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		};
 	}
 
-	function parseWhile(): WhileNode {
-		const keyword = consumeKeyword('while');
+	function parseWhile(keyword: Token<'word'>): WhileNode {
+		next();
 		const condition = parseList(['do']);
 		if (!condition.children.length)
 			pushError(error('Expected loop condition', current()));
@@ -1580,8 +1735,8 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		};
 	}
 
-	function parseIf(keyword: 'if' | 'elif' = 'if'): IfNode {
-		const first = consumeKeyword(keyword);
+	function parseIf(first: Token<string>, isElif = false): IfNode {
+		next();
 		const condition = parseList(['then']);
 		if (!condition.children.length)
 			pushError(error('Expected conditional condition', current()));
@@ -1592,7 +1747,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		let alternate: IfNode | ListNode | undefined;
 		let end: number;
 		if (isKeyword('elif')) {
-			alternate = parseIf('elif');
+			alternate = parseIf(current(), true);
 			end = alternate.end;
 		} else {
 			if (isKeyword('else')) {
@@ -1603,7 +1758,7 @@ function createParser(source: string, options: ProgramOptions = {}) {
 			}
 			end = consumeKeyword('fi').end;
 		}
-		const redirects = keyword === 'if' ? parseRedirects() : [];
+		const redirects = isElif ? [] : parseRedirects();
 		return {
 			...first,
 			kind: 'if',
@@ -1616,75 +1771,124 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		};
 	}
 
-	function parseCommand(): CommandNode {
+	function parseCase(keyword: Token<'word'>, state: CaseRedirectCheck, trailingRedirects = true): CaseNode {
+		if (state.status === 'absent') state.status = 'encountered';
+		next();
+		const selector = parseWord();
+		const headerHereDocuments: HereDocumentNode[] = [];
+		consumeLinebreak(headerHereDocuments);
+		consumeKeyword('in');
+		consumeLinebreak(headerHereDocuments);
+		const arms: CaseArm[] = [];
+		while (!isKeyword('esac')) {
+			if (current().kind === '(') next();
+			const patterns = [parseWord()];
+			while (current().kind === '|') {
+				next();
+				patterns.push(parseWord());
+			}
+			consume(')');
+			const body = parseList(['esac'], ';;');
+			const arm: CaseArm = { patterns, body };
+			arms.push(arm);
+			if (current().kind !== ';;') break;
+			next();
+			arm.followingHereDocuments = consumeOperatorLinebreak();
+		}
+		const end = consumeKeyword('esac').end;
+		const redirects = trailingRedirects ? parseRedirects() : [];
+		state.status = 'parsed';
+		return {
+			...keyword,
+			kind: 'case',
+			selector,
+			arms,
+			redirects,
+			...(headerHereDocuments.length && { headerHereDocuments }),
+			children: [selector, ...arms.flatMap(({ patterns, body }) => [...patterns, body]), ...redirects],
+			end: redirects.at(-1)?.end ?? end,
+		};
+	}
+
+	function parseCommand(stopWords: readonly string[]): CommandNode {
 		const first = current();
 		const parts: TermNode[] = [];
 		const redirects: RedirectNode[] = [];
 		const children: (TermNode | RedirectNode)[] = [];
-		let end = first.end;
 		while (!commandEndKinds.has(current().kind)) {
-			if (isRedirectKind(current().kind)) {
+			const kind = current().kind;
+			if (isRedirectKind(kind)) {
 				const previous = parts.at(-1);
 				const io =
 					previous?.kind === 'word' &&
 					previous.end === current().start &&
-					/^\d+$/.test(text(previous))
+					isFileDescriptor(previous)
 						? previous
 						: undefined;
+				const redirect = catchAndRecover(
+					() => parseRedirect(kind, io),
+					() => undefined,
+				);
+				if (!redirect) break;
 				if (io) {
 					parts.pop();
 					children.pop();
 				}
-				const redirect = catchAndRecover(
-					() => parseRedirect(io),
-					() => undefined,
-				);
-				if (!redirect) {
-					if (io) {
-						parts.push(io);
-						children.push(io);
-						end = io.end;
-					}
-					break;
-				}
 				redirects.push(redirect);
 				children.push(redirect);
-				end = redirect.end;
 				continue;
 			}
-			const part = current().kind === '(' || current().kind === '{'
+			const part = kind === '(' || kind === '{'
 				? parseGroup()
 				: parseWord();
 			parts.push(part);
 			children.push(part);
-			end = part.end;
+			if (caseRedirects && part.kind === 'group' && children.length === 1 && stopWords.some(isKeyword)) {
+				caseRedirects.legacySyntaxChanged = true;
+				break;
+			}
 		}
-		if (!parts.length && !redirects.length) throw error('Expected command', first);
+		const last = children.at(-1);
+		if (!last) throw error('Expected command', first);
 		return {
 			...first,
 			kind: 'command',
-			start: first.start,
-			end,
+			end: last.end,
 			parts,
 			redirects,
 			children,
 		};
 	}
 
-	function parsePipe(): Node {
+	function parsePipe(stopWords: readonly string[]): Node {
 		const parsePipelineCommand = () => {
-			if (dialect === 'posix') {
-				if (isKeyword('if')) return parseIf();
-				if (isKeyword('while')) return parseWhile();
-				if (isKeyword('for')) return parseFor();
-				if (['then', 'elif', 'else', 'fi', 'do', 'done'].some(isKeyword))
-					throw error(`Unexpected "${text(current())}"`, current());
+			const token = current();
+			if (dialect === 'posix' && token.kind === 'word') {
+				const word = keywordText(token);
+				switch (word) {
+					case 'if': return parseIf(token);
+					case 'while': return parseWhile(token);
+					case 'for': return parseFor(token);
+					case 'case':
+						if (caseRedirects) return parseCase(token, caseRedirects);
+						break;
+					case 'esac':
+						if (caseRedirects) throw error(`Unexpected "${word}"`, token);
+						break;
+					case 'then':
+					case 'elif':
+					case 'else':
+					case 'fi':
+					case 'do':
+					case 'done':
+						throw error(`Unexpected "${word}"`, token);
+				}
 			}
 			return isTypeAlias()
 				? parseTypeAlias()
 				: isFunctionDefinition()
 					? parseFunction()
-					: parseCommand();
+					: parseCommand(stopWords);
 		};
 		let left: Node = parsePipelineCommand();
 		for (;;) {
@@ -1710,15 +1914,15 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		return left;
 	}
 
-	function parseLogical(): Node {
-		let left = parsePipe();
+	function parseLogical(stopWords: readonly string[]): Node {
+		let left = parsePipe(stopWords);
 		while (current().kind === '&&' || current().kind === '||') {
 			const operator = current();
 			const kind = operator.kind === '&&' ? '&&' : '||';
 			next();
 			const hereDocuments = consumeOperatorLinebreak();
 			const right = catchAndRecover(
-				() => parsePipe(),
+				() => parsePipe(stopWords),
 				() => undefined,
 			);
 			if (!right) break;
@@ -1734,23 +1938,36 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		return left;
 	}
 
-	function validateListSeparator(stopWords: readonly string[]) {
-		if (dialect === 'posix' && !commandEndKinds.has(current().kind) && !stopWords.some(isKeyword))
-			pushError(error('Expected command separator', current()));
+	function validateListSeparator(stopWords: readonly string[], child: Node) {
+		const token = current();
+		if (dialect !== 'posix' || commandEndKinds.has(token.kind)) return;
+		if (!stopWords.some(isKeyword))
+			pushError(error('Expected command separator', token));
+		else if (caseRedirects && !endsWithCompoundCommand(child)) {
+			caseRedirects.legacySyntaxChanged = true;
+			pushError(error(`Expected command separator before "${text(token)}"`, token));
+		}
 	}
 
-	function parseList(stopWords: readonly string[] = []): ListNode {
+	function atListEnd(stopKind?: ';;') {
+		const kind = current().kind;
+		return kind === 'eof' || kind === ')' || kind === '}' || kind === stopKind;
+	}
+
+	function recordCombinedOutputRedirect(token: Token<string>, command: Node | undefined) {
+		if (!caseRedirects || caseRedirects.combinedRedirect) return;
+		let offset = token.end;
+		while (source.startsWith('\\\n', offset)) offset += 2;
+		if (source[offset] === '>') caseRedirects.combinedRedirect = command ?? token;
+	}
+
+	function parseList(stopWords: readonly string[] = [], stopKind?: ';;'): ListNode {
 		const first = current();
 		const children: Node[] = [];
 		const separators: ListNode['separators'] = [];
 		const hereDocuments: HereDocumentNode[][] = [];
 		let leadingHereDocuments: HereDocumentNode[] | undefined;
-		while (
-			current().kind !== 'eof' &&
-			current().kind !== ')' &&
-			current().kind !== '}' &&
-			!stopWords.some(isKeyword)
-		) {
+		while (!atListEnd(stopKind) && !stopWords.some(isKeyword)) {
 			if (current().kind === 'comment') {
 				next();
 				continue;
@@ -1764,12 +1981,10 @@ function createParser(source: string, options: ProgramOptions = {}) {
 				continue;
 			}
 			const child = catchAndRecover(
-				() => parseLogical(),
+				() => parseLogical(stopWords),
 				() => {
 					while (
-						current().kind !== 'eof' &&
-						current().kind !== ')' &&
-						current().kind !== '}' &&
+						!atListEnd(stopKind) &&
 						current().kind !== ';' &&
 						current().kind !== '&' &&
 						current().kind !== 'newline'
@@ -1781,11 +1996,12 @@ function createParser(source: string, options: ProgramOptions = {}) {
 			if (child) {
 				children.push(child);
 				hereDocuments.push([]);
-				validateListSeparator(stopWords);
+				validateListSeparator(stopWords, child);
 			}
 			if (current().kind === 'comment') next();
 			const separator = current().kind;
 			if (separator === ';' || separator === '&' || separator === 'newline') {
+				if (separator === '&') recordCombinedOutputRedirect(current(), child);
 				separators.push(separator);
 				const bodies = next();
 				if (child && bodies.length)
@@ -1805,7 +2021,8 @@ function createParser(source: string, options: ProgramOptions = {}) {
 		};
 	}
 
-	function parseRoot(): RootNode {
+	function parseRoot(reportScriptDiagnostics = false): RootNode {
+		initialize();
 		const list = parseList();
 		while (current().kind !== 'eof') {
 			const unexpected = current();
@@ -1821,20 +2038,99 @@ function createParser(source: string, options: ProgramOptions = {}) {
 			}
 		}
 		const eof = current();
-		reportMissingHereDocuments(eof.end, eof.line);
+		const root = finishRoot(list, eof, 0, 0);
+		const combined = caseRedirects?.combinedRedirect;
+		if (reportScriptDiagnostics && caseRedirects?.status === 'parsed') {
+			validateCaseSyntax(root);
+			if (combined) {
+				// Commands are relocated with their substitution AST. A recovery token may still refer
+				// to decoded substitution text, so report that case against the whole script.
+				pushError(error('Unsupported Bash combined-output redirect in script containing a case statement',
+					combined.source === source ? combined : root));
+			}
+		}
+		return root;
+	}
+
+	function finishRoot(list: ListNode, boundary: Token<string>, start: number, line: number): RootNode {
+		reportMissingHereDocuments(boundary.start, boundary.line, boundary.start);
 		const root: RootNode = {
-			...eof,
 			kind: 'root',
 			children: list.children.length ? [list] : [],
-			start: 0,
-			line: 0,
-			end: source.length,
+			source,
+			start,
+			line,
+			end: boundary.start,
 		};
 		if (hasHereDocuments) extendHereDocumentSpans(root);
 		return root;
 	}
 
-	return { parse: parseRoot, errors };
+	function validateCaseSyntax(node: Node) {
+		if (node.kind === 'command') {
+			validateCaseCommandPrefix(node);
+			validateCaseRedirects(node);
+			const group = node.parts.find(part => part.kind === 'group');
+			if (group && (node.parts.length > 1 || node.children[0] !== group))
+				pushError(error('Expected command separator around compound group in script containing a case statement', group));
+		}
+		else if (node.kind === 'group') {
+			const body = node.children[0];
+			if (body.kind === 'list') {
+				if (!body.children.length)
+					pushError(error('Expected compound group body in script containing a case statement', node));
+				else if (node.opener === '{' && body.children.length > body.separators.length &&
+					!endsWithCompoundCommand(body.children.at(-1)))
+					pushError(error('Expected command separator before "}" in script containing a case statement', node));
+				else if (node.opener === '(' && startsArithmeticGroup(node))
+					pushError(error('Unsupported Bash arithmetic command in script containing a case statement', node));
+			}
+		}
+		for (const child of childNodes(node) ?? []) validateCaseSyntax(child);
+	}
+
+	function validateCaseRedirects(node: CommandNode) {
+		for (const [index, child] of node.children.entries()) {
+			if (child.kind !== 'redirect') continue;
+			const previous = node.children[index - 1];
+			if (previous?.kind === 'word' && previous.end === child.start &&
+				/^\{[A-Za-z_]\w*(?:\[[^\]]+\])?\}$/.test(withoutContinuations(text(previous))))
+				pushError(error('Unsupported Bash variable-descriptor redirect in script containing a case statement', previous));
+		}
+	}
+
+	function validateCaseCommandPrefix(node: CommandNode) {
+		for (const part of node.parts) {
+			if (part.kind !== 'word') return;
+			const spelling = text(part);
+			if (/^[A-Za-z_]\w*=/.test(spelling)) continue;
+			const prefix = withoutContinuations(spelling);
+			if (/^[A-Za-z_]\w*(?:\[[^\]]+\])?\+?=/.test(prefix))
+				pushError(error('Unsupported shell assignment prefix in script containing a case statement', part));
+			else if (prefix === '[[')
+				pushError(error('Unsupported Bash conditional command in script containing a case statement', part));
+			else if (prefix === '!' || prefix === 'time' || prefix === 'coproc')
+				pushError(error('Unsupported shell pipeline prefix in script containing a case statement', part));
+			return;
+		}
+	}
+
+	function parseSubstitution(start: Position): { body?: RootNode; end: number } {
+		initialize(start);
+		const list = parseList();
+		const close = current();
+		if (close.kind !== ')') return { end: close.end };
+		for (const diagnostic of errors) {
+			if (diagnostic.position.start === close.start)
+				diagnostic.position = { ...diagnostic.position, end: close.start };
+		}
+		return {
+			body: finishRoot(list, close, start.start, start.line),
+			end: close.end,
+		};
+	}
+
+	return { parse: parseRoot, parseSubstitution, errors };
 }
 function extendHereDocumentSpans(node: Token<string> & { children?: readonly Node[] }): number {
 	if (!node.children || node.kind === 'word')
@@ -1843,26 +2139,39 @@ function extendHereDocumentSpans(node: Token<string> & { children?: readonly Nod
 		node.end = Math.max(node.end, extendHereDocumentSpans(child));
 	return node.end;
 }
-function compileList(node: ListNode) {
+function compileList(node: ListNode, emit: (node: Node) => string, preserveEnd: boolean) {
 	const leading = node.leadingHereDocuments?.map(compileNode).join('');
 	const commands = node.children
 		.map((child, index) => {
 			const separator = node.separators[index];
 			const documents = node.hereDocuments?.[index]?.map(compileNode).join('') ?? '';
-			return `${compileNode(child)}${
-				separator === 'newline' ? '\n' : separator ? ` ${separator}${documents ? '\n' : ' '}` : ''
-			}${documents}`;
+			const moreCommands = index < node.children.length - 1;
+			const spacing = documents || (moreCommands && separator === 'newline') ? '\n'
+				: moreCommands && separator ? ' ' : '';
+			const operator = separator && separator !== 'newline' ? ' ' + separator : '';
+			return emit(child) + operator + spacing + documents;
 		})
 		.join('');
-	const output = node.hereDocuments?.at(-1)?.length ? commands : commands.trimEnd();
+	const output = preserveEnd || node.hereDocuments?.at(-1)?.length ? commands : commands.trimEnd();
 	return leading ? `\n${leading}${output}` : output;
 }
 
-function compileTerminatedList(list: ListNode) {
-	const output = compileList(list);
-	if (output.endsWith('\n')) return output;
-	if (list.separators.at(-1) === 'newline') return `${output}\n`;
-	return `${output}${/[;&\n]$/.test(output) ? '' : ' ;'}`;
+function endsWithHereDocuments(list: ListNode) {
+	return list.hereDocuments?.at(-1)?.length || (!list.children.length && list.leadingHereDocuments?.length);
+}
+
+function compileTerminatedList(list: ListNode, emit: (node: Node) => string, preserveEnd: boolean) {
+	const output = compileList(list, emit, preserveEnd);
+	if (!preserveEnd) {
+		if (output.endsWith('\n')) return output;
+		if (list.separators.at(-1) === 'newline') return output + '\n';
+		return /[;&]$/.test(output) ? output : output + ' ;';
+	}
+	const last = list.children.length - 1;
+	if (endsWithHereDocuments(list)) return output;
+	const separator = list.separators[last];
+	if (separator === 'newline') return output + '\n';
+	return separator || endsWithCompoundCommand(list.children[last]) ? output : output + ' ;';
 }
 
 function compileRedirects(redirects: readonly RedirectNode[] = []) {
@@ -1883,11 +2192,34 @@ function compileForHeader(node: ForNode): string {
 }
 
 function compileNode(node: Node): string {
+	return emitNode(node, compileNode, false);
+}
+
+function compileGroup(node: GroupNode, emit: (node: Node) => string, preserveSeparators: boolean) {
+	const child = node.children[0];
+	if (node.opener === '{' && child.kind === 'list' && preserveSeparators)
+		return `{ ${compileTerminatedList(child, emit, true)} }`;
+	const body = emit(child);
+	if (node.opener === '(') {
+		const space = preserveSeparators && body.startsWith('(') && !startsArithmeticGroup(node) ? ' ' : '';
+		return `(${space}${body})`;
+	}
+	return `{ ${body}${/[;&\n]$/.test(body) ? '' : ' ;'} }`;
+}
+
+function compileCaseScriptNode(node: Node): string {
+	return emitNode(node, compileCaseScriptNode, true);
+}
+
+function emitNode(node: Node, emit: (node: Node) => string, preserveSeparators: boolean): string {
 	switch (node.kind) {
 		case 'root':
-			return node.children.map(compileNode).join('\n');
-		case 'list':
-			return compileList(node);
+			return node.children.map(emit).join('\n');
+		case 'list': {
+			const output = compileList(node, emit, preserveSeparators);
+			return preserveSeparators && node.separators.at(-1) === 'newline' && !endsWithHereDocuments(node)
+				? output + '\n' : output;
+		}
 		case 'literal':
 		case 'escape':
 		case 'pattern':
@@ -1900,32 +2232,38 @@ function compileNode(node: Node): string {
 			return text(node);
 		case 'heredoc':
 			return node.value + node.terminator;
-		case 'group': {
-			const body = compileNode(node.children[0]);
-			return node.opener === '('
-				? `(${body})`
-				: `{ ${body}${/[;&\n]$/.test(body) ? '' : ' ;'} }`;
-		}
+		case 'group':
+			return compileGroup(node, emit, preserveSeparators);
 		case 'command':
-			return [...node.parts.map(compileNode), ...node.redirects.map(compileNode)].join(' ');
+			return (preserveSeparators ? node.children : [...node.parts, ...node.redirects]).map(emit).join(' ');
 		case 'function':
 			if (node.parameters.length || node.returnType)
 				throw new Error('Cannot emit typed function as POSIX shell');
 			if (!node.body)
 				throw new Error('Cannot emit IDE declaration as POSIX shell');
-			return `${compileNode(node.name)}() ${compileNode(node.body)}${compileRedirects(node.redirects)}`;
+			return `${emit(node.name)}() ${emit(node.body)}${compileRedirects(node.redirects)}`;
 		case 'for':
-			return `${compileForHeader(node)}do ${compileTerminatedList(node.body)} done${compileRedirects(node.redirects)}`;
+			return `${compileForHeader(node)}do ${compileTerminatedList(node.body, emit, preserveSeparators)} done${compileRedirects(node.redirects)}`;
 		case 'while':
-			return `while ${compileTerminatedList(node.condition)} do ${compileTerminatedList(node.body)} done${compileRedirects(node.redirects)}`;
+			return `while ${compileTerminatedList(node.condition, emit, preserveSeparators)} do ${compileTerminatedList(node.body, emit, preserveSeparators)} done${compileRedirects(node.redirects)}`;
 		case 'if': {
 			const alternate = node.alternate?.kind === 'if'
-				? ` el${compileNode(node.alternate)}`
-				: `${node.alternate ? ` else ${compileTerminatedList(node.alternate)}` : ''} fi`;
-			return `if ${compileTerminatedList(node.condition)} then ${compileTerminatedList(node.body)}${alternate}${compileRedirects(node.redirects)}`;
+				? ` el${emit(node.alternate)}`
+				: `${node.alternate ? ` else ${compileTerminatedList(node.alternate, emit, preserveSeparators)}` : ''} fi`;
+			return `if ${compileTerminatedList(node.condition, emit, preserveSeparators)} then ${compileTerminatedList(node.body, emit, preserveSeparators)}${alternate}${compileRedirects(node.redirects)}`;
+		}
+		case 'case': {
+			const header = node.headerHereDocuments ? '\n' + node.headerHereDocuments.map(emit).join('') : ' ';
+			const arms = node.arms.map(({ patterns, body, followingHereDocuments }) => {
+				const output = compileList(body, compileCaseScriptNode, true);
+				const separator = endsWithHereDocuments(body) ? '' : body.separators.at(-1) === 'newline' ? '\n' : ' ';
+				const after = followingHereDocuments ? '\n' + followingHereDocuments.map(emit).join('') : ' ';
+				return `(${patterns.map(emit).join(' | ')}) ${output}${separator};;${after}`;
+			});
+			return `case ${emit(node.selector)} in${header}${arms.join('')}esac${compileRedirects(node.redirects)}`;
 		}
 		case 'redirect':
-			return `${node.io ? compileNode(node.io) : ''}${node.operator} ${compileNode(node.target)}`;
+			return `${node.io ? emit(node.io) : ''}${node.operator} ${emit(node.target)}`;
 		case 'type':
 		case 'parameter':
 		case 'typealias':
@@ -1933,9 +2271,9 @@ function compileNode(node: Node): string {
 		case '|':
 		case '&&':
 		case '||': {
-			const linebreak = node.hereDocuments ? '\n' + node.hereDocuments.map(compileNode).join('') : ' ';
+			const linebreak = node.hereDocuments ? '\n' + node.hereDocuments.map(emit).join('') : ' ';
 			const operator = node.kind === '|' && node.stderr ? '|&' : node.kind;
-			return `${compileNode(node.children[0])} ${operator}${linebreak}${compileNode(node.children[1])}`;
+			return `${emit(node.children[0])} ${operator}${linebreak}${emit(node.children[1])}`;
 		}
 	}
 }
@@ -2049,6 +2387,15 @@ function lowerIf(node: IfNode): IrIfNode {
 	];
 }
 
+function lowerCase(node: CaseNode): IrCaseNode {
+	return [
+		IrKind.Case,
+		lowerWord(node.selector, true),
+		node.arms.map(({ patterns, body }): IrCaseArm => [patterns.map(pattern => lowerWord(pattern, true)), lowerList(body)]),
+		...node.redirects.map(lowerRedirect),
+	];
+}
+
 function lowerNode(node: Node): IrNode {
 	switch (node.kind) {
 		case 'literal':
@@ -2099,6 +2446,8 @@ function lowerNode(node: Node): IrNode {
 							return [IrKind.Type, child.name] satisfies IrTypeNode;
 						case 'group':
 							return lowerGroup(child);
+						case 'case':
+							return lowerCase(child);
 						case 'redirect':
 							return lowerRedirect(child);
 						case 'word':
@@ -2123,6 +2472,8 @@ function lowerNode(node: Node): IrNode {
 			];
 		case 'if':
 			return lowerIf(node);
+		case 'case':
+			return lowerCase(node);
 		case 'group':
 			return lowerGroup(node);
 		case '|': {
@@ -2148,12 +2499,30 @@ function lowerRoot(root: RootNode): Ir {
 	return [2, lowerList(child)];
 }
 
+function containsCaseStatement(node: Node): boolean {
+	return node.kind === 'case' || childNodes(node)?.some(containsCaseStatement) === true;
+}
+
 export function compiler(node: Node) {
-	return compileNode(node);
+	return mayContainCase(node.source) && containsCaseStatement(node) ? compileCaseScriptNode(node) : compileNode(node);
+}
+
+const possibleCaseKeyword = /(?:^|[\n;&|(){}`]|\b(?:do|if|elif|else|while|then)[ \t\r])[ \t\r]*case(?=$|[ \t\r\n;&|()<>`])/;
+
+function mayContainCase(src: string) {
+	return (src.includes('case') && possibleCaseKeyword.test(src)) ||
+		(src.includes('\\\n') && possibleCaseKeyword.test(withoutContinuations(src)));
 }
 
 export function program(options: ProgramOptions = {}) {
 	function parse(src: string) {
+		if (options.dialect !== 'ide' && mayContainCase(src)) {
+			const state: CaseRedirectCheck = { status: 'absent' };
+			const parser = createParser(src, options, state);
+			const root = parser.parse(true);
+			if (state.status !== 'absent' || (!state.legacySyntaxChanged && !/\\\n|;;|esac|[$<>]\(/.test(src)))
+				return { root, errors: parser.errors };
+		}
 		const parser = createParser(src, options);
 		const root = parser.parse();
 		return { root, errors: parser.errors };

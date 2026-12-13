@@ -1465,7 +1465,7 @@ export default spec('cmd', s => {
 			const subshell = list.children[1];
 			a.assert(greet?.kind === 'function', 'Expected function definition');
 			a.assert(subshell?.kind === 'function', 'Expected function definition');
-			a.assert(greet.body && subshell.body, 'Expected function body');
+			a.assert(greet.body?.kind === 'group' && subshell.body?.kind === 'group', 'Expected function group body');
 
 			a.equalValues(
 				{
@@ -1496,6 +1496,27 @@ export default spec('cmd', s => {
 				compiled.output,
 				'greet() { echo hi ; } 2> errors\nsubshell() (echo ok)',
 			);
+		});
+
+		it.should('parse direct shell case function bodies and preserve function redirects', (a: TestApi) => {
+			const cmd = program();
+			for (const space of [' ', '\n']) {
+				const source = 'dispatch()' + space + 'case "$1" in build) printf ok ;; *) : ;; esac 2>errors';
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const list = compiled.ast.children[0];
+				a.assert(list?.kind === 'list');
+				const fn = list.children[0];
+				a.assert(fn?.kind === 'function');
+				a.assert(fn.body?.kind === 'case');
+				a.equal(fn.body.arms.length, 2);
+				a.equalValues(fn.children, [fn.name, fn.body, ...fn.redirects]);
+				a.equal(fn.redirects.length, 1);
+				const parsed = cmd.parse(compiled.output);
+				a.equalValues(parsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(parsed.root));
+			}
+			a.ok(program({ dialect: 'ide' }).parse('dispatch() case x in x) : ;; esac').errors.length);
 		});
 
 		it.should('parse POSIX conditionals as syntax', (a: TestApi) => {
@@ -1637,6 +1658,629 @@ export default spec('cmd', s => {
 				'while true; do echo ok; done; done',
 				'printf file | while read -r path; do echo ok; done echo after',
 			]) a.ok(program().parse(source).errors.length, source);
+		});
+
+		it.should('parse the reported case statement inside a for loop', (a: TestApi) => {
+			const source = `for mode in unpooled-fallback no-fallback; do
+  case "$mode" in
+    unpooled-fallback) replacement='first' ;;
+    no-fallback)      replacement='second' ;;
+  esac
+done`;
+			const cmd = program();
+			const parsed = cmd.parse(source);
+			a.equalValues(parsed.errors.map(error => error.message), []);
+			const list = parsed.root.children[0];
+			a.assert(list?.kind === 'list');
+			const loop = list.children[0];
+			a.assert(loop?.kind === 'for');
+			a.equal(loop.body.children.length, 1);
+			const statement = loop.body.children[0];
+			a.assert(statement?.kind === 'case');
+			a.equal(statement.selector.children[0]?.kind, 'quoted');
+			a.equalValues(statement.arms.map(({ patterns }) => patterns[0]?.value), ['unpooled-fallback', 'no-fallback']);
+
+			const ir = cmd.ir(parsed.root);
+			const loopIr = ir[1]?.[2];
+			a.assert(loopIr?.[0] === IrKind.For);
+			const caseIr = loopIr[3][2];
+			a.assert(caseIr?.[0] === IrKind.Case);
+			a.equalValues(caseIr[1], [
+				IrKind.Word, '"$mode"', IrWordFlags.ParameterExpansion,
+				[[IrKind.Quoted, '"', [[IrKind.ParameterExpansion, 'mode', '', null]]]],
+			]);
+			a.equalValues(caseIr[2], ([['unpooled-fallback', 'first'], ['no-fallback', 'second']] as const).map(([pattern, value]) => [
+				[[IrKind.Word, pattern, 0, [[IrKind.Literal, pattern]]]],
+				[IrKind.List, [], [IrKind.Command, [IrKind.Word, 'replacement=' + value]]],
+			]));
+			const reparsed = cmd.parse(compiler(parsed.root));
+			a.equalValues(reparsed.errors, []);
+			a.equalValues(cmd.ir(reparsed.root), ir);
+		});
+
+		it.should('expose case patterns, substitutions, arm commands and redirects to AST traversal', a => {
+			const source = 'case "$(echo selector)" in ($(echo pattern)|"*"|a*) echo first >first.log ;; *) echo second ; esac 2>"$(echo redirect)"';
+			const cmd = program();
+			const parsed = cmd.parse(source);
+			a.equalValues(parsed.errors, []);
+			function collect(node: Node): string[] {
+				const childValues = childNodes(node)?.flatMap(collect) ?? [];
+				if (node.kind === 'redirect') return [node.operator, ...childValues];
+				if (node.kind === 'command') {
+					const argument = node.parts[1];
+					if (argument?.kind === 'word') return [argument.value ?? '', ...childValues];
+				}
+				return childValues;
+			}
+			a.equalValues(collect(parsed.root), ['selector', 'pattern', 'first', '>', 'second', '>', 'redirect']);
+
+			const alternative = cmd.ir(parsed.root)[1]?.[2];
+			if (alternative?.[0] === IrKind.Case) {
+				const patterns = alternative[2][0]?.[0];
+				a.equalValues(patterns?.slice(1), [
+					[IrKind.Word, '*', 0, [[IrKind.Quoted, '"', [[IrKind.Literal, '*']]]]],
+					[IrKind.Word, 'a*', IrWordFlags.Other, [[IrKind.Literal, 'a'], [IrKind.Pattern, '*']]],
+				]);
+			} else a.ok(false, 'Expected case IR');
+		});
+
+		it.should('keep case arm parentheses inside shell substitutions', (a: TestApi) => {
+			const body = 'case "$mode" in fast) printf fast ;; *) printf slow ;; esac';
+			for (const [source, kind] of [
+				[`label="$(${body})" tail`, 'commandSubstitution'],
+				[`cat <(${body}) tail`, 'processSubstitution'],
+			] as const) {
+				const cmd = program();
+				const parsed = cmd.parse(source);
+				a.equalValues(parsed.errors.map(error => error.message), [], source);
+				const substitution = findNodeAtIndex(parsed.root, source.indexOf(body) - 2);
+				a.assert(substitution?.kind === kind, source);
+				const list = substitution.body.children[0];
+				a.assert(list?.kind === 'list');
+				const statement = list.children[0];
+				a.assert(statement?.kind === 'case');
+				a.equal(statement.arms.length, 2);
+				a.equal(source.slice(substitution.body.start, substitution.body.end), body);
+				const reparsed = cmd.parse(compiler(parsed.root));
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(reparsed.root), cmd.ir(parsed.root));
+			}
+		});
+
+		it.should('expose a continued command substitution in a case selector', (a: TestApi) => {
+			const source = 'case "$\\\n(printf x)" in x) : ;; esac';
+			const cmd = program();
+			const compiled = cmd.compile(source);
+			a.equalValues(compiled.errors, []);
+			const start = source.indexOf('$');
+			const part = findNodeAtIndex(compiled.ast, start);
+			a.assert(part?.kind === 'commandSubstitution');
+			a.equal(part.start, start);
+			a.equal(part.body.line, 1);
+			a.equal(compiler(part.body), 'printf x');
+			const roundTrip = cmd.parse(compiled.output);
+			a.equalValues(roundTrip.errors, []);
+			a.equalValues(cmd.ir(roundTrip.root), cmd.ir(compiled.ast));
+		});
+
+		it.should('round-trip shell case variants', a => {
+			const cmd = program();
+			for (const source of [
+				'case x in esac',
+				'case x in (esac) ;; "*" | a*) echo hi; esac',
+				'case x in x) case y in y) echo nested ;; esac ;; esac',
+				'echo value | case x in x) cat; esac <input',
+				'case x in x) echo x\n;; *) esac',
+				'case x in x) cat <<EOF ;;\nbody\nEOF\nesac',
+				'cat <<EOF; case x in\nbody\nEOF\nx) : ;; esac',
+			]) {
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, [], compiled.output);
+				a.equalValues(cmd.ir(reparsed.root), cmd.ir(compiled.ast), source);
+			}
+		});
+
+		it.should('preserve trailing escapes on case arm redirect targets', a => {
+			const cmd = program();
+			for (const suffix of ['\\\n', '\\ ']) {
+				const source = "case x in x) printf '%s' ok >result.txt" + suffix + ';; esac';
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, []);
+				a.ok(compiled.output.includes('result.txt' + suffix), compiled.output);
+				const roundTrip = cmd.parse(compiled.output);
+				a.equalValues(roundTrip.errors, []);
+				a.equalValues(cmd.ir(roundTrip.root), cmd.ir(compiled.ast));
+			}
+		});
+
+		it.should('reject malformed and unsupported shell case syntax', a => {
+			for (const source of [
+				'case', 'case x x) : ;; esac', 'case x in x : ;; esac',
+				'case x in x|) : ;; esac', 'case x in x) : ;;',
+				'case x in x) :; ; esac', 'case x in x) : ;& esac',
+				'case x in x) : ;;& esac', 'case x in esac) : ;; esac',
+				'case x in x) : ;; esac echo misplaced', 'echo x ;; echo y',
+			]) a.ok(program().parse(source).errors.length, source);
+		});
+
+		it.should('keep case contextual and leave IDE commands unchanged', a => {
+			for (const [dialect, source] of [
+				['posix', '"case" x; echo case in esac; "esac"'],
+				['ide', 'case x; in; esac'],
+			] as const) {
+				const { root, errors } = program({ dialect }).parse(source);
+				a.equalValues(errors, []);
+				const list = root.children[0];
+				a.equalValues(list?.kind === 'list' && list.children.map(node => node.kind), ['command', 'command', 'command']);
+			}
+		});
+
+		it.should('diagnose unsupported shell command prefixes in case statements', a => {
+			for (const source of [
+				'case x in x) ! printf x ;; esac',
+				'case x in x) time printf x ;; esac',
+				'case x in x) coproc printf x ;; esac',
+				'case x in x) ti\\\nme printf x ;; esac',
+				'case x in x) \\\n ! printf x ;; esac',
+				'case "$( ! printf x )" in x) : ;; esac',
+				'case x in x) cat <<EOF ;; esac\n$( ! printf x )\nEOF',
+			]) a.ok(program().parse(source).errors.some(error => error.message.includes('pipeline prefix')), source);
+			for (const source of [
+				'case x in x) echo ! time coproc ;; esac',
+				'case x in x) "time" printf x ;; esac',
+			]) a.equalValues(program().parse(source).errors, [], source);
+		});
+
+		it.should('preserve a case command head after a standalone line continuation', (a: TestApi) => {
+			const source = 'case x in x) \\\n  printf x ;; esac';
+			const compiled = program().compile(source);
+			a.equalValues(compiled.errors, []);
+			const list = compiled.ast.children[0];
+			a.assert(list?.kind === 'list');
+			const statement = list.children[0];
+			a.assert(statement?.kind === 'case');
+			const command = statement.arms[0]?.body.children[0];
+			a.assert(command?.kind === 'command');
+			const head = command.parts[0];
+			a.assert(head?.kind === 'word');
+			a.equal(head.value, 'printf');
+			a.equal(head.start, source.indexOf('printf'));
+			a.equal(head.line, 1);
+			a.equal(compiled.output, 'case x in (x) printf x ;; esac');
+		});
+
+		it.should('diagnose unsupported assignment prefixes in case commands', a => {
+			for (const assignment of ['MO\\\nDE=1', 'MODE\\\n=1', 'MODE+=1']) {
+				const source = 'case x in x) FIRST=1 ' + assignment + ' printf x ;; esac';
+				a.ok(program().parse(source).errors.some(error => error.message.includes('assignment prefix')), source);
+			}
+			const source = 'case x in x) MODE=va\\\nlue printf x ;; esac';
+			a.equalValues(program().parse(source).errors, []);
+		});
+
+		it.should('keep continued file descriptors attached to case redirects', a => {
+			const cmd = program();
+			for (const source of [
+				'case x in x) printf x 2\\\n>errors.log ;; esac',
+				'case x in x) : ;; esac 2\\\n>errors.log',
+			]) {
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, []);
+				a.ok(compiled.output.includes('2\\\n> errors.log'), compiled.output);
+				const roundTrip = cmd.parse(compiled.output);
+				a.equalValues(roundTrip.errors, []);
+				a.equalValues(cmd.ir(roundTrip.root), cmd.ir(compiled.ast));
+			}
+		});
+
+		it.should('keep legacy continuation handling in scripts without a parsed case', a => {
+			for (const prefix of ['', 'echo "text; case file"; ']) {
+				const source = prefix + 'printf x 2\\\n>errors.log';
+				const compiled = program().compile(source);
+				a.equalValues(compiled.errors, []);
+				a.ok(compiled.output.endsWith('printf x 2\\\n > errors.log'), compiled.output);
+			}
+		});
+
+		it.should('keep legacy non-case list and brace emission in both dialects', a => {
+			for (const dialect of ['posix', 'ide'] as const) {
+				const cmd = program({ dialect });
+				const redirect = cmd.compile('printf x >result.txt\\ ');
+				a.equalValues(redirect.errors, []);
+				a.equal(redirect.output, 'printf x > result.txt\\');
+				const group = cmd.compile('{ printf x\n}');
+				a.equalValues(group.errors, []);
+				a.equal(group.output, '{ printf x ; }');
+			}
+		});
+
+		it.should('require a command separator before a closing brace in a case arm', a => {
+			const cmd = program();
+			for (const body of [
+				'{ printf ok }', 'f() { printf ok }', '{ printf esac }',
+				'{ case inner in inner) printf ok ;; esac >out }',
+				'{ (printf ok) | cat }',
+			]) a.ok(cmd.parse('case outer in outer) ' + body + ' ;; esac').errors.some(error =>
+				error.message.includes('Expected command separator')));
+			for (const body of [
+				'{ printf ok; }', '{ printf ok\n}', 'f() { printf ok; }',
+				'{ case inner in inner) printf ok ;; esac }',
+				'{ if true; then :; fi }', '{ for x in a; do :; done }',
+				'{ while false; do :; done }', '{ { printf ok; } }',
+				'{ f() (printf ok) }', '{ printf ok | (cat) }',
+				'{ true && case inner in inner) printf ok ;; esac }',
+			]) {
+				const source = 'case outer in outer) ' + body + ' ;; esac';
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const roundTrip = cmd.parse(compiled.output);
+				a.equalValues(roundTrip.errors, [], compiled.output);
+				a.equalValues(cmd.ir(roundTrip.root), cmd.ir(compiled.ast), source);
+			}
+		});
+
+		it.should('reject commands with ordinary words attached to a compound group in a case arm', a => {
+			const cmd = program();
+			for (const body of ['(printf ok) printf next', 'printf before (printf ok)', '{ printf ok; } printf next',
+				'>out (printf ok)', '(printf ok) (printf next)']) {
+				const source = 'case x in x) ' + body + ' ;; esac';
+				a.ok(cmd.parse(source).errors.some(error => error.message.includes('command separator')), source);
+			}
+			for (const body of ['(printf ok) >out', '{ printf ok; } >out', '(printf ok); printf next'])
+				a.equalValues(cmd.parse('case x in x) ' + body + ' ;; esac').errors, [], body);
+		});
+
+		it.should('recognize esac after a final compound group without a trailing arm terminator', a => {
+			const cmd = program();
+			for (const body of ['(printf ok)', '{ printf ok; }', 'false || (printf ok)', 'f() (printf ok)']) {
+				const source = 'case x in x) ' + body + ' esac';
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			}
+			for (const body of ['(printf ok) >out', '(printf ok) | printf', 'printf'])
+				a.ok(cmd.parse('case x in x) ' + body + ' esac').errors.length);
+			a.equalValues(cmd.parse('case x in x) printf esac ;; esac').errors, []);
+		});
+
+		it.should('reject empty compound groups but allow empty case arms', a => {
+			const cmd = program();
+			for (const body of ['{ }', '( )', 'f() { }', '{ # comment\n }'])
+				a.ok(cmd.parse('case x in x) ' + body + ' ;; esac').errors.some(e => e.message.includes('compound group body')), body);
+			a.equalValues(cmd.parse('case x in x) ;; esac').errors, []);
+		});
+
+		it.should('validate nested case groups once at their script positions', a => {
+			const cmd = program();
+			const inner = 'case y in y) { printf ok } ;; esac';
+			for (const source of [
+				'case x in x) echo "$(' + inner + ')" ;; esac',
+				'case x in x) echo `' + inner + '` ;; esac',
+				'case x in x) cat <<EOF\n$(' + inner + ')\nEOF\n;; esac',
+			]) {
+				const errors = cmd.parse(source).errors.filter(e => e.message.includes('Expected command separator before'));
+				a.equal(errors.length, 1, source);
+				a.equal(errors[0]?.position.source, source);
+				a.equal(errors[0]?.position.start, source.indexOf('{'));
+			}
+		});
+
+		it.should('fold unquoted line continuations in case keywords and arm terminators', a => {
+			const cmd = program();
+			const join = '\\\n';
+			for (const source of [
+				'case' + join + ' x in x) : ;; esac',
+				'ca' + join + 'se x i' + join + 'n x) : ;; es' + join + 'ac',
+				'case x in x) printf a ;' + join + join + '; *) printf b ;; esac',
+				'echo "$(ca' + join + 'se x in x) : ;' + join + '; esac)"',
+			]) {
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			}
+			a.ok(cmd.parse('case x in x) : ;' + join + ';& esac').errors.length);
+			a.equalValues(cmd.parse('case x in x) : ;; (es' + join + 'ac) : ;; esac').errors, []);
+			a.equalValues(cmd.parse('"ca' + join + 'se" x in').errors, []);
+		});
+
+		it.should('expose continued process substitutions in case arms', a => {
+			const join = '\\\n';
+			const src = 'diff <' + join + '(printf expected) >' + join + '(cat)';
+			const cmd = program();
+			const source = 'case x in x) ' + src + ' ;; esac';
+			const compiled = cmd.compile(source);
+			a.equalValues(compiled.errors, []);
+			const bodies: string[] = [];
+			const inspect = (node: Node) => {
+				if (node.kind === 'processSubstitution') bodies.push(source.slice(node.body.start, node.body.end));
+				for (const child of childNodes(node) ?? []) inspect(child);
+			};
+			inspect(compiled.ast);
+			a.equalValues(bodies, ['printf expected', 'cat']);
+			const reparsed = cmd.parse(compiled.output);
+			a.equalValues(reparsed.errors, []);
+			a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			for (const dialect of ['posix', 'ide'] as const) {
+				const legacy = program({ dialect }).parse(src);
+				a.equalValues(legacy.errors, []);
+				bodies.length = 0;
+				inspect(legacy.root);
+				a.equalValues(bodies, []);
+			}
+		});
+
+		it.should('preserve final subshell newlines in case arm IR', a => {
+			const cmd = program();
+			for (const body of ['(printf ok\n)', '(cat <<EOF\ntext\nEOF\n)']) {
+				const source = 'case x in x) ' + body + ' ;; esac';
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			}
+			a.equal(cmd.compile('(printf ok\n)').output, '(printf ok)');
+		});
+
+		it.should('recognize continued redirects in a case arm', a => {
+			const cmd = program();
+			const join = '\\\n';
+			for (const [before, after, operator] of [
+				['printf ok >', '>result.txt', '>>'],
+				['cat <', '<-' + join + 'EOF\n\tbody\n\tEOF\n', '<<-'],
+				['printf ok >', '&2', '>&'],
+			]) {
+				const src = 'case x in x) ' + before + join + after + ' ;; esac';
+				const compiled = cmd.compile(src);
+				a.equalValues(compiled.errors, [], src);
+				a.ok(compiled.output.includes(operator + ' '));
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			}
+			for (const dialect of ['posix', 'ide'] as const)
+				a.equal(program({ dialect }).compile('printf ok >' + join + '>result.txt').output,
+					'printf ok > ' + join + ' > result.txt');
+		});
+
+		it.should('keep real case arm newlines after a continued redirect target', a => {
+			const cmd = program();
+			const src = 'case x in x) printf ok >result.txt\\\n\n;; esac';
+			const compiled = cmd.compile(src);
+			a.equalValues(compiled.errors, []);
+			const reparsed = cmd.parse(compiled.output);
+			a.equalValues(reparsed.errors, []);
+			a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+		});
+
+		it.should('preserve final list newlines in a case script', a => {
+			const cmd = program();
+			const statement = 'case "$mode" in first) printf ok ;; *) : ;; esac';
+			for (const source of [
+				'for mode in first second; do\n' + statement + '\ndone\n',
+				'(' + statement + '\n)',
+				statement + '\nprintf after\n',
+				statement + '\ncat <<EOF\nbody\nEOF\n',
+			]) {
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			}
+			for (const dialect of ['posix', 'ide'] as const)
+				a.equal(program({ dialect }).compile('printf ok\n').output, 'printf ok');
+		});
+
+		it.should('keep compound-list separators after commands following a case statement', a => {
+			const cmd = program();
+			const body = 'case x in x) : ;; esac\nprintf ok >result.txt\\\n\n';
+			for (const source of ['for x in x; do\n' + body + 'done', 'if true; then\n' + body + 'fi',
+				'while false; do\n' + body + 'done', '{\n' + body + '}']) {
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			}
+		});
+
+		it.should('round-trip command ordering and compound boundaries in case scripts', a => {
+			const cmd = program();
+			const statement = 'case "$mode" in build) make >build.log all ;; esac';
+			for (const source of [
+				statement,
+				'( (' + statement + ') )',
+				'for mode in build; do ' + statement + ' done',
+				'if true; then ' + statement + ' fi',
+			]) {
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			}
+			a.ok(cmd.compile('( (' + statement + ') )').output.startsWith('( ('));
+			a.ok(cmd.compile('((ready)); ' + statement).output.startsWith('((ready))'));
+			a.equal(cmd.compile('make >build.log all').output, 'make all > build.log');
+		});
+
+		it.should('diagnose IDE-only return annotations in shell case arms', a => {
+			const cmd = program();
+			const declaration = 'f(): string { :; }';
+			const statement = 'case x in x) : ;; esac';
+			for (const source of ['case x in x) ' + declaration + ' ;; esac',
+				declaration + '; ' + statement, statement + '; ' + declaration]) {
+				const result = cmd.compile(source);
+				a.ok(result.errors.some(e => e.message.includes('return annotation')), source);
+			}
+			a.equalValues(cmd.parse(declaration + '; echo "quoted; case x"').errors, []);
+			for (const dialect of ['posix', 'ide'] as const)
+				a.equalValues(program({ dialect }).parse(declaration).errors, []);
+			a.equalValues(cmd.compile('case x in x) f() { :; } ;; esac').errors, []);
+		});
+
+		it.should('diagnose unsupported shell constructs throughout scripts containing a case', a => {
+			const statement = 'case x in x) : ;; esac';
+			for (const [body, message] of [
+				['! printf x', 'pipeline prefix'],
+				['time printf x', 'pipeline prefix'],
+				['exec {logfd}>build.log', 'variable-descriptor redirect'],
+				['((ready))', 'arithmetic command'],
+			] as const) {
+				for (const source of [statement + '; ' + body, body + '; ' + statement,
+					statement + '; echo "$( ' + body + ' )"'])
+					a.ok(program().parse(source).errors.some(e => e.message.includes(message)), source);
+				for (const dialect of ['posix', 'ide'] as const)
+					a.equalValues(program({ dialect }).parse(body).errors, []);
+			}
+		});
+
+		it.should('require a separator before a compound closer when a case command has redirects', a => {
+			const cmd = program();
+			const statement = 'case x in x) : ;; esac';
+			const prefix = 'for x in x; do ' + statement;
+			for (const source of [prefix + ' >build.log done',
+				'if true; then ' + statement + ' >build.log fi',
+				'for x in x; do if true; then :; fi >build.log done; ' + statement])
+				a.ok(cmd.parse(source).errors.some(e => e.message.includes('Expected command separator')), source);
+			for (const source of [prefix + ' done', prefix + ' >build.log; done',
+				prefix + ' >build.log\n done'])
+				a.equalValues(cmd.parse(source).errors, [], source);
+		});
+
+		it.should('recognize enclosing list closers after unredirected groups in case scripts', a => {
+			const cmd = program();
+			const group = '(case x in x) : ;; esac)';
+			for (const source of ['for x in x; do ' + group + ' done', 'if ' + group + ' then :; fi',
+				'if true; then { ' + group + '; } fi', 'while true; do ' + group + ' done']) {
+				const compiled = cmd.compile(source);
+				a.equalValues(compiled.errors, [], source);
+				const reparsed = cmd.parse(compiled.output);
+				a.equalValues(reparsed.errors, []);
+				a.equalValues(cmd.ir(compiled.ast), cmd.ir(reparsed.root));
+			}
+			a.ok(cmd.parse('for x in x; do ' + group + ' >out done').errors.length);
+			a.ok(cmd.parse('for x in x; do (echo case) done').errors.length);
+		});
+
+		it.should('report a missing here-document at EOF in both dialects', a => {
+			for (const dialect of ['posix', 'ide'] as const) {
+				const source = 'cat <<EOF\n';
+				const error = program({ dialect }).parse(source).errors.find(e => e.message.includes('Unterminated here document'));
+				a.equal(error?.position.start, source.length);
+				a.equal(error?.position.line, 1);
+			}
+		});
+
+		it.should('diagnose Bash combined-output redirects in and after case arms', a => {
+			for (const operator of ['&>', '&>>', '&\\\n>']) {
+				for (const source of [
+					"case x in x) printf '%s' ok " + operator + 'build.log ;; esac',
+					'case x in x) : ;; esac ' + operator + 'build.log',
+				]) a.ok(program().parse(source).errors.some(error => error.message.includes('combined-output redirect')), source);
+			}
+			a.equalValues(program().parse("case x in x) printf '%s' ok & >build.log ;; esac").errors, []);
+		});
+
+		it.should('diagnose a combined-output redirect at the end of a case pipeline or AND/OR list', a => {
+			for (const operator of ['|', '&&', '||']) {
+				const source = 'case x in x) echo x ;; esac ' + operator + ' tee &>build.log';
+				a.ok(program().parse(source).errors.some(error => error.message.includes('combined-output redirect')), source);
+				a.equalValues(program().parse(source.replace('&>', '& >')).errors, []);
+			}
+		});
+
+		it.should('diagnose combined-output redirects on commands with case substitutions', a => {
+			const body = 'case x in x) echo x ;; esac';
+			for (const source of [
+				'printf "%s" "$(' + body + ')" &>build.log',
+				'cat <(' + body + ') &>>build.log',
+				'cat <<EOF &>build.log\n$(' + body + ')\nEOF',
+			]) a.ok(program().parse(source).errors.some(error => error.message.includes('combined-output redirect')), source);
+			a.equalValues(program().parse('printf "%s" "$(echo x)" &>build.log').errors, []);
+		});
+
+		it.should('diagnose combined-output redirects with case substitutions in the target', a => {
+			for (const op of ['&>', '&>>', '&' + String.fromCharCode(92, 10) + '>']) {
+				const source = 'printf x ' + op + '"$(case x in x) echo build.log ;; esac)"';
+				a.ok(program().parse(source).errors.some(error => error.message.includes('combined-output redirect')), source);
+				a.equalValues(program().parse(source.replace(op, '& >')).errors, []);
+			}
+		});
+
+		it.should('diagnose combined-output redirects throughout scripts that contain a case', a => {
+			const statement = 'case x in x) : ;; esac';
+			for (const source of [
+				statement + '; printf x &>build.log',
+				'printf x &>>build.log; ' + statement,
+				'echo "$(printf x &>build.log)"; echo "$(' + statement + ')"',
+				"echo `printf x &>build.log`; " + statement,
+				'cat <<EOF\n$(printf x &>build.log)\nEOF\n' + statement,
+				statement + '; printf x &>one.log; printf y &>>two.log',
+				statement + '; &>build.log',
+				'echo "$( &>build.log )"; ' + statement,
+			]) {
+				const errors = program().parse(source).errors.filter(error => error.message.includes('combined-output redirect'));
+				a.equal(errors.length, 1, source);
+				a.equal(errors[0]?.position.source, source);
+			}
+			for (const source of ['printf x &>build.log', 'echo "case x in x) : ;; esac"; printf x &>build.log',
+				'echo "$(printf x &>build.log)"', statement + '; printf x & >build.log'])
+				a.equalValues(program().parse(source).errors, [], source);
+		});
+
+		it.should('diagnose unsupported Bash conditional commands in case arms', a => {
+			const source = 'case x in x) [[ "$label" > build.log ]] ;; esac';
+			a.ok(program().parse(source).errors.some(error => error.message.includes('Bash conditional')));
+			a.equalValues(program().parse(source.replace('[[', '"[["')).errors, []);
+		});
+
+		it.should('preserve existing arithmetic command emission outside case arms', a => {
+			const compiled = program().compile('((ready)) && publish');
+			a.equalValues(compiled.errors, []);
+			a.equal(compiled.output, '((ready)) && publish');
+		});
+
+		it.should('diagnose unsupported Bash arithmetic commands in case arms', a => {
+			for (const opener of ['((', '(' + String.fromCharCode(92, 10) + '(']) {
+				const source = 'case x in x) ' + opener + ' available > required + 1 )) && publish ;; esac';
+				a.ok(program().parse(source).errors.some(error => error.message.includes('Bash arithmetic command')), source);
+			}
+			const cmd = program();
+			const compiled = cmd.compile('case x in x) ( ( echo x ) ) ;; esac');
+			a.equalValues(compiled.errors, []);
+			const reparsed = cmd.parse(compiled.output);
+			a.equalValues(reparsed.errors, []);
+			a.equalValues(cmd.ir(reparsed.root), cmd.ir(compiled.ast));
+		});
+
+		it.should('decode continued ANSI-C quoting in shell case command words', (a: TestApi) => {
+			const source = "case x in x) $" + String.fromCharCode(92, 10) + "'printf' x ;; esac";
+			const cmd = program();
+			const parsed = cmd.parse(source);
+			a.equalValues(parsed.errors, []);
+			const command = findNodeAtIndex(parsed.root, source.indexOf('$'));
+			a.assert(command?.kind === 'quoted');
+			a.equal(command.quote, "$'");
+			const reparsed = cmd.parse(compiler(parsed.root));
+			a.equalValues(reparsed.errors, []);
+			a.equalValues(cmd.ir(reparsed.root), cmd.ir(parsed.root));
+		});
+
+		it.should('diagnose unsupported adjacent variable-descriptor redirects in case arms', a => {
+			for (const word of ['{logfd}', '{lo\\\ngfd}', '{logfd}\\\n']) {
+				const source = 'case x in x) exec ' + word + '>build.log ;; esac';
+				a.ok(program().parse(source).errors.some(error => error.message.includes('variable-descriptor redirect')), source);
+			}
+			for (const source of ['case x in x) echo "{logfd}">build.log ;; esac', 'case x in x) echo {logfd} >build.log ;; esac'])
+				a.equalValues(program().parse(source).errors, [], source);
 		});
 
 		it.should('parse POSIX for loops as loop nodes', (a: TestApi) => {
