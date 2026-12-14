@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { globSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -49,6 +50,18 @@ function compile(args) {
 compile(['-b', 'sdk', ...Object.keys(cases)]);
 const fixture = await mkdtemp(join(root, 'dist/highlight-contract-'));
 try {
+	const browser = join(fixture, 'browser');
+	await build({
+		entryPoints: globSync('*/highlight.ts', { cwd: root }).map(path => join(root, path)),
+		outdir: browser,
+		bundle: true,
+		splitting: true,
+		format: 'esm',
+		platform: 'browser',
+	});
+	for (const file of globSync('**/*.js', { cwd: browser }))
+		assert.doesNotMatch(await readFile(join(browser, file), 'utf8'), /declare i32 @atoi|@\.float\.scientific/, file);
+
 	await mkdir(join(fixture, 'node_modules/@cxl'), { recursive: true });
 	await writeFile(join(fixture, 'package.json'), '{"type":"module"}');
 	await symlink(join(root, 'dist/sdk'), join(fixture, 'node_modules/@cxl/gbc.sdk'));

@@ -2284,16 +2284,16 @@ write:
   ret void
 }`;
 
-const floatOutput = String.raw`declare double @strtod(ptr, ptr)
+const floatOutput = `declare double @strtod(ptr, ptr)
 declare i32 @atoi(ptr)
 declare i64 @strtoull(ptr, ptr, i32)
-@.float.scientific = private unnamed_addr constant [5 x i8] c"%.*e\00"
-@.float.candidate = private unnamed_addr constant [8 x i8] c"%llue%d\00"
-@.float.integer = private unnamed_addr constant [5 x i8] c"%llu\00"
-@.float.fraction = private unnamed_addr constant [4 x i8] c".%s\00"
-@.float.exponent = private unnamed_addr constant [5 x i8] c"e%+d\00"
-@.float.nan = private unnamed_addr constant [4 x i8] c"NaN\00"
-@.float.infinity = private unnamed_addr constant [9 x i8] c"Infinity\00"
+@.float.scientific = private unnamed_addr constant [5 x i8] c"%.*e\\00"
+@.float.candidate = private unnamed_addr constant [8 x i8] c"%llue%d\\00"
+@.float.integer = private unnamed_addr constant [5 x i8] c"%llu\\00"
+@.float.fraction = private unnamed_addr constant [4 x i8] c".%s\\00"
+@.float.exponent = private unnamed_addr constant [5 x i8] c"e%+d\\00"
+@.float.nan = private unnamed_addr constant [4 x i8] c"NaN\\00"
+@.float.infinity = private unnamed_addr constant [9 x i8] c"Infinity\\00"
 define internal void @gb.format.byte(ptr %output, ptr %length, i32 %character) {
 entry:
   %index = load i32, ptr %length
