@@ -1561,18 +1561,18 @@ export int64s = (): Buffer<Int64> { integers };`;
 
 	s.test('checked conversions recover from box and trace allocation failures', (a: TestApi) => {
 		for (const from of ['Float32', 'Float64']) for (const sign of ['Int', 'Uint'])
-		for (const bits of [8, 16, 32, 64]) {
+		for (const bits of [8, 16, 32, 64])
+		for (const direct of [false, true]) {
 			const target = sign + bits;
 			const limit = 2 ** (bits - (sign === 'Int' ? 1 : 0));
 			const source = `convert = (value: ${from}): own ${target} | NumericOverflow | OutOfMemory {
 	${target}(value)
 };
 export probe = (value: ${from}) {
-	result = convert(value);
-	result >> ${target} { ($ == ${target}(1) ? 'one' : 'invalid') >> out }
+	${direct ? 'convert(value)' : 'result = convert(value); result'} >> ${target} { ($ == ${target}(1) ? 'one' : 'invalid') >> out }
 		| NumericOverflow { $.operation >> out }
 		| OutOfMemory {
-			(origin($).file == 'conversion.gb' && origin($).fn == 'convert' && origin($).line == 2 && frames($) == 1 ? 'oom' : 'bad origin') >> out
+			${direct ? "'oom'" : `(origin($).file == 'conversion.gb' && origin($).fn == 'convert' && origin($).line == 2 && frames($) == 1 ? 'oom' : 'bad origin')`} >> out
 		};
 	'marker' >> out
 };`;
@@ -1621,6 +1621,51 @@ export probe = (value: ${from}) {
 					if (debugBuild) call(limit, 2, 'oom');
 				}
 				normal();
+			}
+		}
+	});
+
+	s.test('direct dispatch releases only consumed conversion errors, once', (a: TestApi) => {
+		const source = `convert = (value: Float64): own Int8 | NumericOverflow | OutOfMemory { Int8(value) };
+wrapped = (v: Float64): own Int8 | NumericOverflow | OutOfMemory { r = convert(v); next r };
+export consume = (v: Float64) {
+	wrapped(v) >> Int8 { 'ok' >> out } | NumericOverflow { $.operation >> out } | OutOfMemory { 'oom' >> out }
+};
+export repeat = (v: Float64) {
+	loop >> (i: Int32) {
+		i >= 3 ? break;
+		convert(v) >> Int8 { 'ok' >> out } | NumericOverflow { $.operation >> out } | OutOfMemory { 'oom' >> out }
+	}
+};
+export forward = (value: Float64): Int8 | NumericOverflow | OutOfMemory {
+	convert(value) >> Int8 { $ } | NumericOverflow { $ } | OutOfMemory { $ }
+};`;
+		for (const debug of [false, true]) {
+			const compiled = Program({
+				debug,
+				sys: { readFile: () => source, readBytes: () => new Uint8Array() },
+			}).compileFile('/forward.gb');
+			a.assert(!compiled.errors.length, compiled.errors.map(e => e.message).join('; '));
+			a.assert(compiled.bytes);
+			const output: string[] = [];
+			const { exports: { memory, forward, consume, repeat, __alloc } } = instantiateWasm(
+				withAllocationProbe(compiled.bytes), value => output.push(value),
+			);
+			a.assert(typeof forward === 'function' && typeof __alloc === 'function');
+			const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+			counters[3] = Number(__alloc(16));
+			counters.set([0, 0, 0]);
+			forward(128);
+			const allocations = debug ? 2 : 1;
+			a.equal(counters[1], allocations);
+			a.equal(counters[2], 0);
+			for (const [run, count] of [[repeat, 3], [consume, 1]] as const) {
+				a.assert(typeof run === 'function');
+				counters.set([0, 0, 0]);
+				run(128);
+				a.equalValues(output.splice(0), Array(count).fill('Int8 conversion'));
+				a.equal(counters[1], count * allocations);
+				a.equal(counters[2], count * allocations);
 			}
 		}
 	});

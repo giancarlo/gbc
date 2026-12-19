@@ -1702,6 +1702,26 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		visiting.delete(t);
 	}
 
+	function emitUnionFree(u: Type, localIdx: number, tagIdx: number, fn: FuncBuilder) {
+		if (u.kind !== 'type' || u.family !== 'union') return;
+		const wide = unionPayloadWasm(u) === I64;
+		const loadPay = () => {
+			emitLoadLocal(localIdx, fn);
+			if (wide) fn.body.push(OP_I32_WRAP_I64);
+		};
+		for (const m of u.members) {
+			if (!isHeapType(m)) continue;
+			emitLoadLocal(tagIdx, fn);
+			emitTagConst(memberTag(m), memberKey(m), fn);
+			fn.body.push(OP_I32_EQ);
+			fn.body.push(OP_IF, 0x40);
+			emitDataMemberFrees(loadPay, m, fn);
+			loadPay();
+			emitFixedCall(fn, freeBuilderIdx);
+			fn.body.push(OP_END);
+		}
+	}
+
 	function emitOwnedFrees(fn: FuncBuilder, from = 0) {
 		if (!fn.owned) return;
 		for (const o of fn.owned.slice(from)) {
@@ -1711,26 +1731,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				u?.kind === 'type' &&
 				u.family === 'union'
 			) {
-				// Free only when the live member is heap-typed; scalars in
-				// the payload slot are numbers, not pointers.
-				const wide = unionPayloadWasm(u) === I64;
-				const loadPay = () => {
-					fn.body.push(OP_LOCAL_GET);
-					uleb128(o.localIdx, fn.body);
-					if (wide) fn.body.push(OP_I32_WRAP_I64);
-				};
-				for (const m of u.members) {
-					if (!isHeapType(m)) continue;
-					fn.body.push(OP_LOCAL_GET);
-					uleb128(o.tagIdx, fn.body);
-					emitTagConst(memberTag(m), memberKey(m), fn);
-					fn.body.push(OP_I32_EQ);
-					fn.body.push(OP_IF, 0x40);
-					emitDataMemberFrees(loadPay, m, fn);
-					loadPay();
-					emitFixedCall(fn, freeBuilderIdx);
-					fn.body.push(OP_END);
-				}
+				emitUnionFree(u, o.localIdx, o.tagIdx, fn);
 				continue;
 			}
 			const loadPay = () => {
@@ -5249,6 +5250,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 
 		let originalUnion: ResolvedType | undefined;
+		const originalSource = source;
 		while (source.kind === 'call' && !fn.pipeValue) {
 			if (!originalUnion) originalUnion = callReturnUnion(source);
 			const r = tryInlinePipeCall(source, stages, fn);
@@ -5280,13 +5282,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return BaseTypes.Void;
 		}
 
-		return drivePipeValue(source, stages, originalUnion, fn);
+		return drivePipeValue(source, stages, originalUnion, originalSource, fn);
 	}
 
 	function drivePipeValue(
 		source: Node,
 		stages: Node[],
 		originalUnion: ResolvedType | undefined,
+		originalSource: Node,
 		fn: FuncBuilder,
 	): Type {
 		let sourceType = compileExpr(source, fn);
@@ -5320,7 +5323,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_LOCAL_TEE);
 			uleb128(srcTmp, fn.body);
 		}
-		const result = driveStages(stages, passType, fn);
+		const ownedUnion =
+			isUnionType(passType) &&
+			!(source.kind === 'ident' && fn.owned?.some(o => o.sym === source.symbol)) &&
+			ownableExpr(originalSource, fn);
+		const result = driveStages(stages, passType, fn, ownedUnion);
 		if (srcTmp !== undefined && scalarOrVoidReturn(result)) {
 			const idx = srcTmp;
 			const loadTmp = () => {
@@ -6512,6 +6519,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		stages: Node[],
 		inputType: Type,
 		fn: FuncBuilder,
+		ownedUnion = false,
 	): Type {
 		if (stages.length === 0) return driveStagesEmpty(inputType, fn);
 		if (inputType.kind === 'type' && inputType.family === 'void')
@@ -6554,7 +6562,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			}
 			const dispatchStages = stages.slice(0, n);
 			const after = stages.slice(n);
-			return driveDispatch(dispatchStages, after, inputType, fn);
+			return driveDispatch(dispatchStages, after, inputType, fn, ownedUnion);
 		}
 
 		if (stage.kind === 'fn') return driveFnStage(stage, inputType, rest, fn);
@@ -6568,7 +6576,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				} else arms.push(n);
 			};
 			collect(stage);
-			return driveDispatch(arms, rest, inputType, fn);
+			return driveDispatch(arms, rest, inputType, fn, ownedUnion);
 		}
 
 		if (isUnionType(inputType))
@@ -6629,11 +6637,35 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitStoreLocal(valueLocal, fn);
 	}
 
+	function trackDispatchConsumption(
+		fn: FuncBuilder,
+		ownedUnion: boolean,
+		result: Type | undefined,
+	) {
+		if (!ownedUnion) return;
+		if (result) return () => scalarOrVoidReturn(result);
+		const downstream = fn.fusion;
+		let consumed = true;
+		if (downstream) fn.fusion = {
+			targetDepth: downstream.targetDepth,
+			emit: type => {
+				const result = downstream.emit(type);
+				if (!result || !scalarOrVoidReturn(result)) consumed = false;
+				return result;
+			},
+		};
+		return () => {
+			fn.fusion = downstream;
+			return consumed;
+		};
+	}
+
 	function driveDispatch(
 		dispatchStages: Node[],
 		afterStages: Node[],
 		inputType: Type,
 		fn: FuncBuilder,
+		ownedUnion: boolean,
 	): Type {
 		const valueMode = !!fn.pipeValue;
 		const isUnion = isUnionType(inputType);
@@ -6657,6 +6689,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			? !!valueType && hasRuntimeValue(valueType)
 			: afterStages.length === 0 && hasRuntimeValue(fn.returnType);
 		const savedDispatchFusion = fn.fusion;
+		const finishDispatch = trackDispatchConsumption(
+			fn, ownedUnion, valueReturn ? resultType : undefined,
+		);
 		let resultLocal = -1;
 		let resultTagLocal = -1;
 		if (valueReturn) {
@@ -6703,6 +6738,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_END);
 			fn.blockDepth--;
 		}
+		if (finishDispatch?.())
+			emitUnionFree(inputType, valueLocal, tagLocal, fn);
 		if (valueReturn) {
 			fn.fusion = savedDispatchFusion;
 			fn.body.push(OP_LOCAL_GET);
