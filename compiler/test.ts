@@ -8,6 +8,7 @@ import {
 	materializeModuleGraph,
 	resolveModuleInterfaces,
 	tokenize,
+	uleb128,
 	type Symbol as SdkSymbol,
 	type AstNodeMap,
 	type CompilerError,
@@ -36,6 +37,67 @@ import { dispatchArms, numericConversion, numericOperation } from './semantic.js
 import lifecycle from './test-lifecycle.js';
 
 const highlight = createHighlight();
+
+const probeOffset = 65536 - 4 * Uint32Array.BYTES_PER_ELEMENT;
+
+function withAllocationProbe(bytes: Uint8Array): Uint8Array {
+	let pos = 8;
+	function readSize() {
+		let n = 0, shift = 0, byte: number;
+		do {
+			byte = bytes[pos++] ?? 0;
+			n |= (byte & 127) << shift;
+			shift += 7;
+		} while (byte & 128);
+		return n;
+	}
+	const load = (offset: number) => {
+		const code = [0x41, 0, 0x28, 2];
+		uleb128(probeOffset + offset, code);
+		return code;
+	};
+	const increment = (offset: number) => {
+		const code = [0x41, 0, ...load(offset), 0x41, 1, 0x6a, 0x36, 2];
+		uleb128(probeOffset + offset, code);
+		return code;
+	};
+	const failAt = 0, attempts = 4, frees = 8, firstHeapPointer = 12;
+	const alloc = [
+		...increment(attempts), ...load(attempts), ...load(failAt),
+		0x46, 0x04, 0x40, 0x41, 0, 0x0f, 0x0b,
+	];
+	const free = [
+		0x20, 0, ...load(firstHeapPointer), 0x4f, 0x04, 0x40, ...increment(frees), 0x0b,
+	];
+	while (pos < bytes.length) {
+		const id = bytes[pos++] ?? 0;
+		const start = pos;
+		const size = readSize();
+		const end = pos + size;
+		if (id !== 10) {
+			pos = end;
+			continue;
+		}
+		const code: number[] = [];
+		uleb128(readSize(), code);
+		const streq: number[] = [];
+		for (const prefix of [alloc, streq, free]) {
+			const length = readSize();
+			const body = pos;
+			for (let groups = readSize(); groups; groups--) {
+				readSize();
+				pos++;
+			}
+			uleb128(length + prefix.length, code);
+			code.push(...bytes.subarray(body, pos), ...prefix, ...bytes.subarray(pos, body + length));
+			pos = body + length;
+		}
+		const result = [...bytes.subarray(0, start)];
+		uleb128(code.length + end - pos, result);
+		return Uint8Array.from([...result, ...code, ...bytes.subarray(pos)]);
+	}
+	throw new Error('Missing Wasm code section');
+}
 
 function snapshotGraph(root: object): () => string[] {
 	const objects = new Map<object, { path: string; properties: Record<PropertyKey, PropertyDescriptor>; entries?: unknown[] }>();
@@ -1483,6 +1545,72 @@ export int64s = (): Buffer<Int64> { integers };`;
 			});
 		},
 	);
+
+	s.test('checked conversions recover from box and trace allocation failures', (a: TestApi) => {
+		for (const from of ['Float32', 'Float64']) for (const sign of ['Int', 'Uint'])
+		for (const bits of [8, 16, 32, 64]) {
+			const target = sign + bits;
+			const limit = 2 ** (bits - (sign === 'Int' ? 1 : 0));
+			const source = `convert = (value: ${from}): own ${target} | NumericOverflow | OutOfMemory {
+	${target}(value)
+};
+export probe = (value: ${from}) {
+	result = convert(value);
+	result >> ${target} { ($ == ${target}(1) ? 'one' : 'invalid') >> out }
+		| NumericOverflow { $.operation >> out }
+		| OutOfMemory {
+			(origin($).file == 'conversion.gb' && origin($).fn == 'convert' && origin($).line == 2 && frames($) == 1 ? 'oom' : 'bad origin') >> out
+		};
+	'marker' >> out
+};`;
+			const program = Program({
+				sys: { readFile: () => source, readBytes: () => new Uint8Array() },
+			});
+			const compiled = program.compileFile('/conversion.gb');
+			a.equalValues(compiled.errors, []);
+			const prepared = program.prepareAst(compiled.ast);
+			const hostExports = compiled.ast.children.filter((node): node is NodeMap['def'] =>
+				node.kind === 'def' && !!(node.symbol.flags & Flags.Export));
+			for (const debugBuild of [false, true]) {
+				const bytes = compileWasm({
+					prepared, hostExports, debugBuild,
+					sourcePaths: new Map([[source, 'conversion.gb']]),
+				});
+				const output: string[] = [];
+				const { exports: { memory, probe, __alloc } } = instantiateWasm(
+					withAllocationProbe(bytes), value => output.push(value),
+				);
+				a.assert(typeof probe === 'function' && typeof __alloc === 'function');
+				const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+				const live = Number(__alloc(16));
+				a.assert(live > 0 && live + 16 < probeOffset);
+				counters[3] = live;
+				const words = new Uint32Array(memory.buffer);
+				words[live / 4] = 123456;
+				const low = words.slice(0, 8);
+				const call = (value: number, fault: number, expected: string) => {
+					counters.set([fault, 0, 0]);
+					probe(value);
+					a.equalValues(output.splice(0), [expected, 'marker']);
+					a.equalValues(words.slice(0, 8), low);
+					a.equal(words[live / 4], 123456);
+					const attempts = fault || (value === 1 ? 0 : debugBuild ? 2 : 1);
+					a.equal(counters[1], attempts);
+					a.equal(counters[2], attempts - (fault ? 1 : 0));
+				};
+				const normal = () => {
+					call(1, 0, 'one');
+					call(limit, 0, target + ' conversion');
+				};
+				normal();
+				for (let i = 0; i < 4; i++) {
+					call(limit, 1, 'oom');
+					if (debugBuild) call(limit, 2, 'oom');
+				}
+				normal();
+			}
+		}
+	});
 
 	s.test('emits stack-valid numeric conversions and stores', (a: TestApi) => {
 		const numericTypes = [

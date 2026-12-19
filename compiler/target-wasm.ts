@@ -3954,6 +3954,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		traceIndex: number,
 		payloadFields: RuntimeErrorPayloadField[],
 		fn: FuncBuilder,
+		recoverTrace: boolean,
 	): Type {
 		const result = runtimeResultType(error, 'OutOfMemory');
 		if (!isUnionType(result)) throw new Error('OutOfMemory type is unavailable');
@@ -3963,6 +3964,22 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitFixedCall(fn, allocBuilderIdx);
 		const box = allocLocal(fn, I32);
 		emitStoreLocal(box, fn);
+		const trace = debugBuild && recoverTrace ? allocLocal(fn, I32) : undefined;
+		if (trace !== undefined) {
+			emitLoadLocal(box, fn);
+			fn.body.push(OP_IF, 0x40);
+			emitConst(frame, fn);
+			emitFixedCall(fn, captureBuilderIdx);
+			emitStoreLocal(trace, fn);
+			emitLoadLocal(trace, fn);
+			emitConst(frame, fn);
+			fn.body.push(OP_I32_EQ, OP_IF, 0x40);
+			emitLoadLocal(box, fn);
+			emitFixedCall(fn, freeBuilderIdx);
+			emitConst(0, fn);
+			emitStoreLocal(box, fn);
+			fn.body.push(OP_END, OP_END);
+		}
 		emitLoadLocal(box, fn);
 		fn.body.push(OP_I32_EQZ, OP_IF, 0x40);
 		const oom = runtimeErrorType('OutOfMemory');
@@ -3976,8 +3993,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitStoreLocal(payload, fn);
 		fn.body.push(OP_ELSE);
 		emitLoadLocal(box, fn);
-		emitConst(frame, fn);
-		if (debugBuild) emitFixedCall(fn, captureBuilderIdx);
+		if (trace !== undefined) emitLoadLocal(trace, fn);
+		else {
+			emitConst(frame, fn);
+			if (debugBuild) emitFixedCall(fn, captureBuilderIdx);
+		}
 		fn.body.push(OP_I32_STORE);
 		uleb128(2, fn.body);
 		uleb128(traceIndex >= 0 ? (layout.offs[traceIndex] ?? 0) : 0, fn.body);
@@ -4004,6 +4024,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		node: Node,
 		fn: FuncBuilder,
 		payloadFields: RuntimeErrorPayloadField[] = [],
+		recoverTrace = false,
 	): Type {
 		if (error.kind !== 'type' || error.family !== 'data')
 			throw new Error('Runtime error type is unavailable');
@@ -4015,7 +4036,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return error;
 		}
 		return layout.keys.some(key => key !== '__trace')
-			? emitPayloadError(error, node, frame, layout, traceIndex, payloadFields, fn)
+			? emitPayloadError(error, node, frame, layout, traceIndex, payloadFields, fn, recoverTrace)
 			: emitFieldlessError(error, frame, layout, traceIndex, fn);
 	}
 
@@ -4027,7 +4048,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type {
 		const error = runtimeErrorType(name);
 		if (!error) throw new Error(`Runtime error type "${name}" is unavailable`);
-		return emitErrorValue(error, node, fn, payloadFields);
+		return emitErrorValue(error, node, fn, payloadFields, true);
 	}
 
 	function emitCheckedRuntimeResult(
@@ -7945,7 +7966,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		C.push(OP_LOCAL_SET, 1);
 		C.push(OP_LOCAL_GET, 1, OP_I32_CONST, 8, OP_I32_ADD);
 		emitFixedCall(captureBuilder, allocBuilderIdx);
-		C.push(OP_LOCAL_SET, 2);
+		C.push(OP_LOCAL_TEE, 2, OP_I32_EQZ, OP_IF, 0x40);
+		C.push(OP_LOCAL_GET, 0, OP_RETURN, OP_END);
 		C.push(OP_LOCAL_GET, 2);
 		C.push(OP_LOCAL_GET, 1, OP_I32_CONST, 2, 0x76); // entries/4
 		C.push(OP_I32_CONST, 1, OP_I32_ADD);
