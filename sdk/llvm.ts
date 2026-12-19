@@ -624,14 +624,16 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			return register(`phi i32 [ ${read}, %${nonnull} ], [ 0, %${empty} ]`);
 		}
 
-		function allocate(type: CheckedAstType | undefined, bytes: string | number, len: string | number, cap: string | number, drop = 'null'): Value {
+		function allocate(type: CheckedAstType | undefined, bytes: string | number, len: string | number, cap: string | number, drop = 'null', fallible = false): Value {
 			runtime.add(referenceRuntime);
 			runtime.add(allocator);
 			runtime.add('declare void @llvm.trap()');
 			runtime.add('declare i32 @fflush(ptr)');
-			return track({ heap: type, type: 'ptr', operand: register(
-				`call ptr @gb.allocate(i64 ${bytes}, i32 ${len}, i32 ${cap}, ptr ${drop})`,
-			) });
+			const name = fallible ? '@gb.try.allocate' : '@gb.allocate';
+			const result: Value = { heap: type, type: 'ptr', operand: register(
+				`call ptr ${name}(i64 ${bytes}, i32 ${len}, i32 ${cap}, ptr ${drop})`,
+			) };
+			return fallible ? result : track(result);
 		}
 
 		function constantString(text: string): Value {
@@ -805,7 +807,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			return { fields, layout };
 		}
 
-		function allocateRecord(type: CheckedAstType | undefined, node: Node) {
+		function allocateRecord(type: CheckedAstType | undefined, node: Node, fallible = false) {
 			const { fields, layout } = recordLayout(type, node);
 			const key = `record:${fields.map(([, item]) => storageKey(item, node)).join(';')}`;
 			const destructors = drops ??= new Map<string, string>();
@@ -829,7 +831,7 @@ ${members.join('\n')}
 }`);
 				}
 			}
-			const result = allocate(type, sizeOf(layout), 0, 0, drop);
+			const result = allocate(type, sizeOf(layout), 0, 0, drop, fallible);
 			return { result, data: payload(result.operand), fields, layout };
 		}
 
@@ -875,39 +877,68 @@ ${members.join('\n')}
 			return (node.kind === 'data' || node.kind === 'call' ? node.originFn : undefined) ?? frame?.name ?? 'main';
 		}
 
+		function staticTrace(origin: string): string {
+			const handle = `${origin}.trace`;
+			runtime.add(`${handle} = private constant { %gb.heap, ptr } { ${staticHeap(1)}, ptr ${origin} }`);
+			return handle;
+		}
+
+		function captureTrace(type: CheckedAstType | undefined, node: Node, owner: string, fallible = false): string {
+			const origin = staticFrame(type?.name ?? '', owner, node.line + 1, entry?.sourcePaths?.get(node.source));
+			if (!entry?.debug || type?.name === 'OutOfMemory') return staticTrace(origin);
+			enableDebugTrace();
+			return register(`call ptr ${fallible ? '@gb.try.capture' : '@gb.trace.capture'}(ptr ${origin})`);
+		}
+
 		function storeTrace(
 			{ fields, data, layout }: ReturnType<typeof allocateRecord>,
 			type: CheckedAstType | undefined,
 			node: Node,
 			owner = logicalOrigin(node),
+			captured?: string,
 		): void {
 			const index = fields.findIndex(([name]) => name === '__trace');
-			const traceShape = fields[index]?.[1];
-			if (!traceShape) return;
-			const file = entry?.sourcePaths?.get(node.source);
-			const origin = staticFrame(type?.name ?? '', owner, node.line + 1, file);
-			let trace: Value;
-			if (entry?.debug && type?.name !== 'OutOfMemory') {
-				enableDebugTrace();
-				trace = track({ type: 'ptr', heap: traceShape.heap, operand: register(`call ptr @gb.trace.capture(ptr ${origin})`) });
-			} else {
-				const handle = `${origin}.trace`;
-				runtime.add(`${handle} = private constant { %gb.heap, ptr } { ${staticHeap(1)}, ptr ${origin} }`);
-				trace = { type: 'ptr', heap: traceShape.heap, operand: handle };
-			}
-			storeMember(trace, traceShape, fieldAddress(layout, data, index), node);
+			if (index < 0) return;
+			const trace = captured ?? captureTrace(type, node, owner);
+			instruction(`store ptr ${trace}, ptr ${fieldAddress(layout, data, index)}`);
 		}
 
 		function errorRecord(type: CheckedAstType, node: Node, owner = logicalOrigin(node), operation?: string): Value {
 			const record = allocateRecord(type, node);
-			const { result, data, fields, layout } = record;
 			storeTrace(record, type, node, owner);
-			if (operation !== undefined) {
-				const index = fields.findIndex(([name]) => name === 'operation');
-				const field = fields[index]?.[1] ?? unsupported(node);
-				storeMember(constantString(operation), field, fieldAddress(layout, data, index), node);
-			}
-			return result;
+			if (operation !== undefined) storeOperation(record, operation, node);
+			return record.result;
+		}
+
+		function storeOperation({ fields, layout, data }: ReturnType<typeof allocateRecord>, operation: string, node: Node): void {
+			const index = fields.findIndex(([name]) => name === 'operation');
+			const field = fields[index]?.[1] ?? unsupported(node);
+			storeMember(constantString(operation), field, fieldAddress(layout, data, index), node);
+		}
+
+		function conversionError(node: Nodes['call'], overflow: CheckedAstType, result: Shape, operation: string): Value {
+			const owner = logicalOrigin(node);
+			const oom = result.variants?.find(variant => variant.heap?.name === 'OutOfMemory')?.heap;
+			if (!oom) return errorRecord(overflow, node, owner, operation);
+			const origin = staticFrame('OutOfMemory', owner, node.line + 1, entry?.sourcePaths?.get(node.source));
+			const fallback = `${origin}.error`;
+			runtime.add(`${fallback} = private constant { %gb.heap, ptr } { ${staticHeap(0)}, ptr ${staticTrace(origin)} }`);
+			const failed = (): Value => ({ type: 'ptr', heap: oom, operand: fallback });
+			const record = allocateRecord(overflow, node, true);
+			const box = record.result;
+			return branch(register(`icmp eq ptr ${box.operand}, null`), failed, () => {
+				const trace = captureTrace(overflow, node, owner, true);
+				const finish = () => {
+					storeTrace(record, overflow, node, owner, trace);
+					storeOperation(record, operation, node);
+					return track(box);
+				};
+				if (!entry?.debug) return finish();
+				return branch(register(`icmp eq ptr ${trace}, null`), () => {
+					instruction(`call void @gb.release(ptr ${box.operand})`);
+					return failed();
+				}, finish, node, result);
+			}, node, result);
 		}
 
 		function enableDebugTrace(): void {
@@ -1147,7 +1178,7 @@ ${members.join('\n')}
 			return value('i1', `${useFloat ? 'fcmp' : 'icmp'} ${prefix}${opcode} ${type} ${first}, ${second}`);
 		}
 
-		function truncateFloat(node: Nodes['call'], argument: Node, input: Value, type: Integer, conversion: NumericConversionRange, target: CheckedAstType): Value {
+		function truncateFloat(node: Nodes['call'], input: Value, type: Integer, conversion: NumericConversionRange, target: CheckedAstType): Value {
 			const { checked, minimum, maximum } = conversion;
 			const number = coerce(input, 'double', node);
 			const wide = irType(type) === 'i64';
@@ -1166,7 +1197,7 @@ ${members.join('\n')}
 			}
 			const result = shape(facts?.types.get(node), node);
 			const overflow = result.variants?.find(variant => variant.heap?.name === 'NumericOverflow')?.heap ?? unsupported(node);
-			return branch(valid, success, () => errorRecord(overflow, argument, fn.frame?.name ?? 'main', `${target.name} conversion`), node, result);
+			return branch(valid, success, () => conversionError(node, overflow, result, `${target.name} conversion`), node, result);
 		}
 
 		function narrow(input: Value, type: Representation, target: CheckedAstType): Value {
@@ -1181,7 +1212,7 @@ ${members.join('\n')}
 			const input = expr(argument);
 			if (!type || type === 'ptr' || type === 'i1' || input.type === 'i1' || input.tag !== undefined) return unsupported(node);
 			return isFloat(input.type) && !isFloat(type)
-				? range ? truncateFloat(node, argument, input, type, range, target) : unsupported(node)
+				? range ? truncateFloat(node, input, type, range, target) : unsupported(node)
 				: narrow({ type, operand: coerce(input, type, argument, true) }, type, target);
 		}
 

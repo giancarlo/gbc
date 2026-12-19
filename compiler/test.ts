@@ -716,6 +716,19 @@ main { divide(Int64(7), Uint32(2)) >> Int64 { $ } | Error { Int64(0) } >> out }`
 		a.equal(wideConversion.maximum, 2 ** 64);
 		a.equalValues(unchanged(), []);
 	});
+	s.test('LLVM checked conversions require an OutOfMemory arm', (a: TestApi) => {
+		const source = `convert = (value: Float64): Int8 | NumericOverflow | OutOfMemory { Int8(value) };
+main { convert(128.0) >> Int8 { $ } | Error { Int8(0) } >> out }`;
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			const program = Program();
+			const rejected = program.compile(source.replace(' | OutOfMemory', ''), { target });
+			a.equal(rejected.ir, undefined);
+			a.ok(rejected.errors[0]?.message.includes('OutOfMemory'));
+			const accepted = program.compile(source, { target });
+			a.equalValues(accepted.errors, []);
+			a.assert(accepted.ir);
+		}
+	});
 	s.test('numeric extraction preserves mixed-width division and checked results', (a: TestApi) => {
 		const source = `divide = (a: Int64, b: Uint32): Int64 | DivByZero | NumericOverflow { a / b };
 signed = (a: Int32, b: Int32): Int32 | DivByZero | NumericOverflow { a / b };

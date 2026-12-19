@@ -44,17 +44,13 @@ end:
 }`;
 
 export const allocator = `declare ptr @calloc(i64, i64)
-define internal nonnull ptr @gb.allocate(i64 %size, i32 %length, i32 %capacity, ptr %destructor) {
+define internal ptr @gb.try.allocate(i64 %size, i32 %length, i32 %capacity, ptr %destructor) {
 entry:
   %header = ptrtoint ptr getelementptr (%gb.heap, ptr null, i32 1) to i64
   %total = add i64 %header, %size
   %object = call ptr @calloc(i64 1, i64 %total)
   %failed = icmp eq ptr %object, null
-  br i1 %failed, label %trap, label %initialize
-trap:
-  call i32 @fflush(ptr null)
-  call void @llvm.trap()
-  unreachable
+  br i1 %failed, label %end, label %initialize
 initialize:
   store i64 1, ptr %object
   %drop = getelementptr %gb.heap, ptr %object, i32 0, i32 1
@@ -63,7 +59,26 @@ initialize:
   store i32 %length, ptr %len
   %cap = getelementptr %gb.heap, ptr %object, i32 0, i32 3
   store i32 %capacity, ptr %cap
+  br label %end
+end:
   ret ptr %object
+}
+define internal nonnull ptr @gb.require(ptr %object) {
+entry:
+  %failed = icmp eq ptr %object, null
+  br i1 %failed, label %trap, label %end
+trap:
+  call i32 @fflush(ptr null)
+  call void @llvm.trap()
+  unreachable
+end:
+  ret ptr %object
+}
+define internal nonnull ptr @gb.allocate(i64 %size, i32 %length, i32 %capacity, ptr %destructor) {
+entry:
+  %object = call ptr @gb.try.allocate(i64 %size, i32 %length, i32 %capacity, ptr %destructor)
+  %result = call ptr @gb.require(ptr %object)
+  ret ptr %result
 }`;
 
 export function dropBuffer(name: string, drop: string): string {
@@ -148,18 +163,27 @@ replace:
 end:
   ret void
 }
-define internal ptr @gb.trace.capture(ptr %origin) {
+define internal nonnull ptr @gb.trace.capture(ptr %origin) {
+entry:
+  %trace = call ptr @gb.try.capture(ptr %origin)
+  %result = call ptr @gb.require(ptr %trace)
+  ret ptr %result
+}
+define internal ptr @gb.try.capture(ptr %origin) {
 entry:
   %depth = load i32, ptr @gb.trace.depth
   %count = add i32 %depth, 1
   %length = zext i32 %count to i64
   %bytes = mul i64 %length, ptrtoint (ptr getelementptr (ptr, ptr null, i32 1) to i64)
-  %trace = call ptr @gb.allocate(i64 %bytes, i32 %count, i32 %count, ptr null)
+  %trace = call ptr @gb.try.allocate(i64 %bytes, i32 %count, i32 %count, ptr null)
+  %failed = icmp eq ptr %trace, null
+  br i1 %failed, label %end, label %initialize
+initialize:
   %frames = getelementptr %gb.heap, ptr %trace, i32 1
   store ptr %origin, ptr %frames
   br label %test
 test:
-  %index = phi i32 [ 0, %entry ], [ %next, %copy ]
+  %index = phi i32 [ 0, %initialize ], [ %next, %copy ]
   %done = icmp eq i32 %index, %depth
   br i1 %done, label %end, label %copy
 copy:

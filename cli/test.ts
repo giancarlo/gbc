@@ -1,5 +1,5 @@
 import { spec, type TestApi } from '@cxl/spec';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,132 @@ import { runWasm } from '../compiler/host.js';
 
 const execute = promisify(execFile);
 const executable = new URL('./package/index.js', import.meta.url).pathname;
+
+function conversionCases(debug: boolean) {
+	const functions: string[] = [], calls: string[] = [];
+	let expected = '';
+	for (const source of ['Float32', 'Float64']) for (const prefix of ['Int', 'Uint']) for (const width of [8, 16, 32, 64]) {
+		const target = prefix + width;
+		const name = `convert${source}${target}`;
+		const line = functions.length + 1;
+		const limit = 2n ** BigInt(width - (prefix === 'Int' ? 1 : 0));
+		functions.push(
+			`${name} = (value: ${source}): ${target} | NumericOverflow | OutOfMemory { ${target}(value) };`,
+			`check${name} = (value: ${source}): Void { ${name}(value) >>`,
+			`	${target} { $ == ${target}(1) ? 'one' : 'bad' } |`,
+			`	NumericOverflow { $.operation } |`,
+			`	OutOfMemory { origin($).file >> out; origin($).fn >> out; next origin($).line == ${line} ? 'oom' : 'bad' } >> out };`,
+		);
+		function run(value: bigint, fault: number, output: string, attempts = fault) {
+			calls.push(`'${'ABC'[fault]}' >> out; check${name}(${source}(${value}.0)); '!' >> out`);
+			expected += `${output}!${attempts}`;
+		}
+		function normal() {
+			run(1n, 0, 'one');
+			run(limit, 0, `${target} conversion`, debug ? 2 : 1);
+		}
+		normal();
+		for (const fault of debug ? [1, 1, 2, 2] : [1, 1])
+			run(limit, fault, `cases.gb${name}oom`);
+		normal();
+	}
+	const cases = `${functions.join('\n')}\nexport run = (): Void { ${calls.join('; ')} };`;
+	const main = `cases = @.cases; type Live = [ text: String ];
+main { live: Live = [ text = 'live' ]; cases.run(); live.text >> out }`;
+	return { expected: expected + 'live', sys: {
+		readFile: (path: string) => path.endsWith('cases.gb') ? cases : main,
+		readBytes: () => new Uint8Array(),
+	} };
+}
+
+type TestMemory = { buffer: ArrayBuffer; grow(pages: number): number };
+declare const WebAssembly: {
+	Module: new (bytes: Uint8Array) => object;
+	Instance: new (module: object, imports: object) => { exports: { memory: TestMemory; main(): void } };
+};
+
+function conversionTest(a: TestApi, wasm: boolean) {
+	const directory = mkdtempSync(join(process.cwd(), '.gbc-conversion-test-'));
+	const object = join(directory, 'case.o'), artifact = join(directory, 'case');
+	try {
+		const native = nativeToolchain(process.platform, process.arch);
+		const triple = `-mtriple=${wasm ? 'wasm32-unknown-unknown' : native.target}`;
+		for (const debug of [false, true]) {
+			const { expected, sys } = conversionCases(debug);
+			const { errors, ir } = Program({ debug, sys }).compileFile('/main.gb', { target: wasm ? 'llvm-wasm' : 'llvm' });
+			a.equal(errors.length, 0, errors[0]?.message);
+			a.assert(ir);
+			const input = ir.replace(/@(calloc|free|putchar)\b/g, '@test$1');
+			const bitcode = execFileSync('opt', [triple, '-passes=default<O2>', '-o', '-', '-'], { input });
+			const flags = wasm ? '-mattr=+simd128,+tail-call' : '-relocation-model=pic';
+			execFileSync('llc', [triple, '-O2', '-filetype=obj', flags, '-o', object, '-'], { input: bitcode });
+			if (!wasm) {
+				const wrapper = join(directory, 'host.c');
+				writeFileSync(wrapper, `#include <stdio.h>
+#include <stdlib.h>
+static int fault, attempts, live;
+static void *held;
+void *testcalloc(size_t count, size_t size) {
+	if (++attempts == fault) return NULL;
+	void *p = calloc(count, size);
+	if (!held) held = p;
+	live++;
+	return p;
+}
+void testfree(void *p) {
+	if (p == held) held = NULL;
+	free(p);
+	live--;
+}
+int testputchar(int c) {
+	if (c >= 'A' && c <= 'C') {
+		if (!held || live != 1) abort();
+		fault = c - 'A';
+		attempts = 0;
+	} else if (c == '!') {
+		if (!held || live != 1) abort();
+		printf("!%d", attempts);
+	} else putchar(c);
+	return c;
+}`);
+				execFileSync(native.command, [...native.args, object, wrapper, '-o', artifact]);
+				a.equal(execFileSync(artifact, { encoding: 'utf8' }), expected);
+				continue;
+			}
+			execFileSync('wasm-ld', ['--no-entry', '--export=main', '--allow-undefined', object, '-o', artifact]);
+			const live = new Set<number>();
+			let held = 0, attempts = 0, fault = 0, output = '';
+			const env = {
+				fflush: () => 0,
+				testcalloc() {
+					if (++attempts === fault) return 0;
+					const pointer = memory.grow(1) * 65536;
+					held ||= pointer;
+					live.add(pointer);
+					return pointer;
+				},
+				testfree(pointer: number) { a.ok(live.delete(pointer)); },
+				out_buffer(pointer: number, length: number) {
+					const chunk = Buffer.from(memory.buffer, pointer, length).toString();
+					if (/^[ABC]$/.test(chunk)) {
+						fault = 'ABC'.indexOf(chunk);
+						attempts = 0;
+					} else if (chunk === '!') {
+						a.ok(live.size === 1 && live.has(held));
+						output += `!${attempts}`;
+					} else output += chunk;
+				},
+			};
+			const instance = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(artifact)), { env });
+			const memory = instance.exports.memory;
+			instance.exports.main();
+			a.equal(output, expected);
+			a.equal(live.size, 0);
+		}
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
 
 export default spec('gbc', s => {
 	s.test('should load', a => {
@@ -641,8 +767,10 @@ main { b = Buffer<Int32>(1); 1 >> out; set(b, 2, mark(3)); 4 >> out }`, output: 
 		}
 	});
 
+	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
 	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
 	if (!(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT')) {
+		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
 		s.test('links runnable GB WebAssembly with real LLVM and supports concurrent replacement', async a => {
 			const directory = mkdtempSync(join(process.cwd(), '.gbc-llvm-wasm-test-'));
 			const source = join(directory, 'input.gb');
