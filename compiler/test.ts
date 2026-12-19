@@ -938,6 +938,23 @@ main {
 		a.assert(executable.ir);
 		a.equal(compileLlvm(executable.ast), executable.ir);
 	});
+	s.test('named stages and callbacks retain the declared error origin', (a: TestApi) => {
+		const source = `type Pair<T> = { T, T };
+twice = (n: Int32): Pair<Int32> {
+	1 / n >> Int32 { String($) } | Error { origin($).fn } >> out;
+	next n; next n + 1
+};
+apply = (cb: (Int32): Pair<Int32>, n: Int32): Pair<Int32> { cb(n) };
+main { apply(twice, 0) >> out; twice(0) >> out; 0 >> twice >> out }`;
+		for (const debug of [false, true]) {
+			const { bytes, errors } = Program({ debug }).compile(source);
+			a.equalValues(errors, []);
+			a.assert(bytes);
+			const output: string[] = [];
+			runWasm(bytes, chunk => output.push(chunk));
+			a.equalValues(output, ['twice', '0', '1', 'twice', '0', '1', 'twice', '0', '1']);
+		}
+	});
 	s.test('integer division preserves its error origin and overflow payload', (a: TestApi) => {
 		const source = `divide = (n: Int32, d: Int32): Int32 | DivByZero | NumericOverflow { n / d };
 main {
@@ -950,7 +967,7 @@ main {
 			a.assert(bytes);
 			const output: string[] = [];
 			runWasm(bytes, chunk => output.push(chunk));
-			a.equalValues(output, ['DivByZero at main:1', 'Int32 division']);
+			a.equalValues(output, ['DivByZero at divide:1', 'Int32 division']);
 		}
 	});
 	s.test('LLVM numeric diagnostics and file builds use the checked source', (a: TestApi) => {
@@ -1559,7 +1576,7 @@ export int64s = (): Buffer<Int64> { integers };`;
 		},
 	);
 
-	s.test('checked conversions recover from box and trace allocation failures', (a: TestApi) => {
+	s.test('direct and bound conversions preserve origins through overflow and allocation failures', (a: TestApi) => {
 		for (const from of ['Float32', 'Float64']) for (const sign of ['Int', 'Uint'])
 		for (const bits of [8, 16, 32, 64])
 		for (const direct of [false, true]) {
@@ -1570,25 +1587,21 @@ export int64s = (): Buffer<Int64> { integers };`;
 };
 export probe = (value: ${from}) {
 	${direct ? 'convert(value)' : 'result = convert(value); result'} >> ${target} { ($ == ${target}(1) ? 'one' : 'invalid') >> out }
-		| NumericOverflow { $.operation >> out }
+		| NumericOverflow {
+			(origin($).file == 'conversion.gb' && origin($).fn == 'convert' && origin($).line == 2 ? $.operation : 'bad origin') >> out
+		}
 		| OutOfMemory {
-			${direct ? "'oom'" : `(origin($).file == 'conversion.gb' && origin($).fn == 'convert' && origin($).line == 2 && frames($) == 1 ? 'oom' : 'bad origin')`} >> out
+			(origin($).file == 'conversion.gb' && origin($).fn == 'convert' && origin($).line == 2 && frames($) == 1 ? 'oom' : 'bad origin') >> out
 		};
 	'marker' >> out
 };`;
-			const program = Program({
-				sys: { readFile: () => source, readBytes: () => new Uint8Array() },
-			});
-			const compiled = program.compileFile('/conversion.gb');
-			a.equalValues(compiled.errors, []);
-			const prepared = program.prepareAst(compiled.ast);
-			const hostExports = compiled.ast.children.filter((node): node is NodeMap['def'] =>
-				node.kind === 'def' && !!(node.symbol.flags & Flags.Export));
-			for (const debugBuild of [false, true]) {
-				const bytes = compileWasm({
-					prepared, hostExports, debugBuild,
-					sourcePaths: new Map([[source, 'conversion.gb']]),
-				});
+			for (const debug of [false, true]) {
+				const { bytes, errors } = Program({
+					debug,
+					sys: { readFile: () => source, readBytes: () => new Uint8Array() },
+				}).compileFile('/conversion.gb');
+				a.equalValues(errors, []);
+				a.assert(bytes);
 				const output: string[] = [];
 				const { exports: { memory, probe, __alloc } } = instantiateWasm(
 					withAllocationProbe(bytes), value => output.push(value),
@@ -1607,7 +1620,7 @@ export probe = (value: ${from}) {
 					a.equalValues(output.splice(0), [expected, 'marker']);
 					a.equalValues(words.slice(0, 8), low);
 					a.equal(words[live / 4], 123456);
-					const attempts = fault || (value === 1 ? 0 : debugBuild ? 2 : 1);
+					const attempts = fault || (value === 1 ? 0 : debug ? 2 : 1);
 					a.equal(counters[1], attempts);
 					a.equal(counters[2], attempts - (fault ? 1 : 0));
 				};
@@ -1618,7 +1631,7 @@ export probe = (value: ${from}) {
 				normal();
 				for (let i = 0; i < 4; i++) {
 					call(limit, 1, 'oom');
-					if (debugBuild) call(limit, 2, 'oom');
+					if (debug) call(limit, 2, 'oom');
 				}
 				normal();
 			}

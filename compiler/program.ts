@@ -626,6 +626,7 @@ function createModuleLoader(
 		loadedModules,
 		spliceInput,
 		cache,
+		displayPath,
 		sourcePaths,
 	};
 }
@@ -1185,8 +1186,10 @@ export function Program(options?: ProgramOptions) {
 		const sys = options?.sys;
 		if (!sys) throw new Error('compileFile requires ProgramOptions.sys');
 		const src = sys.readFile(path);
-		const { loader, moduleDefs, sourcePaths, spliceInput } =
+		const { loader, moduleDefs, sourcePaths, displayPath, spliceInput } =
 			createModuleLoader(sys, dirName(path));
+		if ((fileOptions.target ?? 'wasm') === 'wasm')
+			sourcePaths.set(src, displayPath(path));
 		return compileMode(src, fileOptions.testMode ?? false, {
 			target: fileOptions.target,
 			requireMain: fileOptions.target === 'llvm-wasm' || !!fileOptions.requireMain,

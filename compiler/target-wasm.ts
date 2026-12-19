@@ -45,6 +45,7 @@ import {
 	type RuntimeErrorName,
 } from './runtime-errors.js';
 
+import { childNodes } from './node.js';
 import { preparedInput } from './preparation.js';
 import type { BackendNode as Node, BackendNodeMap as NodeMap, ProgramInput, ExpressionContext } from './preparation.js';
 import type {
@@ -877,6 +878,25 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		]);
 		frameCache.set(key, ptr);
 		return ptr;
+	}
+
+	const lexicalNames = new WeakMap<Node, string>();
+	const inlineOrigins = new WeakMap<Node, string>();
+	function recordInlineOrigin(source: NodeMap['fn']): string | undefined {
+		const name = lexicalNames.get(source) ?? source.symbol.name;
+		if (!name || inlineOrigins.has(source)) return name;
+		inlineOrigins.set(source, name);
+		const visit = (node: Node): void => {
+			if (node.kind === '/' || node.kind === '%' || node.kind === 'call')
+				inlineOrigins.set(node, name);
+			for (const child of childNodes(node)) if (child) visit(child);
+		};
+		for (const stmt of source.statements ?? []) visit(stmt);
+		return name;
+	}
+
+	function runtimeFrame(name: string, node: Node, fn: FuncBuilder): number {
+		return staticFramePtr(name, inlineOrigins.get(node) ?? fn.name ?? 'main', node.line + 1, sourceFileOf(node));
 	}
 
 	function sourceFileOf(node: Node): string {
@@ -3250,6 +3270,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileCheckedFloatToInt(
 		target: ResolvedType,
+		node: NodeMap['call'],
 		argument: Node,
 		fn: FuncBuilder,
 		facts: NonNullable<ReturnType<typeof numericConversion>>,
@@ -3276,7 +3297,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return emitCheckedRuntimeResult(
 			'NumericOverflow',
 			target,
-			argument,
+			node,
 			fn,
 			() => {
 				emitLoadLocal(sourceLocal, fn);
@@ -3295,13 +3316,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileScalarCtor(
 		target: ResolvedType,
-		args: Node | undefined,
+		node: NodeMap['call'],
 		fn: FuncBuilder,
 	): Type {
+		const args = node.children[1];
 		if (!args) throw new Error(`${target.name}() requires an argument`);
 		const inferred = inferType(args, fn);
 		const facts = numericConversion(target, args, inferred);
-		if (facts?.checked) return compileCheckedFloatToInt(target, args, fn, facts);
+		if (facts?.checked) return compileCheckedFloatToInt(target, node, args, fn, facts);
 		const t = compileExpr(args, fn);
 		if (target.family === 'float') {
 			if (!isFloatType(t) || gbcToWasm(t) !== gbcToWasm(target))
@@ -3986,7 +4008,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const oom = runtimeErrorType('OutOfMemory');
 		if (!oom) throw new Error('OutOfMemory type is unavailable');
 		emitStaticError(
-			staticFramePtr(oom.name ?? 'OutOfMemory', fn.name ?? 'main', node.line + 1, sourceFileOf(node)),
+			runtimeFrame(oom.name ?? 'OutOfMemory', node, fn),
 			fn,
 		);
 		coerceToUnion(oom, result, fn);
@@ -4029,7 +4051,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type {
 		if (error.kind !== 'type' || error.family !== 'data')
 			throw new Error('Runtime error type is unavailable');
-		const frame = staticFramePtr(error.name, fn.name ?? 'main', node.line + 1, sourceFileOf(node));
+		const frame = runtimeFrame(error.name, node, fn);
 		const layout = fieldLayout(error.members);
 		const traceIndex = layout.keys.indexOf('__trace');
 		if (error.name === 'OutOfMemory') {
@@ -4521,7 +4543,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (isVectorType(calleeType))
 				return compileVectorCtor(calleeType, args, fn);
 			const target = SCALAR_CTORS[callee.symbol.name ?? ''];
-			if (target) return compileScalarCtor(target, args, fn);
+			if (target) return compileScalarCtor(target, node, fn);
 			if (callee.symbol === BufferSymbol)
 				return compileBufferCtor(
 					bufferTypeOf(BaseTypes.Unknown),
@@ -4536,7 +4558,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (calleeType.family === 'char')
 				return compileCharCtor(args, fn);
 			if (isNumericType(calleeType))
-				return compileScalarCtor(calleeType, args, fn);
+				return compileScalarCtor(calleeType, node, fn);
 			if (calleeType.family === 'data')
 				return compileDataCtor(calleeType, args, fn, node);
 		}
@@ -5349,8 +5371,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		source: NodeMap['fn'],
 		stages: Node[],
 		fn: FuncBuilder,
-		originFn?: string,
 	) {
+		const originFn = recordInlineOrigin(source);
 		const stmts = source.statements ?? [];
 		for (const s of stmts)
 			stampErrorData(s, abiReturnType(source.symbol), originFn);
@@ -5681,11 +5703,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const savedDoneDepth = fn.doneDepth;
 			fn.doneDepth = doneDepth;
 			fn.fusion = makeFusion(stages, savedFusion, fn);
-			const inlineCallee = callNode.children[0];
-			const inlineName =
-				inlineCallee.kind === 'ident'
-					? inlineCallee.symbol.name
-					: undefined;
+			const inlineName = recordInlineOrigin(fnNode);
 			try {
 				for (const stmt of stmts) {
 					stampErrorData(stmt, abiReturnType(fnNode.symbol), inlineName);
@@ -5751,11 +5769,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const params = fnNode.parameters ?? [];
 		const argList = argListFromCall(callNode.children[1]);
 		if (!bindInlineParams(params, argList, fn)) return;
+		const inlineName = recordInlineOrigin(fnNode);
 		for (let i = 0; i < stmts.length - 1; i++) {
 			const s = stmts[i];
 			if (s) compileExpr(s, fn);
 		}
-		stampErrorData(body, abiReturnType(fnNode.symbol), callee.symbol.name);
+		stampErrorData(body, abiReturnType(fnNode.symbol), inlineName);
 		return body;
 	}
 
@@ -6130,6 +6149,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		rest: Node[],
 		fn: FuncBuilder,
 	): Type {
+		recordInlineOrigin(stage);
 		return inlineEnvironment(fn, preparation.createEnvironment(environment), () => {
 			const params = stage.parameters ?? [];
 			const savedDollarLocal = fn.dollarLocal;
@@ -7051,6 +7071,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function declareFn(defSym: GbcSymbol, fnNode: NodeMap['fn']) {
+		if (defSym.name) lexicalNames.set(fnNode, defSym.name);
 		const paramSyms = fnNode.parameters ?? [];
 		const fnSym = fnNode.symbol;
 		const needsSpec =
