@@ -2047,14 +2047,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				callee.symbol.name === 'length' &&
 				arg
 			) {
-				const t = inferType(arg, fn);
-				if (t.kind === 'type') {
-					if (t.family === 'void') return 0;
-					if (t.family === 'data')
-						return Object.keys(t.members).length;
-					if (t.family === 'string') return undefined;
-					return 1;
-				}
+				return staticLength(inferType(arg, fn));
 			}
 		}
 		return undefined;

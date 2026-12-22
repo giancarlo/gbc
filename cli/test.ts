@@ -211,6 +211,34 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		}
 	});
 
+	s.test('guards loop exits by buffer length on native and Node Wasm', async (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-guard-'));
+		try {
+			const path = join(directory, 'guard.gb');
+			const native = join(directory, 'guard');
+			for (const [operator, status, output] of [['!=', 0, 'ok'], ['==', 2, '']] as const) {
+				writeFileSync(path, `main {
+					loop >> (i: Int32) {
+						i >= 4 ? break;
+						b = Buffer<Uint8>(257);
+						length(b) ${operator} 257 ? runtime.exit(2)
+					};
+					'ok' >> out
+				}`);
+				await execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, path]);
+				for (const result of [
+					spawnSync(native, { timeout: 10000 }),
+					spawnSync(process.execPath, [executable, 'run', path], { timeout: 10000 }),
+				]) {
+					a.equal(result.status, status, result.error?.message ?? result.stderr.toString());
+					a.equal(result.stdout.toString(), output);
+				}
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('random bytes are exact on native and Node Wasm and recover after native failure', async (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-random-'));
 		try {
