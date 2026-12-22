@@ -204,7 +204,7 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 		if (type.kind !== 'type') return;
 		if (type.family === 'literal' || (type.family === 'data' && type.name !== '__data') ||
 			type.family === 'int' || type.family === 'uint' || type.family === 'float' ||
-			type.family === 'bool' || type.family === 'string' || type.family === 'vector') return type;
+			type.family === 'bool' || type.family === 'string' || type.family === 'buffer' || type.family === 'vector') return type;
 	}
 
 	function flattenPipe(children: Node[]): Node[] {
@@ -559,6 +559,7 @@ export function prepareCheckedProgram(
 	definitions: readonly Node[],
 	standardDefinitions: readonly Node[],
 	options: {
+		readonly standardExternals?: ReadonlySet<Symbol>;
 		readonly testMode: boolean;
 		readonly debug: boolean;
 		readonly hostExports?: readonly NodeMap['def'][];
@@ -597,7 +598,7 @@ export function prepareCheckedProgram(
 	const exports: { name: string; target: number; node: NodeMap['def'] }[] = [];
 	let errorText: number | undefined;
 
-	for (const declaration of [...definitions, ...root.children]) {
+	for (const declaration of [...standardDefinitions, ...definitions, ...root.children]) {
 		if (declaration.kind !== 'def' && declaration.kind !== 'extend') continue;
 		const value = declaration.kind === 'def' ? declaration.value : declaration.children[1];
 		const arms = value.kind === 'fn' ? [value] : astDispatchArms<CompilerAstContext>(value);
@@ -727,6 +728,9 @@ export function prepareCheckedProgram(
 			const fnArguments = functionBindings(parameters, bound.arguments);
 			const result = preparation.functionResult(target, typeArguments, BaseTypes.Void);
 			const emitted = emissionTypes(result);
+			if (target.flags & Flags.External && options.standardExternals?.has(target) &&
+				(target.name === 'stdinHost' || target.name === 'stdoutHost' || target.name === 'stderrHost'))
+				return { call: { ...bound, stream: target.name }, result: BaseTypes.Int32, emitted: [BaseTypes.Int32] };
 			if (target.flags & Flags.Intrinsic)
 				return { call: { ...bound, intrinsic: target, inputs: argTypes }, result: result.type, emitted };
 			const node = templates.get(target) ?? (target.definition?.kind === 'fn' ? target.definition : undefined);
@@ -1006,7 +1010,7 @@ export function prepareCheckedProgram(
 					const declared = preparation.typeOf(node.symbol, environment);
 					preparation.stampErrorData(node.value, declared, environment);
 					const value = resolve(node.value);
-					const type = node.type || !environment.typeArguments.size ? declared : value;
+					const type = node.type || (!environment.typeArguments.size && declared !== BaseTypes.Unknown) ? declared : value;
 					environment.types.set(node.symbol, type);
 					types.set(node.symbol, type);
 					return BaseTypes.Void;

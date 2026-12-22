@@ -797,7 +797,7 @@ export default spec('sdk', s => {
 		const root = fixture(21n);
 		const ir = compileLlvm(root, output);
 		a.ok(ir.includes('add i32 21, 21'));
-		a.ok(ir.includes('call i32 (ptr, ...) @printf'));
+		a.ok(ir.includes('call i32 @gb.write(i32 1,'));
 		a.throws(() => compileLlvm(root), { message: 'LLVM target does not support ident here' });
 		a.throws(() => compileLlvm({ ...root, children: [] }), {
 			message: 'LLVM target requires a main block',

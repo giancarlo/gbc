@@ -265,6 +265,7 @@ function withoutStdlibTypes<T>(fn: () => T): T {
 	try {
 		return fn();
 	} finally {
+		setTraceTypes(BaseTypes.Trace, stdlibEntryTypes['Frame']?.type);
 		for (const { intrinsic, parameterType, returnType } of intrinsicStates) {
 			const parameter = intrinsic.parameters?.[0];
 			if (parameter) parameter.type = parameterType;
@@ -304,6 +305,7 @@ export function buildStdlibBundle(
 		Object.assign(baseSymbols, collectDefs(entry.module).symbols);
 		Object.assign(baseTypes, collectTypes(entry.module));
 		loadLibraryEntry(testPath);
+		setTraceTypes(BaseTypes.Trace, baseTypes['Frame']?.type);
 		const objects: LibraryObject[] = [];
 		compileWasm({
 			root: {
@@ -795,6 +797,7 @@ function materializeModules(
 
 const builtinSymbols = ProgramSymbolTable().globalScope;
 const builtinTypes = TypesSymbolTable().globalScope;
+let standardExternals = new Set<Symbol>();
 let stdlibEntrySymbols: Record<string, Symbol> = {};
 let stdlibEntryTypes: Record<string, TypeSymbol> = {};
 let stdlibSymbols: Record<string, Symbol> = {};
@@ -871,6 +874,7 @@ function initializeStdlib(bytes: Uint8Array): void {
 		...collectTypes(index),
 		...indexExports.types,
 	};
+	standardExternals = new Set(index.root.children.flatMap(child => child.kind === 'external' ? [child.symbol] : []));
 	collectStdlibModules(modules, test);
 	setDivByZero(stdlibEntryTypes['DivByZero']?.type);
 	setDivByZeroType(stdlibEntryTypes['DivByZero']?.type);
@@ -1031,7 +1035,7 @@ export function Program(options?: ProgramOptions) {
 					parsed.root.checked = prepareCheckedProgram(
 						parsed.root, stdlibEntrySymbols.out, checked.semantic,
 						[...(modeOptions.moduleDefs ?? []), ...(testMode ? testDefs : [])], stdlibDefs,
-						{ testMode, debug: debugBuild, hostExports, sourcePaths: modeOptions.sourcePaths },
+						{ testMode, debug: debugBuild, hostExports, standardExternals, sourcePaths: modeOptions.sourcePaths },
 					);
 					ir = compileLlvm(parsed.root, undefined, llvmTarget);
 				} else bytes = compileWasm({

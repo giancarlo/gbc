@@ -130,7 +130,10 @@ function snapshotGraph(root: object): () => string[] {
 }
 
 declare const WebAssembly: {
-	Module: new (bytes: Uint8Array) => unknown;
+	Module: {
+		new (bytes: Uint8Array): unknown;
+		imports(module: unknown): { name: string }[];
+	};
 };
 
 /*
@@ -873,10 +876,10 @@ main {
 		a.equal(native.errors.length, 0);
 		a.equal(native.bytes, undefined);
 		a.assert(native.ir);
-		a.ok(native.ir.includes('i32 42)'));
-		a.ok(native.ir.includes('i32 -2147483648)'));
-		a.ok(native.ir.includes('i32 2147483647)'));
-		a.ok(native.ir.includes('i32 0)'));
+		a.ok(native.ir.includes('sext i32 42 to i64'));
+		a.ok(native.ir.includes('sext i32 -2147483648 to i64'));
+		a.ok(native.ir.includes('sext i32 2147483647 to i64'));
+		a.ok(native.ir.includes('sext i32 0 to i64'));
 		for (const invalid of [
 			'main {',
 			'main { missing >> out }',
@@ -1416,6 +1419,163 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		);
 		a.equal(tokens[4]?.line, 1);
 		a.equal(tokens[5]?.line, 2);
+	});
+
+	s.test('byte stream operations stay private and writer results must be consumed', (a: TestApi) => {
+		for (const source of [
+			'stdinHost(Buffer<Uint8>(1)) >> out',
+			'streamResult(1) >> out',
+			'Buffer<Uint8>(1) >> stdout',
+			'stdin() >> stderr',
+		]) a.ok(Program().compile(`main { ${source} }`).errors.length > 0, source);
+	});
+
+	s.test('streams isolated binary chunks, completes short writes and stops on break', (a: TestApi) => {
+		const result = Program().compile(`consume = (chunk: own Buffer<Uint8>): Void {
+			stdout(chunk) >> Int32 { $ != 3 ? 'bad' >> out } | Error { 'failed' >> out }
+		};
+		main {
+			stdin() >> Buffer<Uint8> { consume($) } | Error { 'failed' >> out };
+			stdin() >> { break };
+			'ok' >> out
+		}`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const imports = WebAssembly.Module.imports(new WebAssembly.Module(result.bytes));
+		a.equalValues(imports.map(entry => entry.name).sort(), ['out_buffer', 'stdinHost', 'stdoutHost']);
+		const chunks: Uint8Array[] = [];
+		const output: number[] = [];
+		let calls = 0;
+		const run = runWasm(result.bytes, () => a.assert(false), {
+			stdin(bytes) {
+				calls++;
+				if (calls === 201) return 0;
+				bytes.set([calls, 0, 255]);
+				return 3;
+			},
+			stdout(bytes) {
+				if (bytes.length === 3) chunks.push(bytes);
+				output.push(bytes[0] ?? -1);
+				return 1;
+			},
+		});
+		a.equal(calls, 202);
+		a.equalValues([...chunks[0] ?? []], [1, 0, 255]);
+		a.equalValues(output, [...Array.from({ length: 200 }, (_, i) => [i + 1, 0, 255]).flat(), 111, 107]);
+		a.equal(run.pages, 1);
+	});
+
+	s.test('transfers loop ownership to direct and overloaded writer stages', (a: TestApi) => {
+		for (const extra of ['', " | (n: Int32): Void { n >> out }"]) {
+			const result = Program().compile(`consume = (chunk: own Buffer<Uint8>): Void {
+				stdout(chunk) >> Int32 { $ != 1 ? 'bad' >> out } | Error { 'failed' >> out }
+			}${extra};
+			main { stdin() >> Buffer<Uint8> { $ >> consume } | Error { 'failed' >> out } }`);
+			a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+			let reads = 0;
+			const output: number[] = [];
+			const run = runWasm(result.bytes, undefined, {
+				stdin(bytes) {
+					bytes[0] = reads++;
+					return reads > 100 ? 0 : 1;
+				},
+				stdout(bytes) {
+					output.push(...bytes);
+					return bytes.length;
+				},
+			});
+			a.equalValues(output, Array.from({ length: 100 }, (_, i) => i));
+			a.equal(run.pages, 1);
+		}
+	});
+
+	s.test('retained GB chunks survive subsequent reads and EOF', (a: TestApi) => {
+		const result = Program().compile(`type Chunk = Buffer<Uint8>;
+		main {
+			chunks = Array<Chunk>(2);
+			stdin() >> Buffer<Uint8> {
+				set(chunks, length(chunks), $);
+				length(chunks) >> out
+			} | Error { 0 >> out };
+			stdout(get(chunks, 0)) >> Int32 { $ } | Error { -1 } >> out;
+			stdout(get(chunks, 1)) >> Int32 { $ } | Error { -1 } >> out
+		}`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const output: number[] = [];
+		let calls = 0;
+		runWasm(result.bytes, () => a.assert(false), {
+			stdin(bytes) {
+				bytes.set([++calls, 255]);
+				return calls > 2 ? 0 : calls;
+			},
+			stdout(bytes) {
+				output.push(...bytes);
+				return bytes.length;
+			},
+		});
+		a.equalValues(output, [49, 50, 1, 49, 2, 255, 50]);
+	});
+
+	s.test('reports unavailable streams and failed reads once, then recovers', (a: TestApi) => {
+		const read = `stdin() >> Buffer<Uint8> { Int32(get($, 0)) } | Unsupported { -1 } | InvalidRange { -2 } | IoError { -3 } >> out`;
+		const result = Program().compile(`main {
+			${read}; ${read}; ${read};
+			stderr(Buffer<Uint8>(1)) >> Int32 { $ } | Unsupported { -1 } | InvalidRange { -2 } | IoError { -3 } >> out;
+			'ok' >> out
+		}`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const text: string[] = [];
+		runWasm(result.bytes, chunk => text.push(chunk));
+		a.equalValues(text, ['-1', '-1', '-1', '-1', 'ok']);
+		text.length = 0;
+		let calls = 0;
+		runWasm(result.bytes, chunk => text.push(chunk), {
+			stdin(bytes) {
+				calls++;
+				if (calls === 1) throw new Error('read failed');
+				if (calls === 2) return bytes.length + 1;
+				bytes[0] = 254;
+				return calls === 3 ? 1 : 0;
+			},
+		});
+		a.equal(calls, 4);
+		a.equalValues(text, ['-3', '-3', '254', '-1', 'ok']);
+	});
+
+	s.test('rejects invalid byte ranges and provider counts before a successful retry', (a: TestApi) => {
+		const source = `export send = (bytes: Buffer<Uint8>): Int32 {
+			stdout(bytes) >> Int32 { $ } | Unsupported { -1 } | InvalidRange { -2 } | IoError { -3 }
+		};`;
+		const result = Program({ sys: {
+			readFile: () => source, readBytes: () => new Uint8Array(),
+		} }).compileFile('streams.gb');
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		let calls = 0;
+		const instance = instantiateWasm(result.bytes, undefined, {
+			stdout(bytes) {
+				calls++;
+				bytes.fill(0);
+				if (calls === 1) throw new Error('write failed');
+				return [0, 0, 0, -1, 2, 0.5][calls] ?? bytes.length;
+			},
+		});
+		const { memory, send } = instance.exports;
+		a.assert(typeof send === 'function');
+		const end = memory.buffer.byteLength;
+		const header = new DataView(memory.buffer, end - 12);
+		for (const pointer of [-1, end - 3, end, 2147483647]) a.equal(send(pointer), -2);
+		header.setUint32(0, 5, true);
+		header.setUint32(4, 5, true);
+		a.equal(send(end - 12), -2);
+		header.setUint32(4, 1, true);
+		a.equal(send(end - 12), -2);
+		header.setUint32(0, 0, true);
+		a.equal(send(end - 12), 0);
+		a.equal(calls, 0);
+		header.setUint32(0, 1, true);
+		header.setUint8(8, 255);
+		for (let i = 0; i < 5; i++) a.equal(send(end - 12), -3);
+		a.equal(send(end - 12), 1);
+		a.equal(header.getUint8(8), 255);
 	});
 
 	s.test(

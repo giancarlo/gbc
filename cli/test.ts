@@ -66,7 +66,7 @@ function conversionTest(a: TestApi, wasm: boolean) {
 			const { errors, ir } = Program({ debug, sys }).compileFile('/main.gb', { target: wasm ? 'llvm-wasm' : 'llvm' });
 			a.equal(errors.length, 0, errors[0]?.message);
 			a.assert(ir);
-			const input = ir.replace(/@(calloc|free|putchar)\b/g, '@test$1');
+			const input = ir.replace(/@(calloc|free|write|isatty)\b/g, '@test$1');
 			const bitcode = execFileSync('opt', [triple, '-passes=default<O2>', '-o', '-', '-'], { input });
 			const flags = wasm ? '-mattr=+simd128,+tail-call' : '-relocation-model=pic';
 			execFileSync('llc', [triple, '-O2', '-filetype=obj', flags, '-o', object, '-'], { input: bitcode });
@@ -88,7 +88,11 @@ void testfree(void *p) {
 	free(p);
 	live--;
 }
-int testputchar(int c) {
+int testisatty(int fd) { return 1; }
+long testwrite(int fd, const char *bytes, size_t size) {
+	if (fd != 1) abort();
+	if (size != 1) return fwrite(bytes, 1, size, stdout);
+	int c = *bytes;
 	if (c >= 'A' && c <= 'C') {
 		if (!held || live != 1) abort();
 		fault = c - 'A';
@@ -97,7 +101,7 @@ int testputchar(int c) {
 		if (!held || live != 1) abort();
 		printf("!%d", attempts);
 	} else putchar(c);
-	return c;
+	return 1;
 }`);
 				execFileSync(native.command, [...native.args, object, wrapper, '-o', artifact]);
 				a.equal(execFileSync(artifact, { encoding: 'utf8' }), expected);
@@ -195,6 +199,50 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		runWasm(out.bytes, chunk => failures.push(chunk));
 		a.equal(failures.length, 1);
 		a.equal(failures[0], '6 != 7');
+	});
+
+	s.test('runs the same binary streams on native and Node Wasm', async (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-streams-'));
+		try {
+			const path = join(directory, 'streams.gb');
+			const native = join(directory, 'streams');
+			const source = `main {
+				'<' >> out;
+				stdin() >> Buffer<Uint8> {
+					stdout($) >> Int32 { } | Error { 'write failed' >> out };
+					stderr($) >> Int32 { } | Error { 'write failed' >> out }
+				} | Error { 'read failed' >> out };
+				'>' >> out;
+				runtime.exit(9)
+			}`;
+			writeFileSync(path, source);
+			await execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, path]);
+			for (const input of [Buffer.alloc(0), Buffer.alloc(12501, Buffer.from([255, 0, 65, 128]))]) {
+				for (const result of [
+					spawnSync(native, { input, timeout: 10000 }),
+					spawnSync(process.execPath, [executable, 'run', path], { input, timeout: 10000 }),
+				]) {
+					a.equal(result.status, 9, result.error?.message ?? result.stderr.toString());
+					a.ok(result.stdout.equals(Buffer.concat([Buffer.from('<'), input, Buffer.from('>')])));
+					a.ok(result.stderr.equals(input));
+				}
+			}
+			const wasm = Program().compile(source, { target: 'llvm-wasm' });
+			a.assert(wasm.ir, wasm.errors.map(e => e.message).join('; '));
+			const checked = spawnSync('opt', ['-passes=verify', '-disable-output', '-'], { input: wasm.ir });
+			a.equal(checked.status, 0, checked.stderr.toString());
+			writeFileSync(path, `main {
+				stdout(Buffer<Uint8>(1)) >> Int32 { runtime.exit(1) } | IoError { runtime.exit(7) }
+					| Unsupported { runtime.exit(2) } | InvalidRange { runtime.exit(3) }
+			}`);
+			await execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, path]);
+			const broken = spawnSync('bash', ['-c',
+				'trap - PIPE; exec 1> >(exit 0); wait $!; exec "$1"', 'gbc', native,
+			], { timeout: 10000 });
+			a.equal(broken.status, 7, broken.signal ?? broken.stderr.toString());
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
 	});
 
 	s.test('builds native executables with LLVM and preserves Wasm output', async (a: TestApi) => {

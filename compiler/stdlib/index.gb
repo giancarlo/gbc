@@ -151,3 +151,35 @@ export out =
 	| (d) { d >> each >> out };
 
 export runtime = [ exit = exitHost, stack = stack ];
+
+type Unsupported = Error;
+type InvalidRange = Error;
+type IoError = Error;
+
+external stdinHost: (bytes: var Buffer<Uint8>): Int32;
+external stdoutHost: (bytes: Buffer<Uint8>): Int32;
+external stderrHost: (bytes: Buffer<Uint8>): Int32;
+
+export stdout = (bytes: Buffer<Uint8>): own Int32 | Unsupported | InvalidRange | IoError {
+	stdoutHost(bytes) >> (n: Int32) {
+		n >= 0 ? n : n == -1 ? Unsupported() : n == -2 ? InvalidRange() : IoError()
+	}
+};
+
+export stderr = (bytes: Buffer<Uint8>): own Int32 | Unsupported | InvalidRange | IoError {
+	stderrHost(bytes) >> (n: Int32) {
+		n >= 0 ? n : n == -1 ? Unsupported() : n == -2 ? InvalidRange() : IoError()
+	}
+};
+
+export stdin = (): { ...Buffer<Uint8> | Unsupported | InvalidRange | IoError } {
+	loop >> {
+		bytes = Buffer<Uint8>(4096);
+		n = stdinHost(bytes);
+		next n == -1 ? Unsupported();
+		next n == -2 ? InvalidRange();
+		next n < -2 ? IoError();
+		n <= 0 ? break;
+		next bytes
+	}
+};

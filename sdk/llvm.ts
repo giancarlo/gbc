@@ -1221,12 +1221,19 @@ ${members.join('\n')}
 			lines.push(`${name}:`);
 		}
 
+		function flushOutput(): void {
+			if (target === 'wasm32') return;
+			if (!runtime.has(nativeOutput)) runtime.add(emptyFlush);
+			instruction('call void @gb.flush()');
+		}
+
 		function trapIf(test: string): void {
 			const id = nextBlock++;
 			const trap = `trap${id}`, resume = `resume${id}`;
 			runtime.add('declare void @llvm.trap()');
 			instruction(`br i1 ${test}, label %${trap}, label %${resume}`);
 			label(trap);
+			flushOutput();
 			cleanup();
 			if (target === 'native') {
 				runtime.add('declare i32 @fflush(ptr)');
@@ -1425,6 +1432,29 @@ ${members.join('\n')}
 		}
 
 		function emitBuiltin(bound: CheckedCall<Node>, node: Node, args: readonly Value[], delayed?: Node): Value | undefined {
+			if (bound.stream) {
+				const buffer = args[0];
+				if (!buffer || buffer.heap?.family !== 'buffer' || buffer.heap.elem?.name !== 'Uint8')
+					return unsupported(node);
+				const data = payload(buffer.operand);
+				if (target === 'wasm32') {
+					const name = bound.stream;
+					runtime.add(`declare i32 @${name}(ptr, ptr) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
+					return value('i32', `call i32 @${name}(ptr ${header(buffer.operand)}, ptr ${data})`);
+				}
+				flushOutput();
+				if (bound.stream === 'stdinHost') {
+					runtime.add('declare i64 @read(i32, ptr, i64)');
+					const size = register(`zext i32 ${length(buffer, true)} to i64`);
+					const read = register(`call i64 @read(i32 0, ptr ${data}, i64 ${size})`);
+					const count = register(`trunc i64 ${read} to i32`);
+					const valid = register(`icmp ule i64 ${read}, ${size}`);
+					branches(valid, () => instruction(`store i32 ${count}, ptr ${header(buffer.operand)}`), () => {});
+					return value('i32', `select i1 ${valid}, i32 ${count}, i32 -3`);
+				}
+				runtime.add(nativeWrite);
+				return value('i32', `call i32 @gb.write(i32 ${bound.stream === 'stdoutHost' ? 1 : 2}, ptr ${data}, i32 ${length(buffer)})`);
+			}
 			if (bound.output) {
 				emitOutput(args[0] ?? unsupported(node), node);
 				return;
@@ -1516,14 +1546,19 @@ ${members.join('\n')}
 				runtime.add('declare i32 @putchar(i32)');
 				runtime.add('declare i32 @fflush(ptr)');
 				instruction(`call void @gb.test.output(ptr ${text.operand}, i32 ${length(text)})`);
-			} else if (target === 'wasm32') printWasm(input, node);
-			else print(input, node);
+			} else print(input, node);
 		}
 
-		function printWasm(input: Value, node: Node): void {
+		function print(input: Value, node: Node): void {
 			const { type, operand } = input;
 			if (input.tag !== undefined || type === float32x4 || type === 'i128') return unsupported(node);
-			runtime.add(wasmOutput);
+			if (target === 'wasm32') runtime.add(wasmOutput);
+			else {
+				runtime.add(nativeWrite);
+				runtime.add('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)');
+				runtime.delete(emptyFlush);
+				runtime.add(nativeOutput);
+			}
 
 			function write(data: string, size: string | number): void {
 				instruction(`call void @out_buffer(ptr ${data}, i32 ${size})`);
@@ -1540,7 +1575,7 @@ ${members.join('\n')}
 				write(output, formatFloat(input, output, node));
 			} else {
 				const bits = coerce(input, 'i64', node);
-				runtime.add(wasmIntegerOutput);
+				runtime.add(integerOutput);
 				instruction(`call void @gb.out.integer(i64 ${bits}, i1 ${!isUnsigned(type)})`);
 			}
 		}
@@ -1550,37 +1585,6 @@ ${members.join('\n')}
 			const name = `@.format.${type}`;
 			runtime.add(`${name} = private unnamed_addr constant [${format.length + 1} x i8] c"${format}\\00"`);
 			return name;
-		}
-
-		function print(input: Value, node: Node): void {
-			if (input.tag !== undefined) return unsupported(node);
-			const { type, operand } = input;
-			if (input.character) return print(characterString(input), node);
-			if (type === float32x4 || type === 'i128') return unsupported(node);
-			if (type === 'ptr') {
-				if (input.heap?.family === 'data' || input.heap?.family === 'buffer') return unsupported(node);
-				runtime.add(printString);
-				runtime.add('declare i32 @putchar(i32)');
-				instruction(`call void @gb.print.string(ptr ${operand})`);
-				return;
-			}
-			runtime.add('declare i32 @printf(ptr, ...)');
-			if (type === 'i1') {
-				runtime.add('@.true = private unnamed_addr constant [5 x i8] c"true\\00"');
-				runtime.add('@.false = private unnamed_addr constant [6 x i8] c"false\\00"');
-				const format = register(`select i1 ${operand}, ptr @.true, ptr @.false`);
-				instruction(`call i32 (ptr, ...) @printf(ptr ${format})`);
-				return;
-			}
-			const ir = irType(type);
-			if (isFloat(type)) {
-				const output = storage('[32 x i8]');
-				const length = formatFloat(input, output, node);
-				runtime.add('@.format.text = private unnamed_addr constant [5 x i8] c"%.*s\\00"');
-				instruction(`call i32 (ptr, ...) @printf(ptr @.format.text, i32 ${length}, ptr ${output})`);
-				return;
-			}
-			instruction(`call i32 (ptr, ...) @printf(ptr ${integerFormat(type)}, ${ir} ${operand})`);
 		}
 
 		function matchesVariant(type: CheckedAstType | undefined, variant: Variant): boolean {
@@ -2278,9 +2282,92 @@ ${members.join('\n')}
 		: [];
 	return [...layout, ...heapPrelude, ...runtime, ...bodies, ''].join('\n');
 }
+const nativeWrite = `declare i64 @write(i32, ptr, i64)
+declare ptr @signal(i32, ptr)
+define internal i32 @gb.write(i32 %fd, ptr %data, i32 %length) {
+entry:
+  %empty = icmp eq i32 %length, 0
+  br i1 %empty, label %done.empty, label %begin
+done.empty:
+  ret i32 0
+begin:
+  %previous = call ptr @signal(i32 13, ptr inttoptr (i64 1 to ptr))
+  %failed = icmp eq ptr %previous, inttoptr (i64 -1 to ptr)
+  %size = zext i32 %length to i64
+  br i1 %failed, label %failure, label %check
+check:
+  %offset = phi i64 [ 0, %begin ], [ %next, %transfer ]
+  %done = icmp eq i64 %offset, %size
+  br i1 %done, label %finish, label %transfer
+transfer:
+  %start = getelementptr i8, ptr %data, i64 %offset
+  %remaining = sub i64 %size, %offset
+  %written = call i64 @write(i32 %fd, ptr %start, i64 %remaining)
+  %next = add i64 %offset, %written
+  %progress = icmp sgt i64 %written, 0
+  br i1 %progress, label %check, label %finish
+finish:
+  %result = phi i32 [ %length, %check ], [ -3, %transfer ]
+  call ptr @signal(i32 13, ptr %previous)
+  ret i32 %result
+failure:
+  ret i32 -3
+}`;
+
+const emptyFlush = 'define internal void @gb.flush() { ret void }';
+
+const nativeOutput = `declare i32 @isatty(i32)
+declare i32 @atexit(ptr)
+@gb.output = internal global [4096 x i8] zeroinitializer
+@gb.used = internal global i32 0
+@gb.limit = internal global i32 -1
+
+define internal void @gb.flush() {
+  %size = load i32, ptr @gb.used
+  store i32 0, ptr @gb.used
+  call i32 @gb.write(i32 1, ptr @gb.output, i32 %size)
+  ret void
+}
+
+define internal void @out_buffer(ptr %data, i32 %size) {
+entry:
+  %limit = load i32, ptr @gb.limit
+  %first = icmp eq i32 %limit, -1
+  br i1 %first, label %init, label %check
+init:
+  %tty = call i32 @isatty(i32 1)
+  %status = call i32 @atexit(ptr @gb.flush)
+  %flags = or i32 %tty, %status
+  %buffered = icmp eq i32 %flags, 0
+  %capacity = select i1 %buffered, i32 4096, i32 0
+  store i32 %capacity, ptr @gb.limit
+  br label %check
+check:
+  %max = phi i32 [ %limit, %entry ], [ %capacity, %init ]
+  %used = load i32, ptr @gb.used
+  %room = sub i32 %max, %used
+  %fits = icmp ule i32 %size, %room
+  br i1 %fits, label %append, label %flush
+flush:
+  call void @gb.flush()
+  %large = icmp uge i32 %size, %max
+  br i1 %large, label %direct, label %append
+direct:
+  call i32 @gb.write(i32 1, ptr %data, i32 %size)
+  ret void
+append:
+  %offset = phi i32 [ %used, %check ], [ 0, %flush ]
+  %start = getelementptr i8, ptr @gb.output, i32 %offset
+  %length = zext i32 %size to i64
+  call void @llvm.memcpy.p0.p0.i64(ptr %start, ptr %data, i64 %length, i1 false)
+  %next = add i32 %offset, %size
+  store i32 %next, ptr @gb.used
+  ret void
+}`;
+
 const wasmOutput = 'declare void @out_buffer(ptr, i32) "wasm-import-module"="env" "wasm-import-name"="out_buffer"';
 
-const wasmIntegerOutput = `define internal void @gb.out.integer(i64 %value, i1 %signed) {
+const integerOutput = `define internal void @gb.out.integer(i64 %value, i1 %signed) {
 entry:
   %buffer = alloca [21 x i8]
   %negative = icmp slt i64 %value, 0

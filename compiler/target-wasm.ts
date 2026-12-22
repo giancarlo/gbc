@@ -724,6 +724,7 @@ export interface LibraryObject {
 }
 
 interface FuncBuilder {
+	deferred?: NodeMap['fn'];
 	typeIdx: number;
 	body: number[];
 	locals: number[];
@@ -731,10 +732,16 @@ interface FuncBuilder {
 	paramMap: Map<GbcSymbol, number>;
 	tagMap?: Map<GbcSymbol, number>;
 	returnType: Type;
-	callFixups: { offset: number; builderIdx: number; size: number }[];
+	callFixups: {
+		offset: number;
+		builderIdx: number;
+		size: number;
+		host?: { field: string; params: number[]; results: number[] };
+	}[];
 	blockDepth: number;
 	name?: string;
 	fusion?: Fusion;
+	loop?: { targetDepth: number; ownedBase: number };
 	/** Local index holding the current pipe-stage input value (`$`). */
 	dollarLocal?: number;
 	dollarTagLocal?: number;
@@ -999,6 +1006,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		types.push({ params, results });
 		return types.length - 1;
+	}
+
+	function emitHostCall(fn: FuncBuilder, field: string, params: number[], results: number[]) {
+		fn.relocTainted = true;
+		fn.body.push(OP_CALL);
+		fn.callFixups.push({ offset: fn.body.length, builderIdx: 0, size: 5, host: { field, params, results } });
+		fn.body.push(0, 0, 0, 0, 0);
 	}
 
 	function importHost(
@@ -1555,8 +1569,30 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 
 	function releaseOwned(fn: FuncBuilder, node: Node | undefined) {
-		if (node?.kind === 'ident' && fn.owned)
+		if (!fn.owned) return;
+		if (node?.kind === 'ident')
 			fn.owned = fn.owned.filter(o => o.sym !== node.symbol);
+		if (!fn.loop || !node) return;
+		const local = node.kind === '$' ? fn.dollarLocal : node.kind === 'ident' ? fn.paramMap.get(node.symbol) : undefined;
+		if (local !== undefined) releaseLoopBuffer(fn, node.kind === 'ident' ? typeOf(node.symbol) : fn.dollarType, local);
+	}
+
+	function releaseLoopBuffer(fn: FuncBuilder, type: Type | undefined, local?: number) {
+		if (!fn.loop || !fn.owned || type?.kind !== 'type' || type.family !== 'buffer') return;
+		if (local === undefined) {
+			local = allocLocal(fn, I32);
+			fn.body.push(OP_LOCAL_TEE);
+			uleb128(local, fn.body);
+		}
+		for (const owner of fn.owned.slice(fn.loop.ownedBase)) {
+			if (owner.type?.kind !== 'type' || owner.type.family !== 'buffer') continue;
+			emitLoadLocal(owner.localIdx, fn);
+			emitLoadLocal(local, fn);
+			fn.body.push(OP_I32_EQ, OP_IF, 0x40);
+			emitConst(0, fn);
+			emitStoreLocal(owner.localIdx, fn);
+			fn.body.push(OP_END);
+		}
 	}
 
 	function releaseTailOwned(fn: FuncBuilder, node: Node | undefined) {
@@ -1766,7 +1802,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileNext(node: NodeMap['next'], fn: FuncBuilder): Type {
 		const val = node.children?.[0];
-		releaseOwned(fn, val);
+		if (!fn.fusion || !fn.loop) releaseOwned(fn, val);
 		if (fn.fusion) {
 			if (!val) return BaseTypes.Void;
 			emitOne(val, fn);
@@ -2237,6 +2273,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				return compileNext(node, fn);
 			case 'break': {
 				if (!fn.fusion) throw new Error('`break` outside pipe stage');
+				if (fn.loop?.targetDepth === fn.fusion.targetDepth) emitOwnedFrees(fn, fn.loop.ownedBase);
 				fn.body.push(OP_BR);
 				uleb128(fn.blockDepth - fn.fusion.targetDepth, fn.body);
 				return BaseTypes.Void;
@@ -3145,9 +3182,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_I32_LOAD);
 			uleb128(2, fn.body);
 			uleb128(0, fn.body);
-			const idx = importHost('out_buffer', [I32, I32], []);
-			fn.body.push(OP_CALL);
-			uleb128(idx, fn.body);
+			emitHostCall(fn, 'out_buffer', [I32, I32], []);
 			if (ownableExpr(args, fn)) {
 				emitLoadLocal(buf, fn);
 				emitFixedCall(fn, freeBuilderIdx);
@@ -3631,9 +3666,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitConst(8, fn);
 		fn.body.push(OP_I32_ADD);
 		emitConst(32, fn);
-		const idx = importHost('ftoa', [F64, I32, I32], [I32]);
-		fn.body.push(OP_CALL);
-		uleb128(idx, fn.body);
+		emitHostCall(fn, 'ftoa', [F64, I32, I32], [I32]);
 		const len = allocLocal(fn, I32);
 		emitStoreLocal(len, fn);
 		emitLoadLocal(buf, fn);
@@ -4586,9 +4619,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (sfn && sfn.flags & Flags.External) {
 			if (args) compileCallArgs(args, sfn, fn);
 			const sig = fnSignature(sfn);
-			const idx = importHost(sfn.name ?? '', sig.params, sig.results);
-			fn.body.push(OP_CALL);
-			uleb128(idx, fn.body);
+			emitHostCall(fn, sfn.name ?? '', sig.params, sig.results);
 			return abiReturnType(sfn) ?? BaseTypes.Void;
 		}
 		if (sfn && sfn.flags & Flags.Intrinsic)
@@ -4617,9 +4648,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (calleeSym.kind === 'function' && !!(calleeSym.flags & Flags.External)) {
 			if (args) compileCallArgs(args, calleeSym, fn);
 			const sig = fnSignature(calleeSym);
-			const idx = importHost(calleeSym.name ?? '', sig.params, sig.results);
-			fn.body.push(OP_CALL);
-			uleb128(idx, fn.body);
+			emitHostCall(fn, calleeSym.name ?? '', sig.params, sig.results);
 			return abiReturnType(calleeSym) ?? BaseTypes.Void;
 		}
 		return compileDirectCall(calleeSym, args, fn);
@@ -4644,9 +4673,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		if (arm.flags & Flags.External && arm.name) {
 			const sig = fnSignature(arm);
-			const idx = importHost(arm.name, sig.params, sig.results);
-			fn.body.push(OP_CALL);
-			uleb128(idx, fn.body);
+			emitHostCall(fn, arm.name, sig.params, sig.results);
 			return;
 		}
 		throw new Error(
@@ -5398,7 +5425,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					fn.fusion = cur;
 				}
 			},
-			targetDepth: savedFusion?.targetDepth ?? fn.blockDepth,
+			targetDepth: savedFusion?.targetDepth ?? fn.loop?.targetDepth ?? fn.blockDepth,
 		};
 		for (const stmt of stmts) {
 			if (stmt.kind === ',') {
@@ -5575,6 +5602,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): void {
 		if (!isHeapType(argType)) return;
 		if (ownedInFlag) {
+			releaseOwned(fn, argNode);
 			(fn.owned ??= []).push({
 				sym: p.symbol,
 				localIdx,
@@ -5656,7 +5684,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				fn.fusion = cur;
 				return rt;
 			},
-			targetDepth: savedFusion?.targetDepth ?? fn.blockDepth,
+			targetDepth: savedFusion?.targetDepth ?? fn.loop?.targetDepth ?? fn.blockDepth,
 		};
 	}
 
@@ -5807,9 +5835,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		uleb128(counter, fn.body);
 		// Values owned by one iteration (stage-body locals, arg temps) die
 		// with it — free them per iteration, not at frame exit, so loops
-		// run flat. A `break` skips at most the breaking iteration's frees.
+		// run flat.
 		const ownedBase = fn.owned?.length ?? 0;
+		const outerLoop = fn.loop;
+		fn.loop = { targetDepth, ownedBase };
 		driveStages(stages, BaseTypes.Int32, fn);
+		fn.loop = outerLoop;
 		if (fn.owned && fn.owned.length > ownedBase) {
 			emitOwnedFrees(fn, ownedBase);
 			fn.owned.length = ownedBase;
@@ -6266,6 +6297,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return fields;
 	}
 
+	function prepareStageArguments(params: GbcSymbol[], inputType: Type, fn: FuncBuilder) {
+		if (params.length === 1 && params[0]?.ownership === 'own') releaseLoopBuffer(fn, inputType);
+		if (params.length > 1 && inputType.kind === 'type' && inputType.family === 'data')
+			spreadDataToStack(inputType, params, fn);
+	}
+
 	function driveDirectCallStage(
 		sym: GbcSymbol,
 		builderIdx: number,
@@ -6274,13 +6311,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 	): Type {
 		const fnSym = functionTypeOf(sym);
-		const callParams = fnSym?.parameters ?? [];
-		if (
-			callParams.length > 1 &&
-			inputType.kind === 'type' &&
-			inputType.family === 'data'
-		)
-			spreadDataToStack(inputType, callParams, fn);
+		prepareStageArguments(fnSym?.parameters ?? [], inputType, fn);
 		emitFixedCall(fn, builderIdx);
 		const retType = (fnSym ? abiReturnType(fnSym) : undefined) ?? BaseTypes.Unknown;
 		return driveStages(rest, retType, fn);
@@ -6310,9 +6341,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		)
 			spreadDataToStack(inputType, params, fn);
 		const sig = fnSignature(sym);
-		const idx = importHost(sym.name ?? '', sig.params, sig.results);
-		fn.body.push(OP_CALL);
-		uleb128(idx, fn.body);
+		emitHostCall(fn, sym.name ?? '', sig.params, sig.results);
 		return driveStages(rest, abiReturnType(sym) ?? BaseTypes.Void, fn);
 	}
 
@@ -6475,17 +6504,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (!arm) return undefined;
 		if (arm.flags & Flags.Intrinsic)
 			return driveIntrinsicStage(stage, arm, inputType, rest, fn);
+		prepareStageArguments(arm.parameters ?? [], inputType, fn);
 		const tmpl = fnTemplates.get(arm);
 		if (tmpl) {
-			if (argTypes.length > 1)
-				spreadDataToStack(inputType, arm.parameters ?? [], fn);
 			const idx = getOrCreateSpec(tmpl, argTypes);
 			emitFixedCall(fn, idx);
 			const r = specReturn.get(idx) ?? armReturnOrVoid(abiReturnType(arm));
 			return driveStages(rest, r, fn);
 		}
-		if (argTypes.length > 1)
-			spreadDataToStack(inputType, arm.parameters ?? [], fn);
 		emitArmCall(arm, sym.name, fn);
 		return driveStages(rest, armReturnOrVoid(abiReturnType(arm)), fn);
 	}
@@ -6847,9 +6873,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (field.symbol.kind !== 'function')
 			throw new Error(`Pipe stage member "${fname}" is not a function`);
 		const sig = fnSignature(field.symbol);
-		const idx = importHost(fname, sig.params, sig.results);
-		fn.body.push(OP_CALL);
-		uleb128(idx, fn.body);
+		emitHostCall(fn, fname, sig.params, sig.results);
 		return abiReturnType(field.symbol) ?? BaseTypes.Void;
 	}
 
@@ -6949,7 +6973,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (ownedInSlot) {
 			// Ownership moves into the callee — a bare re-pass releases
 			// this frame's entry; fresh values need no caller temp.
-			if (a.kind === 'ident') releaseOwned(fn, a);
+			releaseOwned(fn, a);
 			return;
 		}
 		const heap = isHeapType(at) && ownableExpr(a, fn);
@@ -7437,7 +7461,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (node.kind === 'call' && tryTailCall(node, fn)) return true;
 		if (node.kind === '>>' && tryTailPipe(node, fn)) return true;
 		releaseTailOwned(fn, node);
-		const t = compileExpr(node, fn);
+		return compileTailValue(node, rt, fn);
+	}
+
+	function compileTailValue(node: Node, rt: Type, fn: FuncBuilder) {
+		const t = hasRuntimeValue(rt) ? compileValueExpr(node, fn) : compileExpr(node, fn);
 		if (!hasRuntimeValue(rt)) {
 			if (hasRuntimeValue(t)) {
 				fn.body.push(OP_DROP);
@@ -7854,29 +7882,24 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	function compileBodies(
-		fns: { builder: FuncBuilder; fnNode: NodeMap['fn'] }[],
-	) {
-		for (const { builder, fnNode } of fns) {
-			const obj = spliceByBuilder.get(builder);
-			if (obj) {
-				spliceObject(builder, obj);
-				continue;
-			}
-			if (fnNode.objectBacked)
-				throw new Error(
-					`gbm: missing object for "${builder.name ?? fnNode.symbol.name ?? ''}"`,
-				);
-			const before = internCalls;
-			compileFnBody(builder, fnNode);
-			if (builder.relocs && !builder.relocTainted) {
-				const dataRelocs = builder.relocs.filter(
-					r => r.kind === 'data',
-				).length;
-				if (internCalls - before > dataRelocs) builder.relocTainted = true;
-			}
+	function compileBody(builder: FuncBuilder, fnNode: NodeMap['fn']) {
+		const obj = spliceByBuilder.get(builder);
+		if (obj) {
+			spliceObject(builder, obj);
+			return;
 		}
-		if (objectSink) collectLibraryObjects(objectSink);
+		if (fnNode.objectBacked)
+			throw new Error(
+				`gbm: missing object for "${builder.name ?? fnNode.symbol.name ?? ''}"`,
+			);
+		const before = internCalls;
+		compileFnBody(builder, fnNode);
+		if (builder.relocs && !builder.relocTainted) {
+			const dataRelocs = builder.relocs.filter(
+				r => r.kind === 'data',
+			).length;
+			if (internCalls - before > dataRelocs) builder.relocTainted = true;
+		}
 	}
 
 	function compileRuntimeInits(mainBuilder: FuncBuilder) {
@@ -7927,7 +7950,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function resolveCallFixups(baseFuncIdx: number) {
 		for (const b of funcBuilders) {
 			for (const fix of b.callFixups) {
-				const funcIdx = baseFuncIdx + fix.builderIdx;
+				const funcIdx = (fix.host ? 0 : baseFuncIdx) + fix.builderIdx;
 				const enc: number[] = [];
 				uleb128(funcIdx, enc);
 				while (enc.length < fix.size) {
@@ -7964,8 +7987,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const idx = pending.pop();
 			if (idx === undefined || reachable.has(idx)) continue;
 			reachable.add(idx);
-			for (const fix of funcBuilders[idx]?.callFixups ?? [])
-				pending.push(fix.builderIdx);
+			const builder = funcBuilders[idx];
+			if (builder?.deferred) compileBody(builder, builder.deferred);
+			for (const fix of builder?.callFixups ?? [])
+				if (!fix.host) pending.push(fix.builderIdx);
 		}
 		const remap = new Map<number, number>();
 		const kept = funcBuilders.filter((_, oldIdx) => {
@@ -7975,6 +8000,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		});
 		for (const builder of kept)
 			for (const fix of builder.callFixups) {
+				if (fix.host) {
+					const { field, params, results } = fix.host;
+					fix.builderIdx = importHost(field, params, results);
+					continue;
+				}
 				const idx = remap.get(fix.builderIdx);
 				if (idx === undefined)
 					throw new Error('reachable function calls an unreachable function');
@@ -7991,7 +8021,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return remappedMain;
 	}
 
-	compileBodies(declareTopLevel());
+	for (const { builder, fnNode } of declareTopLevel()) {
+		if (objectSink) compileBody(builder, fnNode);
+		else builder.deferred = fnNode;
+	}
+	if (objectSink) collectLibraryObjects(objectSink);
 
 	// Phase 4: compile main
 	const mainBuilder: FuncBuilder = {

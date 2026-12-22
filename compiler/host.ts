@@ -85,15 +85,73 @@ class ExitSignal {
 	constructor(readonly code: number) {}
 }
 
-function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) => void) {
+export interface ByteStreams {
+	stdin?(bytes: Uint8Array): number;
+	stdout?(bytes: Uint8Array): number;
+	stderr?(bytes: Uint8Array): number;
+}
+
+const unsupported = -1;
+const invalidRange = -2;
+const ioError = -3;
+
+function writeBytes(write: (bytes: Uint8Array) => number, bytes: Uint8Array): number {
+	let offset = 0;
+	try {
+		while (offset < bytes.length) {
+			const count = write(bytes.subarray(offset));
+			if (!Number.isInteger(count) || count <= 0 || count > bytes.length - offset) return ioError;
+			offset += count;
+		}
+		return offset;
+	} catch {
+		return ioError;
+	}
+}
+
+function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) => void, streams: ByteStreams = {}) {
+	function transfer(name: keyof ByteStreams, pointer: number, data = pointer + 8): number {
+		const memory = bound.memory?.buffer;
+		if (!memory || pointer < 0 || pointer % 4 || data < pointer + 8 || data > memory.byteLength)
+			return invalidRange;
+		const header = new DataView(memory, pointer, 8);
+		const length = header.getUint32(0, true);
+		const capacity = header.getUint32(4, true);
+		if (length > capacity || capacity > memory.byteLength - data || capacity > 0x7fffffff)
+			return invalidRange;
+		const read = name === 'stdin';
+		const size = read ? capacity : length;
+		if (!size) return 0;
+		const provider = streams[name];
+		if (!provider) return unsupported;
+		try {
+			const view = new Uint8Array(memory, data, size);
+			if (!read) return writeBytes(provider, view.slice());
+			const bytes = new Uint8Array(size);
+			const count = provider(bytes);
+			if (!Number.isInteger(count) || count < 0 || count > size || memory !== bound.memory?.buffer)
+				return ioError;
+			view.set(bytes.subarray(0, count));
+			header.setUint32(0, count, true);
+			return count;
+		} catch {
+			return ioError;
+		}
+	}
+
 	return {
+		stdinHost: (pointer: number, data?: number) => transfer('stdin', pointer, data),
+		stdoutHost: (pointer: number, data?: number) => transfer('stdout', pointer, data),
+		stderrHost: (pointer: number, data?: number) => transfer('stderr', pointer, data),
 		monotonicMilliseconds() {
 			return performance.now();
 		},
 		out_buffer(ptr: number, len: number) {
 			if (!bound.memory) throw new Error('memory not bound');
 			const buf = new Uint8Array(bound.memory.buffer);
-			write(new TextDecoder().decode(buf.subarray(ptr, ptr + len)));
+			if (ptr < 0 || len < 0 || len > buf.length - ptr) throw new RangeError('Invalid output range');
+			if (streams.stdout) writeBytes(streams.stdout, buf.slice(ptr, ptr + len));
+			else write(new TextDecoder().decode(buf.subarray(ptr, ptr + len)));
 		},
 		exitHost(code: number) {
 			throw new ExitSignal(code | 0);
@@ -125,10 +183,11 @@ export function validateWasmProgram(bytes: Uint8Array): void {
 export function instantiateWasm(
 	bytes: Uint8Array,
 	write: (chunk: string) => void = () => {},
+	streams?: ByteStreams,
 ): WasmInstance {
 	const bound: { memory?: WasmMemory } = {};
 	const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
-		env: hostEnvironment(bound, write),
+		env: hostEnvironment(bound, write, streams),
 	});
 	const memory = instance.exports.memory;
 	bound.memory = memory;
@@ -137,9 +196,10 @@ export function instantiateWasm(
 
 export function runWasm(
 	bytes: Uint8Array,
-	write: (chunk: string) => void,
+	write: (chunk: string) => void = () => {},
+	streams?: ByteStreams,
 ): RunResult {
-	const instance = instantiateWasm(bytes, write);
+	const instance = instantiateWasm(bytes, write, streams);
 	const memory = instance.exports.memory;
 	if (!instance.exports.main)
 		throw new Error(

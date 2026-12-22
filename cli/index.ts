@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, mkdirSync, statSync } from 'fs';
+import { readSync, writeSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { basename, extname, join, resolve } from 'path';
 
@@ -42,9 +42,11 @@ function runCommand(files: string[], debug = false): number {
 			bytes = out.bytes;
 		}
 		try {
-			const result = runWasm(bytes, chunk =>
-				process.stdout.write(chunk),
-			);
+			const result = runWasm(bytes, undefined, {
+				stdin: buffer => readSync(0, buffer, 0, buffer.length, null),
+				stdout: buffer => writeSync(1, buffer),
+				stderr: buffer => writeSync(2, buffer),
+			});
 			if (result.exitCode !== 0) return result.exitCode;
 		} catch (e) {
 			console.error(`${srcFile}: ${e instanceof Error ? e.message : e}`);

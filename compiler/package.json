@@ -1,6 +1,6 @@
 {
 	"name": "@cxl/gbc.compiler",
-	"version": "0.0.1",
+	"version": "0.1.0",
 	"bugs": "https://github.com/giancarlo/gbc/issues",
 	"license": "GPL-3.0",
 	"type": "module",

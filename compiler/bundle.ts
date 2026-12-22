@@ -126,6 +126,7 @@ function graphOfModule(
 			info.symbol &&
 			info.name &&
 			(!resolvedType || (info.family !== 'buffer' && info.family !== 'vector')) &&
+			!(info.kind === 'type' && !resolvedType && info.name === 'Buffer') &&
 			isExternalName(info.name)
 		)
 			return {

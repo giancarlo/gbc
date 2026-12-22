@@ -42,6 +42,7 @@ export {
 	runWasm,
 } from './host.js';
 export type {
+	ByteStreams,
 	TypedBufferViewConstructor,
 	WasmExportFunction,
 	WasmExports,
