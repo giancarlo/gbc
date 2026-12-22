@@ -1,3 +1,4 @@
+import { conversionCases } from './test-conversions.js';
 import { highlight as createHighlight } from './highlight.js';
 import { spec } from './test-api.js';
 import type { SpecApi as TestApi } from './test-api.js';
@@ -998,7 +999,11 @@ main {
 		const unchanged = snapshotGraph(compile.ast);
 		a.equal(compileLlvm(compile.ast), compile.ir);
 		a.equalValues(unchanged(), []);
-		a.equal(program.compileFile('/main.gb', { target: 'llvm' }).ir, compile.ir);
+		const file = program.compileFile('/main.gb', { target: 'llvm' });
+		const { checked } = compile.ast;
+		a.assert(checked?.entry);
+		const entry = { ...checked.entry, sourcePaths: new Map([[source, 'main.gb']]) };
+		a.equal(file.ir, compileLlvm({ ...compile.ast, checked: { ...checked, entry } }));
 	});
 	s.test('LLVM specialization retries are deterministic after a source-spanned failure', (a: TestApi) => {
 		const definitions = 'twice = <T>(n: T): T { n + n }; wrap = <T>(n: T): T { result = twice(n); twice(result) };';
@@ -1798,7 +1803,60 @@ export probe = (value: ${from}) {
 		}
 	});
 
+	s.test('direct Wasm checked conversion dispatch restores the live heap at each marker', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const { expected, sys } = conversionCases(debug);
+			const { bytes, errors } = Program({ debug, sys }).compileFile('/main.gb');
+			a.equalValues(errors, []);
+			a.assert(bytes);
+			let output = '';
+			const { exports: { memory, main, __alloc } } = instantiateWasm(withAllocationProbe(bytes), chunk => {
+				if (/^[ABC]$/.test(chunk)) counters.set(['ABC'.indexOf(chunk), 0, 0]);
+				else if (chunk === '!') {
+					const attempts = counters[1] ?? 0;
+					a.equal(counters[2], attempts - (counters[0] ? 1 : 0));
+					a.equalValues(words.slice(0, 8), low);
+					a.equal(words[live / 4], 123456);
+					output += '!' + attempts;
+				} else output += chunk;
+			});
+			a.assert(typeof main === 'function' && typeof __alloc === 'function');
+			const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+			const words = new Uint32Array(memory.buffer);
+			const live = Number(__alloc(16));
+			counters[3] = live;
+			words[live / 4] = 123456;
+			const low = words.slice(0, 8);
+			main();
+			a.equal(output, expected);
+		}
+	});
+
+	s.test('inlined dispatch distinguishes a local alias from a fresh String with the same tag', (a: TestApi) => {
+		const source = `make = (n: String): own String { 'item\${n}' };
+choose = (n: Int32): own String | Int32 {
+	text = make('1'); next n > 0 ? n : (n < 0 ? text : make('2'))
+};
+export consume = (n: Int32) { choose(n) >> String { $ } | Int32 { 'scalar' } >> out };`;
+		const { bytes, errors } = Program({ sys: { readFile: () => source, readBytes: () => new Uint8Array() } }).compileFile('/alias.gb');
+		a.equalValues(errors, []);
+		a.assert(bytes);
+		const output: string[] = [];
+		const { exports: { memory, consume, __alloc } } = instantiateWasm(withAllocationProbe(bytes), chunk => output.push(chunk));
+		a.assert(typeof consume === 'function' && typeof __alloc === 'function');
+		const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+		counters[3] = Number(__alloc(16));
+		for (const [n, expected, count] of [[-1, 'item1', 1], [0, 'item2', 2], [1, 'scalar', 1]] as const) {
+			counters.set([0, 0, 0]);
+			consume(n);
+			a.equalValues(output.splice(0), [expected]);
+			a.equal(counters[1], count);
+			a.equal(counters[2], count);
+		}
+	});
+
 	s.test('direct dispatch releases only consumed conversion errors, once', (a: TestApi) => {
+		const producers = ['implicit', 'local', 'forwardLocal', 'intermediate', 'conditional', 'mixed'];
 		const source = `convert = (value: Float64): own Int8 | NumericOverflow | OutOfMemory { Int8(value) };
 wrapped = (v: Float64): own Int8 | NumericOverflow | OutOfMemory { r = convert(v); next r };
 export consume = (v: Float64) {
@@ -1810,6 +1868,34 @@ export repeat = (v: Float64) {
 		convert(v) >> Int8 { 'ok' >> out } | NumericOverflow { $.operation >> out } | OutOfMemory { 'oom' >> out }
 	}
 };
+implicit = (v: Float64): Int8 | NumericOverflow | OutOfMemory { Int8(v) };
+local = (v: Float64): Int8 | NumericOverflow | OutOfMemory { r = Int8(v); next r };
+mixed = (v: Float64): Int8 | NumericOverflow | OutOfMemory { v > 0.0 ? Int8(v) : Int8(0) };
+conditional = (v: Float64): Int8 | NumericOverflow | OutOfMemory {
+	v > 1.0 ? Int8(v) : Int8(v + 0.0)
+};
+export selectLocal = (flag: Bool, a: Float64, b: Float64): Int8 | NumericOverflow | OutOfMemory {
+	r = implicit(a); s = implicit(b); next flag ? r : s
+};
+export forwardLocal = (v: Float64): Int8 | NumericOverflow | OutOfMemory {
+	r = implicit(v); next r >> Int8 { $ } | NumericOverflow { $ } | OutOfMemory { $ }
+};
+export intermediate = (v: Float64): Int8 | NumericOverflow | OutOfMemory {
+	r = implicit(v);
+	p = r >> Int8 { $ } | NumericOverflow { $ } | OutOfMemory { $ };
+	next p
+};
+export consumeIntermediate = (v: Float64) {
+	intermediate(v) >> Int8 { 'ok' } | NumericOverflow { $.operation } | OutOfMemory { 'oom' } >> out
+};
+${producers.map(name => `export bound_${name} = (v: Float64): Int32 {
+	result = ${name}(v) >> Int8 { 1 } | NumericOverflow { 0 } | OutOfMemory { 2 };
+	(result == 1 ? '1' : '0') >> out; next result
+};`).join('\n')}
+export replace = (v: Float64): Int8 | NumericOverflow | OutOfMemory {
+	r = implicit(v); next r >> Int8 { $ } | NumericOverflow { Int8(0) } | OutOfMemory { $ }
+};
+export inspect = (r: NumericOverflow) { r.operation >> out };
 export forward = (value: Float64): Int8 | NumericOverflow | OutOfMemory {
 	convert(value) >> Int8 { $ } | NumericOverflow { $ } | OutOfMemory { $ }
 };`;
@@ -1821,18 +1907,22 @@ export forward = (value: Float64): Int8 | NumericOverflow | OutOfMemory {
 			a.assert(!compiled.errors.length, compiled.errors.map(e => e.message).join('; '));
 			a.assert(compiled.bytes);
 			const output: string[] = [];
-			const { exports: { memory, forward, consume, repeat, __alloc } } = instantiateWasm(
-				withAllocationProbe(compiled.bytes), value => output.push(value),
-			);
-			a.assert(typeof forward === 'function' && typeof __alloc === 'function');
+			const { exports } = instantiateWasm(withAllocationProbe(compiled.bytes), value => output.push(value));
+			const { memory, forward, inspect, consume, repeat, forwardLocal, intermediate, consumeIntermediate, replace, __alloc } = exports;
+			a.assert(typeof inspect === 'function' && typeof __alloc === 'function');
 			const counters = new Uint32Array(memory.buffer, probeOffset, 4);
 			counters[3] = Number(__alloc(16));
-			counters.set([0, 0, 0]);
-			forward(128);
 			const allocations = debug ? 2 : 1;
-			a.equal(counters[1], allocations);
-			a.equal(counters[2], 0);
-			for (const [run, count] of [[repeat, 3], [consume, 1]] as const) {
+			const live = [forward, forwardLocal, intermediate].map(run => {
+				a.assert(typeof run === 'function');
+				counters.set([0, 0, 0]);
+				const result = run(128);
+				a.equal(counters[1], allocations);
+				a.equal(counters[2], 0);
+				a.assert(Array.isArray(result) && typeof result[0] === 'number');
+				return result[0];
+			});
+			for (const [run, count] of [[repeat, 3], [consume, 1], [consumeIntermediate, 1]] as const) {
 				a.assert(typeof run === 'function');
 				counters.set([0, 0, 0]);
 				run(128);
@@ -1840,6 +1930,37 @@ export forward = (value: Float64): Int8 | NumericOverflow | OutOfMemory {
 				a.equal(counters[1], count * allocations);
 				a.equal(counters[2], count * allocations);
 			}
+			for (const name of producers) {
+				const run = exports['bound_' + name];
+				a.assert(typeof run === 'function');
+				for (const value of [128, 128, 1, 0]) {
+					counters.set([0, 0, 0]);
+					a.equal(run(value), value <= 1 ? 1 : 0);
+					a.equal(output.shift(), value <= 1 ? '1' : '0');
+					a.equal(counters[1], value <= 1 ? 0 : allocations);
+					a.equal(counters[2], counters[1]);
+				}
+			}
+			const { selectLocal } = exports;
+			a.assert(typeof selectLocal === 'function');
+			for (const flag of [0, 1]) {
+				counters.set([0, 0, 0]);
+				const result = selectLocal(flag, 128, 129);
+				a.equal(counters[1], 2 * allocations);
+				a.equal(counters[2], allocations);
+				a.assert(Array.isArray(result) && typeof result[0] === 'number');
+				live.push(result[0]);
+			}
+			a.assert(typeof replace === 'function');
+			counters.set([0, 0, 0]);
+			replace(128);
+			a.equal(counters[1], allocations);
+			a.equal(counters[2], allocations);
+			counters.set([0, 0, 0]);
+			for (const pointer of live) inspect(pointer);
+			a.equalValues(output, Array(live.length).fill('Int8 conversion'));
+			a.equal(counters[1], 0);
+			a.equal(counters[2], 0);
 		}
 	});
 

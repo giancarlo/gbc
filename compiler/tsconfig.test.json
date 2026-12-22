@@ -1,6 +1,6 @@
 {
 	"extends": "./tsconfig.json",
-	"files": ["test.ts", "test-api.ts", "test-benchmark.ts", "test-lifecycle.ts"],
+	"files": ["test.ts", "test-conversions.ts", "test-api.ts", "test-benchmark.ts", "test-lifecycle.ts"],
 	"references": [
 		{
 			"path": "."

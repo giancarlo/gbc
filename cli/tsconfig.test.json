@@ -4,6 +4,7 @@
 		"test.ts"
 	],
 	"references": [
+		{ "path": "../compiler/tsconfig.test.json" },
 		{
 			"path": "."
 		}

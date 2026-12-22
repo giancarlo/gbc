@@ -1758,18 +1758,38 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		visiting.delete(t);
 	}
 
-	function emitUnionFree(u: Type, localIdx: number, tagIdx: number, fn: FuncBuilder) {
+	type DispatchAliases = NonNullable<FuncBuilder['owned']>;
+
+	function loadPayload(local: number, type: Type, fn: FuncBuilder) {
+		emitLoadLocal(local, fn);
+		if (isUnionType(type) && unionPayloadWasm(type) === I64)
+			fn.body.push(OP_I32_WRAP_I64);
+	}
+
+	function matchAlias(type: Type, value: number, tag: number, alias: DispatchAliases[number], fn: FuncBuilder) {
+		loadPayload(value, type, fn);
+		loadPayload(alias.localIdx, alias.type ?? BaseTypes.Int32, fn);
+		fn.body.push(OP_I32_EQ);
+		if (alias.tagIdx !== undefined) {
+			emitLoadLocal(alias.tagIdx, fn);
+			emitLoadLocal(tag, fn);
+			fn.body.push(OP_I32_EQ, OP_I32_AND);
+		}
+	}
+
+	function emitUnionFree(u: Type, localIdx: number, tagIdx: number, fn: FuncBuilder, aliases?: DispatchAliases) {
 		if (u.kind !== 'type' || u.family !== 'union') return;
-		const wide = unionPayloadWasm(u) === I64;
-		const loadPay = () => {
-			emitLoadLocal(localIdx, fn);
-			if (wide) fn.body.push(OP_I32_WRAP_I64);
-		};
+		const loadPay = () => loadPayload(localIdx, u, fn);
 		for (const m of u.members) {
 			if (!isHeapType(m)) continue;
 			emitLoadLocal(tagIdx, fn);
 			emitTagConst(memberTag(m), memberKey(m), fn);
 			fn.body.push(OP_I32_EQ);
+			for (const alias of aliases ?? []) {
+				if (alias.tagIdx === undefined && alias.type && memberKey(alias.type) !== memberKey(m)) continue;
+				matchAlias(u, localIdx, tagIdx, alias, fn);
+				fn.body.push(OP_I32_EQZ, OP_I32_AND);
+			}
 			fn.body.push(OP_IF, 0x40);
 			emitDataMemberFrees(loadPay, m, fn);
 			loadPay();
@@ -5334,6 +5354,26 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return drivePipeValue(source, stages, originalUnion, originalSource, fn);
 	}
 
+	function dispatchAliases(source: Node, fn: FuncBuilder): DispatchAliases {
+		const aliases: DispatchAliases = [];
+		function visit(node: Node) {
+			if (node.kind === '?') {
+				visit(node.children[1]);
+				if (node.children[2]) visit(node.children[2]);
+			} else if (node.kind === 'ident') {
+				const owner = fn.owned?.findLast(o => o.sym === node.symbol);
+				if (owner) {
+					if (!aliases.includes(owner)) aliases.push(owner);
+				} else {
+					const def = node.symbol.definition;
+					if (def?.kind === 'def') visit(def.value);
+				}
+			} else if (node.kind === '>>' && node.children[0]) visit(node.children[0]);
+		}
+		visit(source);
+		return aliases;
+	}
+
 	function drivePipeValue(
 		source: Node,
 		stages: Node[],
@@ -5375,7 +5415,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const ownedUnion =
 			isUnionType(passType) &&
 			!(source.kind === 'ident' && fn.owned?.some(o => o.sym === source.symbol)) &&
-			ownableExpr(originalSource, fn);
+			ownableExpr(originalSource, fn)
+				? dispatchAliases(source, fn) : undefined;
 		const result = driveStages(stages, passType, fn, ownedUnion);
 		if (srcTmp !== undefined && scalarOrVoidReturn(result)) {
 			const idx = srcTmp;
@@ -6565,7 +6606,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		stages: Node[],
 		inputType: Type,
 		fn: FuncBuilder,
-		ownedUnion = false,
+		ownedUnion?: DispatchAliases,
 	): Type {
 		if (stages.length === 0) return driveStagesEmpty(inputType, fn);
 		if (inputType.kind === 'type' && inputType.family === 'void')
@@ -6711,7 +6752,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		afterStages: Node[],
 		inputType: Type,
 		fn: FuncBuilder,
-		ownedUnion: boolean,
+		ownedUnion: DispatchAliases | undefined,
 	): Type {
 		const valueMode = !!fn.pipeValue;
 		const isUnion = isUnionType(inputType);
@@ -6736,7 +6777,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			: afterStages.length === 0 && hasRuntimeValue(fn.returnType);
 		const savedDispatchFusion = fn.fusion;
 		const finishDispatch = trackDispatchConsumption(
-			fn, ownedUnion, valueReturn ? resultType : undefined,
+			fn, !!ownedUnion, valueReturn ? resultType : undefined,
 		);
 		let resultLocal = -1;
 		let resultTagLocal = -1;
@@ -6785,7 +6826,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.blockDepth--;
 		}
 		if (finishDispatch?.())
-			emitUnionFree(inputType, valueLocal, tagLocal, fn);
+			emitUnionFree(inputType, valueLocal, tagLocal, fn, ownedUnion);
 		if (valueReturn) {
 			fn.fusion = savedDispatchFusion;
 			fn.body.push(OP_LOCAL_GET);
@@ -7438,10 +7479,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.owned = mergeOwnedTail({ exits: exits1, after: after1 }, { exits: exits2, after: fn.owned });
 		fn.body.push(OP_END);
 		fn.blockDepth--;
-		fn.body.push(OP_LOCAL_GET);
-		uleb128(payloadLocal, fn.body);
-		fn.body.push(OP_LOCAL_GET);
-		uleb128(tagLocal, fn.body);
+		emitUnionReturn(rt, payloadLocal, tagLocal, fn);
 		return exits1 && exits2;
 	}
 
@@ -7464,6 +7502,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return compileTailValue(node, rt, fn);
 	}
 
+	function emitUnionReturn(type: Type, value: number, tag: number, fn: FuncBuilder) {
+		for (const owner of fn.owned ?? []) {
+			if (owner.tagIdx === undefined) continue;
+			matchAlias(type, value, tag, owner, fn);
+			fn.body.push(OP_IF, 0x40);
+			emitConst(0, fn);
+			emitStoreLocal(owner.tagIdx, fn);
+			fn.body.push(OP_END);
+		}
+		emitLoadLocal(value, fn);
+		emitLoadLocal(tag, fn);
+	}
+
 	function compileTailValue(node: Node, rt: Type, fn: FuncBuilder) {
 		const t = hasRuntimeValue(rt) ? compileValueExpr(node, fn) : compileExpr(node, fn);
 		if (!hasRuntimeValue(rt)) {
@@ -7474,6 +7525,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		} else if (isUnionType(rt) && !isUnionType(t) && hasRuntimeValue(t)) {
 			coerceToUnion(t, rt, fn);
 		} else coerceIntWidth(t, rt, fn);
+		if (isUnionType(rt) && fn.owned?.some(o => o.tagIdx !== undefined)) {
+			const { value, tag } = allocDispatchResult(rt, fn);
+			emitStoreLocal(tag, fn);
+			emitStoreLocal(value, fn);
+			emitUnionReturn(rt, value, tag, fn);
+		}
 		return false;
 	}
 

@@ -1192,8 +1192,7 @@ export function Program(options?: ProgramOptions) {
 		const src = sys.readFile(path);
 		const { loader, moduleDefs, sourcePaths, displayPath, spliceInput } =
 			createModuleLoader(sys, dirName(path));
-		if ((fileOptions.target ?? 'wasm') === 'wasm')
-			sourcePaths.set(src, displayPath(path));
+		sourcePaths.set(src, displayPath(path));
 		return compileMode(src, fileOptions.testMode ?? false, {
 			target: fileOptions.target,
 			requireMain: fileOptions.target === 'llvm-wasm' || !!fileOptions.requireMain,

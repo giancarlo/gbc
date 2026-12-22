@@ -3,7 +3,7 @@ import { childNodes } from './node.js';
 import type { Node, NodeMap } from './node.js';
 import type { ExpressionContext, ThreadResolution } from './preparation.js';
 import type { SpecializationEnvironment } from './specialization.js';
-import { argumentNodes as argListFromCall, composes, dataItems, dispatchArms, itemValue, resolveArgNodes } from './semantic.js';
+import { argumentNodes as argListFromCall, composes, dataItems, dispatchArms, itemValue, numericConversion, resolveArgNodes } from './semantic.js';
 import { BaseTypes, BufferSymbol, Flags, StackIntrinsic, isCollection, isHeapType, isIntType } from './symbol-table.js';
 import type { OwnershipMode, ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
@@ -343,6 +343,8 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		)
 			return true;
 		const type = typeOf(callee.symbol, context.environment);
+		if (args && type.kind === 'type' && isIntType(type))
+			return !!numericConversion(type, args, expressionType(args, context))?.checked;
 		if (type.kind !== 'type' || type.family !== 'string') return false;
 		if (!args || args.kind === ',') return false;
 		return ctorAllocsFresh(expressionType(args, context), context);
@@ -438,6 +440,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			}
 			return ownableExpr(carrier, context);
 		}
+		if (node.kind === '>>') return conversionOrigin(node, undefined, context);
 		if (node.kind === 'call') return ownableCall(node, context);
 		return false;
 	}
@@ -455,20 +458,58 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		visit(root);
 	}
 
+	function returnedValue(fn: NodeMap['fn']): Node | undefined {
+		const stmts = fn.statements;
+		const last = stmts?.at(-1);
+		if (!last || stmts?.some((s, i) => s.kind === 'next' && i < stmts.length - 1)) return;
+		return last.kind === 'next' ? last.children?.[0] : last;
+	}
+
+	function forwardsConversion(node: NodeMap['>>'], context: ExpressionContext): boolean {
+		const stage = node.children[1];
+		const arms = stage && dispatchArms(stage);
+		return node.children.length === 2 && !!arms && arms.every(arm => {
+			const result = arm.kind === 'fn' && returnedValue(arm);
+			return !!result && (result.kind === '$' || isScalarValue(expressionType(result, context)));
+		});
+	}
+
+	function conversionOrigin(node: Node | undefined, owner: NodeMap['fn'] | undefined, context: ExpressionContext, seen = new Set<Node>()): boolean {
+		if (!node || seen.has(node)) return false;
+		seen.add(node);
+		if (node.kind === '?')
+			return [node.children[1], node.children[2]].every(branch =>
+				!!branch && (isScalarValue(expressionType(branch, context)) ||
+					conversionOrigin(branch, owner, context, new Set(seen))));
+		if (node.kind === 'ident') {
+			const def = node.symbol.definition;
+			return !!owner && def?.kind === 'def' && definitionOwners.get(def) === owner &&
+				conversionOrigin(def.value, owner, context, seen);
+		}
+		if (node.kind === '>>')
+			return forwardsConversion(node, context) && conversionOrigin(node.children[0], owner, context, seen);
+		if (node.kind !== 'call') return false;
+		const [callee, args] = node.children;
+		if (callee.kind === 'typeident')
+			return isIntType(typeOf(callee.symbol, context.environment)) && typeidentOwnable(callee, args, context);
+		if (callee.kind !== 'ident') return false;
+		const def = callee.symbol.definition;
+		const fn = def?.kind === 'def' ? def.value : def;
+		return fn?.kind === 'fn' && conversionOrigin(returnedValue(fn), fn, context, seen);
+	}
+
 	function fnReturnsOwned(fnNode: NodeMap['fn'], context: ExpressionContext): boolean {
-		const emissionOwnership = directEmissionOwnership(fnNode.symbol, context);
-		if (emissionOwnership) return emissionOwnership === 'own';
-		if (fnNode.symbol.returnOwnership)
-			return fnNode.symbol.returnOwnership === 'own';
+		const mode = directEmissionOwnership(fnNode.symbol, context) ?? fnNode.symbol.returnOwnership;
+		if (mode === 'own') return true;
+		if (mode === 'var') return false;
 		const memo = context.environment.returnsOwned.get(fnNode);
 		if (memo !== undefined) return memo;
-		context.environment.returnsOwned.set(fnNode, true);
-		const stmts = fnNode.statements ?? [];
-		let result = stmts.length > 0;
-		for (let i = 0; i < stmts.length - 1; i++)
-			if (stmts[i]?.kind === 'next') result = false;
-		const last = stmts[stmts.length - 1];
-		if (result && last) result = returnPathOwned(last, fnNode, context);
+		context.environment.returnsOwned.set(fnNode, mode !== 'borrow');
+		const last = returnedValue(fnNode);
+		const type = fnNode.symbol.returnType;
+		const result = mode === 'borrow'
+			? type?.kind === 'type' && type.family === 'union' && conversionOrigin(last, fnNode, context)
+			: !!last && returnPathOwned(last, fnNode, context);
 		context.environment.returnsOwned.set(fnNode, result);
 		return result;
 	}

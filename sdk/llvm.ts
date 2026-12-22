@@ -588,12 +588,12 @@ export function compileLlvm<Context extends LlvmAstContext>(
 				const negativeOne = register(`icmp eq ${ir} ${second}, -1`);
 				const overflow = register(`and i1 ${minimum}, ${negativeOne}`);
 				if (overflowError) return branch(overflow, () => errorRecord(overflowError, node,
-					fn.frame?.name ?? 'main', `${numeric.valueType.name} division`), success, node, checked);
+					logicalOrigin(node), `${numeric.valueType.name} division`), success, node, checked);
 				trapIf(overflow);
 				return success();
 			};
 			return zeroError
-				? branch(zero, () => errorRecord(zeroError, node, fn.frame?.name ?? 'main'), nonzero, node, checked)
+				? branch(zero, () => errorRecord(zeroError, node), nonzero, node, checked)
 				: nonzero();
 		}
 
