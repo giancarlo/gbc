@@ -1,1 +1,14 @@
-export external monotonicMilliseconds: (): Float64;
+external monotonicHost: (): Float64;
+external wallHost: (): Float64;
+
+reading = (ms: Float64): own Float64 | Unsupported | IoError {
+	ms >= 0.0 ? ms : ms == -1.0 ? Unsupported() : IoError()
+};
+
+export monotonicMilliseconds = (): own Float64 | Unsupported | IoError {
+	reading(monotonicHost())
+};
+
+export unixMilliseconds = (): own Float64 | Unsupported | IoError {
+	reading(wallHost())
+};

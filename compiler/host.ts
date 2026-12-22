@@ -115,6 +115,17 @@ function transferAll(transfer: (bytes: Uint8Array) => number, bytes: Uint8Array)
 	}
 }
 
+function readClock(clock: 'wall' | 'monotonic'): number {
+	try {
+		const source = clock === 'wall' ? globalThis.Date : typeof performance === 'undefined' ? undefined : performance;
+		if (typeof source?.now !== 'function') return unsupported;
+		const ms = source.now();
+		return Number.isFinite(ms) && ms >= 0 ? ms : ioError;
+	} catch {
+		return ioError;
+	}
+}
+
 function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) => void, streams: ByteStreams = {}) {
 	function transfer(name: keyof ByteStreams, pointer: number, data = pointer + 8): number {
 		const memory = bound.memory?.buffer;
@@ -149,9 +160,8 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 		stdinHost: (pointer: number, data?: number) => transfer('stdin', pointer, data),
 		stdoutHost: (pointer: number, data?: number) => transfer('stdout', pointer, data),
 		stderrHost: (pointer: number, data?: number) => transfer('stderr', pointer, data),
-		monotonicMilliseconds() {
-			return performance.now();
-		},
+		monotonicMilliseconds: () => readClock('monotonic'),
+		wallHost: () => readClock('wall'),
 		out_buffer(ptr: number, len: number) {
 			if (!bound.memory) throw new Error('memory not bound');
 			const buf = new Uint8Array(bound.memory.buffer);

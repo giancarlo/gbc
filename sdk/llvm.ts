@@ -259,6 +259,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 	root: Readonly<AstNodeMap<Context>['root']>,
 	output?: CheckedSymbol,
 	target: 'native' | 'wasm32' = 'native',
+	nativeOS?: 'linux' | 'darwin',
 ): string {
 	type Node = AstNode<Context>;
 	type Nodes = AstNodeMap<Context>;
@@ -1431,34 +1432,50 @@ ${members.join('\n')}
 			return emitBuiltin(bound, node, args, delayed);
 		}
 
-		function emitBuiltin(bound: CheckedCall<Node>, node: Node, args: readonly Value[], delayed?: Node): Value | undefined {
-			if (bound.stream) {
-				const buffer = args[0];
-				if (!buffer || buffer.heap?.family !== 'buffer' || buffer.heap.elem?.name !== 'Uint8')
-					return unsupported(node);
-				const data = payload(buffer.operand);
-				if (target === 'wasm32') {
-					const name = bound.stream;
-					runtime.add(`declare i32 @${name}(ptr, ptr) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
-					return value('i32', `call i32 @${name}(ptr ${header(buffer.operand)}, ptr ${data})`);
-				}
-				if (bound.stream === 'randomHost') {
-					runtime.add(nativeRandom);
-					return value('i32', `call i32 @gb.random(ptr ${data}, i32 ${length(buffer)})`);
-				}
-				flushOutput();
-				if (bound.stream === 'stdinHost') {
-					runtime.add('declare i64 @read(i32, ptr, i64)');
-					const size = register(`zext i32 ${length(buffer, true)} to i64`);
-					const read = register(`call i64 @read(i32 0, ptr ${data}, i64 ${size})`);
-					const count = register(`trunc i64 ${read} to i32`);
-					const valid = register(`icmp ule i64 ${read}, ${size}`);
-					branches(valid, () => instruction(`store i32 ${count}, ptr ${header(buffer.operand)}`), () => {});
-					return value('i32', `select i1 ${valid}, i32 ${count}, i32 -3`);
-				}
-				runtime.add(nativeWrite);
-				return value('i32', `call i32 @gb.write(i32 ${bound.stream === 'stdoutHost' ? 1 : 2}, ptr ${data}, i32 ${length(buffer)})`);
+		function emitClock(clock: NonNullable<CheckedCall<Node>['clock']>): Value {
+			const wall = clock === 'wallHost';
+			if (target === 'wasm32') {
+				const name = wall ? 'wallHost' : 'monotonicMilliseconds';
+				runtime.add(`declare double @${name}() "wasm-import-module"="env" "wasm-import-name"="${name}"`);
+				return value('double', `call double @${name}()`);
 			}
+			if (nativeOS !== 'linux' && nativeOS !== 'darwin')
+				return { type: 'double', operand: '-1.0' };
+			const id = wall ? 0 : nativeOS === 'darwin' ? 6 : 1;
+			runtime.add(nativeClock);
+			return value('double', `call double @gb.clock(i32 ${id})`);
+		}
+
+		function emitByteHost(stream: NonNullable<CheckedCall<Node>['stream']>, node: Node, buffer?: Value): Value {
+			if (!buffer || buffer.heap?.family !== 'buffer' || buffer.heap.elem?.name !== 'Uint8')
+				return unsupported(node);
+			const data = payload(buffer.operand);
+			if (target === 'wasm32') {
+				const name = stream;
+				runtime.add(`declare i32 @${name}(ptr, ptr) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
+				return value('i32', `call i32 @${name}(ptr ${header(buffer.operand)}, ptr ${data})`);
+			}
+			if (stream === 'randomHost') {
+				runtime.add(nativeRandom);
+				return value('i32', `call i32 @gb.random(ptr ${data}, i32 ${length(buffer)})`);
+			}
+			flushOutput();
+			if (stream === 'stdinHost') {
+				runtime.add('declare i64 @read(i32, ptr, i64)');
+				const size = register(`zext i32 ${length(buffer, true)} to i64`);
+				const read = register(`call i64 @read(i32 0, ptr ${data}, i64 ${size})`);
+				const count = register(`trunc i64 ${read} to i32`);
+				const valid = register(`icmp ule i64 ${read}, ${size}`);
+				branches(valid, () => instruction(`store i32 ${count}, ptr ${header(buffer.operand)}`), () => {});
+				return value('i32', `select i1 ${valid}, i32 ${count}, i32 -3`);
+			}
+			runtime.add(nativeWrite);
+			return value('i32', `call i32 @gb.write(i32 ${stream === 'stdoutHost' ? 1 : 2}, ptr ${data}, i32 ${length(buffer)})`);
+		}
+
+		function emitBuiltin(bound: CheckedCall<Node>, node: Node, args: readonly Value[], delayed?: Node): Value | undefined {
+			if (bound.clock) return emitClock(bound.clock);
+			if (bound.stream) return emitByteHost(bound.stream, node, args[0]);
 			if (bound.output) {
 				emitOutput(args[0] ?? unsupported(node), node);
 				return;
@@ -2286,6 +2303,32 @@ ${members.join('\n')}
 		: [];
 	return [...layout, ...heapPrelude, ...runtime, ...bodies, ''].join('\n');
 }
+const nativeClock = `declare i32 @clock_gettime(i32, ptr)
+define internal double @gb.clock(i32 %id) {
+entry:
+  %time = alloca { i64, i64 }, align 8
+  %status = call i32 @clock_gettime(i32 %id, ptr %time)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %read, label %failure
+read:
+  %sec = load i64, ptr %time
+  %fraction = getelementptr i64, ptr %time, i64 1
+  %ns = load i64, ptr %fraction
+  %epoch = icmp sge i64 %sec, 0
+  %range = icmp ult i64 %ns, 1000000000
+  %valid = and i1 %epoch, %range
+  br i1 %valid, label %convert, label %failure
+convert:
+  %seconds = sitofp i64 %sec to double
+  %nanos = sitofp i64 %ns to double
+  %whole = fmul double %seconds, 1000.0
+  %part = fdiv double %nanos, 1000000.0
+  %ms = fadd double %whole, %part
+  ret double %ms
+failure:
+  ret double -3.0
+}`;
+
 const nativeRandom = `declare extern_weak i32 @getentropy(ptr, i64)
 define internal i32 @gb.random(ptr %data, i32 %length) {
 entry:

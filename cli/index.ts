@@ -19,6 +19,7 @@ export interface Project {
 	files: string[];
 }
 
+const nativeOS = process.platform === 'darwin' || process.platform === 'linux' ? process.platform : undefined;
 const fileSys = {
 	readFile: (path: string) => readFileSync(path, 'utf8'),
 	readBytes: (path: string) => readFileSync(path),
@@ -75,7 +76,7 @@ function buildCommand(
 		const resolved = resolve(srcFile);
 		const out = Program({ debug, sys: fileSys }).compileFile(resolved, {
 			requireMain: target !== 'wasm',
-			target,
+			target, nativeOS,
 		});
 		if (out.errors.length || (target === 'wasm' ? !out.bytes : out.ir === undefined)) {
 			for (const e of out.errors) console.error(formatError(e));
@@ -137,7 +138,7 @@ function testCommand(files: string[], native: boolean): number {
 		// Tests run as debug builds: error values carry full call chains.
 		const out = Program({ debug: true, sys: fileSys }).compileFile(
 			resolve(srcFile),
-			{ testMode: true, target: native ? 'llvm' : 'wasm' },
+			{ testMode: true, nativeOS, target: native ? 'llvm' : 'wasm' },
 		);
 		if (out.errors.length || (native ? out.ir === undefined : !out.bytes)) {
 			for (const e of out.errors) console.error(formatError(e));

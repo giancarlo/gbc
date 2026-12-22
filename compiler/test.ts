@@ -131,6 +131,7 @@ function snapshotGraph(root: object): () => string[] {
 }
 
 declare const WebAssembly: {
+	Instance: new (module: unknown, imports: object) => { exports: { main(): void } };
 	Module: {
 		new (bytes: Uint8Array): unknown;
 		imports(module: unknown): { name: string }[];
@@ -5529,13 +5530,63 @@ export target = (): Int32 { 0 }`,
 		});
 	});
 
+	s.test('clock errors do not prevent retry or output', (a: TestApi) => {
+		const result = Program().compile(`main {
+			@time.monotonicMilliseconds() >> Float64 { 'M' >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out };
+			@time.unixMilliseconds() >> Float64 { 'W' >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out };
+			'!' >> out
+		}`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const output: string[] = [];
+		const { main } = instantiateWasm(result.bytes, chunk => output.push(chunk)).exports;
+		a.assert(main);
+		const original = Date.now;
+		const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+		try {
+			for (const now of [undefined, () => { throw Error(); }, () => NaN, () => Infinity, () => -1]) {
+				Object.defineProperty(globalThis, 'performance', { configurable: true, value: { now } });
+				Reflect.set(Date, 'now', now);
+				main();
+			}
+		} finally {
+			Date.now = original;
+			if (descriptor) Object.defineProperty(globalThis, 'performance', descriptor);
+			else Reflect.deleteProperty(globalThis, 'performance');
+		}
+		main();
+		a.equal(output.join(''), 'UU!EE!EE!EE!EE!MW!');
+	});
+
+	s.test('clock imports stay lazy and native clock IDs follow the target', (a: TestApi) => {
+		const source = `main { @time.monotonicMilliseconds() >> Float64 { 'ok' >> out } | Error { 'err' >> out } }`;
+		const direct = Program().compile(source);
+		a.assert(direct.bytes, direct.errors.map(e => e.message).join('; '));
+		const module = new WebAssembly.Module(direct.bytes);
+		a.equalValues(WebAssembly.Module.imports(module).map(i => i.name).sort(), ['monotonicMilliseconds', 'out_buffer']);
+		let reads = 0;
+		new WebAssembly.Instance(module, { env: { monotonicMilliseconds: () => ++reads, out_buffer() {} } }).exports.main();
+		a.equal(reads, 1);
+		const custom = `external monotonicHost: (): Float64; main { monotonicHost() >> out }`;
+		const user = Program().compile(custom);
+		a.assert(user.bytes);
+		a.ok(WebAssembly.Module.imports(new WebAssembly.Module(user.bytes)).some(i => i.name === 'monotonicHost'));
+		a.ok(Program().compile(custom, { target: 'llvm', nativeOS: 'linux' }).errors.length > 0);
+		for (const nativeOS of ['linux', 'darwin', undefined] as const) {
+			const result = Program().compile(source, { target: 'llvm', nativeOS });
+			a.assert(result.ir, result.errors.map(e => e.message).join('; '));
+			if (nativeOS) a.ok(result.ir.includes(`call double @gb.clock(i32 ${nativeOS === 'linux' ? 1 : 6})`));
+			else a.ok(!result.ir.includes('@clock_gettime'));
+		}
+	});
+
 	h('Time', ({ testBlock, compileError }) => {
 		testBlock({
 			p: '`monotonicMilliseconds` reads a clock that does not move backward.',
 			src: `#test {
-	start = @time.monotonicMilliseconds();
-	end = @time.monotonicMilliseconds();
-	ok(end >= start)
+	@time.monotonicMilliseconds() >> Float64 {
+		start = $;
+		@time.monotonicMilliseconds() >> Float64 { ok($ >= start) } | Error { ok(false) }
+	} | Error { ok(false) }
 }
 export target = (): Int32 { 0 }`,
 			out: [],

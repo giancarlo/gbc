@@ -139,6 +139,7 @@ export interface CheckedCall<Node> {
 	readonly intrinsic?: NonNullable<CheckedNumericCall['intrinsic']>;
 	readonly output?: true;
 	readonly exit?: true;
+	readonly clock?: 'monotonicHost' | 'wallHost';
 	readonly stream?: 'randomHost' | 'stdinHost' | 'stdoutHost' | 'stderrHost';
 }
 

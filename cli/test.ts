@@ -165,6 +165,52 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		a.equal(failures[0], '6 != 7');
 	});
 
+	s.test('reads Unix and monotonic milliseconds on native and Node Wasm', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-clocks-'));
+		try {
+			const path = join(directory, 'clocks.gb');
+			const native = join(directory, 'clocks');
+			const source = `main {
+				@time.unixMilliseconds() >> Float64 { $ >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out };
+				',' >> out;
+				@time.monotonicMilliseconds() >> Float64 { $ >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out };
+				',' >> out;
+				@time.monotonicMilliseconds() >> Float64 { $ >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out }
+			}`;
+			writeFileSync(path, source);
+			execFileSync(process.execPath, [executable, 'build', '--native', '--outdir', directory, path]);
+			for (const [command, ...args] of [[native], [process.execPath, executable, 'run', path]] as const) {
+				const before = Date.now();
+				const output = execFileSync(command, args, { encoding: 'utf8', timeout: 10000 });
+				const [unix = NaN, first = NaN, second = NaN] = output.split(',').map(Number);
+				a.ok(unix >= before && unix < Date.now() + 1, output);
+				a.ok(first >= 0 && second >= first && Number.isFinite(second), output);
+			}
+			const wasm = Program().compile(source, { target: 'llvm-wasm' });
+			a.assert(wasm.ir, wasm.errors.map(e => e.message).join('; '));
+			for (const name of ['wallHost', 'monotonicMilliseconds'])
+				a.ok(wasm.ir.includes(`declare double @${name}() "wasm-import-module"="env" "wasm-import-name"="${name}"`));
+			execFileSync('opt', ['-passes=verify', '-disable-output', '-'], { input: wasm.ir });
+			const missing = Program().compile(source, { target: 'llvm' });
+			a.assert(missing.ir);
+			buildNative(missing.ir, native);
+			a.equal(execFileSync(native).toString(), 'U,U,U');
+			const result = Program().compile(source, { target: 'llvm', nativeOS: 'linux' });
+			a.assert(result.ir);
+			buildNative(result.ir.replace('declare i32 @clock_gettime(i32, ptr)', `
+				define i32 @clock_gettime(i32 %id, ptr %dst) {
+					store i64 2, ptr %dst
+					%ns = getelementptr i64, ptr %dst, i64 1
+					store i64 500000, ptr %ns
+					%status = sub i32 %id, 1
+					ret i32 %status
+				}`), native);
+			a.equal(execFileSync(native).toString(), 'E,2000.5,2000.5');
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('random bytes are exact on native and Node Wasm and recover after native failure', async (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-random-'));
 		try {

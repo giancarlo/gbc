@@ -787,6 +787,7 @@ interface FuncBuilder {
 }
 
 export type CompileWasmOptions = ProgramInput & {
+	standardExternals?: ReadonlySet<GbcSymbol>;
 	testMode?: boolean;
 	debugBuild?: boolean;
 	hostExports?: NodeMap['def'][];
@@ -4668,7 +4669,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (calleeSym.kind === 'function' && !!(calleeSym.flags & Flags.External)) {
 			if (args) compileCallArgs(args, calleeSym, fn);
 			const sig = fnSignature(calleeSym);
-			emitHostCall(fn, calleeSym.name ?? '', sig.params, sig.results);
+			const field = calleeSym.name === 'monotonicHost' && options.standardExternals?.has(calleeSym)
+				? 'monotonicMilliseconds' : calleeSym.name;
+			emitHostCall(fn, field ?? '', sig.params, sig.results);
 			return abiReturnType(calleeSym) ?? BaseTypes.Void;
 		}
 		return compileDirectCall(calleeSym, args, fn);

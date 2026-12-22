@@ -732,9 +732,12 @@ export function prepareCheckedProgram(
 			const fnArguments = functionBindings(parameters, bound.arguments);
 			const result = preparation.functionResult(target, typeArguments, BaseTypes.Void);
 			const emitted = emissionTypes(result);
-			if (target.flags & Flags.External && options.standardExternals?.has(target) &&
-				isByteHost(target.name))
-				return { call: { ...bound, stream: target.name }, result: BaseTypes.Int32, emitted: [BaseTypes.Int32] };
+			if (options.standardExternals?.has(target)) {
+				if (target.name === 'monotonicHost' || target.name === 'wallHost')
+					return { call: { ...bound, clock: target.name }, result: BaseTypes.Float64, emitted: [BaseTypes.Float64] };
+				if (isByteHost(target.name))
+					return { call: { ...bound, stream: target.name }, result: BaseTypes.Int32, emitted: [BaseTypes.Int32] };
+			}
 			if (target.flags & Flags.Intrinsic)
 				return { call: { ...bound, intrinsic: target, inputs: argTypes }, result: result.type, emitted };
 			const node = templates.get(target) ?? (target.definition?.kind === 'fn' ? target.definition : undefined);

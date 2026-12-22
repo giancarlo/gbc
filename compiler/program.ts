@@ -115,6 +115,7 @@ const llvmTargets = { wasm: undefined, llvm: 'native', 'llvm-wasm': 'wasm32' } a
 
 export interface CompileOptions {
 	target?: keyof typeof llvmTargets;
+	nativeOS?: 'linux' | 'darwin';
 }
 
 export interface FormatResult {
@@ -300,10 +301,10 @@ export function buildStdlibBundle(
 				baseSymbols,
 				baseTypes,
 			);
-		for (const path of modulePaths) loadLibraryEntry(path);
 		const entry = loadLibraryEntry(entryPath);
-		Object.assign(baseSymbols, collectDefs(entry.module).symbols);
 		Object.assign(baseTypes, collectTypes(entry.module));
+		for (const path of modulePaths) loadLibraryEntry(path);
+		Object.assign(baseSymbols, collectDefs(entry.module).symbols);
 		loadLibraryEntry(testPath);
 		setTraceTypes(BaseTypes.Trace, baseTypes['Frame']?.type);
 		const objects: LibraryObject[] = [];
@@ -318,6 +319,7 @@ export function buildStdlibBundle(
 			},
 			sourcePaths,
 			objectSink: objects,
+			standardExternals: externals(loadedModules),
 		});
 		const base = dirName(entryPath);
 		const relative = (path: string) =>
@@ -852,6 +854,14 @@ function collectModuleNamespaces(
 	return namespaces;
 }
 
+function externals(modules: Iterable<Pick<Module, 'root'>>): Set<Symbol> {
+	const result = new Set<Symbol>();
+	for (const module of modules)
+		for (const child of module.root.children)
+			if (child.kind === 'external') result.add(child.symbol);
+	return result;
+}
+
 function initializeStdlib(bytes: Uint8Array): void {
 	const materialized = materializeModules(bytes);
 	const { entry, test: testEntry, modules } = materialized;
@@ -874,7 +884,7 @@ function initializeStdlib(bytes: Uint8Array): void {
 		...collectTypes(index),
 		...indexExports.types,
 	};
-	standardExternals = new Set(index.root.children.flatMap(child => child.kind === 'external' ? [child.symbol] : []));
+	standardExternals = externals(modules.values());
 	collectStdlibModules(modules, test);
 	setDivByZero(stdlibEntryTypes['DivByZero']?.type);
 	setDivByZeroType(stdlibEntryTypes['DivByZero']?.type);
@@ -1037,8 +1047,9 @@ export function Program(options?: ProgramOptions) {
 						[...(modeOptions.moduleDefs ?? []), ...(testMode ? testDefs : [])], stdlibDefs,
 						{ testMode, debug: debugBuild, hostExports, standardExternals, sourcePaths: modeOptions.sourcePaths },
 					);
-					ir = compileLlvm(parsed.root, undefined, llvmTarget);
+					ir = compileLlvm(parsed.root, undefined, llvmTarget, modeOptions.nativeOS);
 				} else bytes = compileWasm({
+					standardExternals,
 					prepared: prepareAst(parsed.root, testMode, modeOptions.moduleDefs),
 					testMode,
 					debugBuild,
@@ -1135,6 +1146,7 @@ export function Program(options?: ProgramOptions) {
 		const collectObjects = (prepared: ReturnType<typeof prepareAst>): void => {
 			compileWasm({
 				prepared,
+				standardExternals,
 				sourcePaths,
 				objectSink: objects,
 			});
@@ -1195,6 +1207,7 @@ export function Program(options?: ProgramOptions) {
 		sourcePaths.set(src, displayPath(path));
 		return compileMode(src, fileOptions.testMode ?? false, {
 			target: fileOptions.target,
+			nativeOS: fileOptions.nativeOS,
 			requireMain: fileOptions.target === 'llvm-wasm' || !!fileOptions.requireMain,
 			loader,
 			moduleDefs,
@@ -1205,6 +1218,7 @@ export function Program(options?: ProgramOptions) {
 
 	function compileAst(root: Node, testMode = false): Uint8Array {
 		return compileWasm({
+			standardExternals,
 			prepared: prepareAst(root, testMode),
 			testMode,
 			debugBuild: !!options?.debug,
