@@ -1449,6 +1449,10 @@ ${members.join('\n')}
 		function emitByteHost(stream: NonNullable<CheckedCall<Node>['stream']>, node: Node, buffer?: Value): Value {
 			if (!buffer || buffer.heap?.family !== 'buffer' || buffer.heap.elem?.name !== 'Uint8')
 				return unsupported(node);
+			if (target === 'native' && entry?.testMode && stream === 'stdoutHost') {
+				const empty = register(`icmp eq i32 ${length(buffer)}, 0`);
+				return value('i32', `select i1 ${empty}, i32 0, i32 -1`);
+			}
 			const data = payload(buffer.operand);
 			if (target === 'wasm32') {
 				const name = stream;

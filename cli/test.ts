@@ -670,6 +670,19 @@ export second = (): Int32 { 6 };`);
 			a.equal(nativeTests.status, wasmTests.status, nativeTests.stderr);
 			a.equal(nativeTests.stdout, wasmTests.stdout);
 			a.equal(nativeTests.stderr, wasmTests.stderr);
+			for (const assertion of ['', '; equal(1, 2)']) {
+				writeFileSync(path, `#test {
+	stdout(Buffer<Uint8>(0)) >> Int32 { equal($, 0) } | Error { ok(false) };
+	stdout(Buffer<Uint8>(1)) >> Int32 { ok(false) } | Unsupported { ok(true) }
+		| InvalidRange { ok(false) } | IoError { ok(false) }${assertion}
+}
+export target = (): Int32 { 5 }`);
+				for (const result of [run('test', path), run('test', '--native', path)]) {
+					a.equal(result.stderr, '');
+					a.equal(result.status, assertion ? 1 : 0);
+					a.equal(result.stdout, assertion ? `${path}: 1 != 2\n1 failed\n` : 'ok\n');
+				}
+			}
 			writeFileSync(path, '#test { equal(target(), 5) } export target = (): Int32 { 5 }');
 			a.equal(run('test', '--native', path).stdout, 'ok\n');
 			a.ok(!readdirSync(directory).some(name => name.startsWith('.gbc-native-')));
