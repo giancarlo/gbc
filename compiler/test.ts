@@ -720,6 +720,18 @@ main { divide(Int64(7), Uint32(2)) >> Int64 { $ } | Error { Int64(0) } >> out }`
 		a.equal(wideConversion.maximum, 2 ** 64);
 		a.equalValues(unchanged(), []);
 	});
+	s.test('anonymous division keeps the lexical function without a file', (a: TestApi) => {
+		const source = `divide = (a: Int32, b: Int32): Int32 | DivByZero | NumericOverflow { a / b };
+main { divide(1, 0) >> out }`;
+		for (const debug of [false, true]) {
+			const { bytes, errors } = Program({ debug }).compile(source);
+			a.equalValues(errors, []);
+			a.assert(bytes);
+			let output = '';
+			runWasm(bytes, value => output += value);
+			a.equal(output, 'DivByZero at divide:1');
+		}
+	});
 	s.test('LLVM checked conversions require an OutOfMemory arm', (a: TestApi) => {
 		const source = `convert = (value: Float64): Int8 | NumericOverflow | OutOfMemory { Int8(value) };
 main { convert(128.0) >> Int8 { $ } | Error { Int8(0) } >> out }`;
@@ -1804,8 +1816,8 @@ export probe = (value: ${from}) {
 	});
 
 	s.test('direct Wasm checked conversion dispatch restores the live heap at each marker', (a: TestApi) => {
-		for (const debug of [false, true]) {
-			const { expected, sys } = conversionCases(debug);
+		for (const debug of [false, true]) for (const imported of [true, false]) {
+			const { expected, sys } = conversionCases(debug, imported);
 			const { bytes, errors } = Program({ debug, sys }).compileFile('/main.gb');
 			a.equalValues(errors, []);
 			a.assert(bytes);

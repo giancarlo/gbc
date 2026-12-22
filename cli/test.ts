@@ -25,8 +25,8 @@ function conversionTest(a: TestApi, wasm: boolean) {
 	try {
 		const native = nativeToolchain(process.platform, process.arch);
 		const triple = `-mtriple=${wasm ? 'wasm32-unknown-unknown' : native.target}`;
-		for (const debug of [false, true]) {
-			const { expected, sys } = conversionCases(debug);
+		for (const debug of [false, true]) for (const imported of [true, false]) {
+			const { expected, sys } = conversionCases(debug, imported);
 			const { errors, ir } = Program({ debug, sys }).compileFile('/main.gb', { target: wasm ? 'llvm-wasm' : 'llvm' });
 			a.equal(errors.length, 0, errors[0]?.message);
 			a.assert(ir);
@@ -518,6 +518,7 @@ main {
 	outer('/x') >> out;
 	String(outer('/y')) >> out;
 	divide(1, 0) >> out;
+	divide(-2147483648, -1) >> out;
 	divide(-2147483648, -1) >> Int32 { String($) } | DivByZero { String($) } | NumericOverflow { $.operation } >> out
 }`);
 			for (const flags of [[], ['--debug']]) {
@@ -526,6 +527,9 @@ main {
 				a.equal(build.status, 0, build.stderr);
 				const result = spawnSync(native, { encoding: 'utf8', timeout: 10000 });
 				a.equal(wasm.status, 0, wasm.stderr);
+				const missing = 'Missing at missing:2 (entry.gb)' + (flags.length ? ' <- missing:2 <- inner:3' : '');
+				a.equal(wasm.stdout, missing + missing + (flags.length ? ' <- outer:4' : '') +
+					'DivByZero at divide:5 (entry.gb)NumericOverflow at divide:5 (entry.gb)Int32 division');
 				a.equal(result.status, wasm.status);
 				a.equal(result.stdout, wasm.stdout);
 			}
