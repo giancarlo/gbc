@@ -68,6 +68,7 @@ entry:
   %failed = icmp eq ptr %object, null
   br i1 %failed, label %trap, label %end
 trap:
+  call void @gb.flush()
   call i32 @fflush(ptr null)
   call void @llvm.trap()
   unreachable

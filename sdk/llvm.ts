@@ -1224,7 +1224,7 @@ ${members.join('\n')}
 
 		function flushOutput(): void {
 			if (target === 'wasm32') return;
-			if (!runtime.has(nativeOutput)) runtime.add(emptyFlush);
+			runtime.add(emptyFlush);
 			instruction('call void @gb.flush()');
 		}
 
@@ -1581,7 +1581,6 @@ ${members.join('\n')}
 			else {
 				runtime.add(nativeWrite);
 				runtime.add('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)');
-				runtime.delete(emptyFlush);
 				runtime.add(nativeOutput);
 			}
 
@@ -2301,12 +2300,19 @@ ${members.join('\n')}
 	emitEntries(bodies, main);
 	for (const fn of streamEffects) bodies.push(emitBody(fn));
 	if (entry?.exports) bodies.push(...entry.exports.map(hostWrapper));
-	const heapPrelude = runtime.delete(referenceRuntime) ? [referenceRuntime] : [];
 	const layout = target === 'wasm32'
 		? ['target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"']
 		: [];
-	return [...layout, ...heapPrelude, ...runtime, ...bodies, ''].join('\n');
+	return [...layout, ...runtimeDefinitions(runtime), ...bodies, ''].join('\n');
 }
+
+function runtimeDefinitions(runtime: Set<string>): string[] {
+	if (runtime.has(nativeOutput)) runtime.delete(emptyFlush);
+	else if (runtime.has(allocator)) runtime.add(emptyFlush);
+	const heapPrelude = runtime.delete(referenceRuntime) ? [referenceRuntime] : [];
+	return [...heapPrelude, ...runtime];
+}
+
 const nativeClock = `declare i32 @clock_gettime(i32, ptr)
 define internal double @gb.clock(i32 %id) {
 entry:

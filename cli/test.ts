@@ -920,6 +920,23 @@ main { b = Buffer<Int32>(1); 1 >> out; set(b, 2, mark(3)); 4 >> out }`, output: 
 		}
 	});
 
+	s.test('native output flushes before an allocation trap', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-native-test-'));
+		try {
+			const native = join(directory, 'allocation');
+			const { ir } = Program().compile("main { 'before' >> out; b = Buffer<Int32>(1); get(b, 0) >> out }", { target: 'llvm' });
+			a.assert(ir);
+			buildNative(ir.replaceAll('@calloc(', '@testcalloc(').replace(
+				'declare ptr @testcalloc(i64, i64)', 'define ptr @testcalloc(i64, i64) { ret ptr null }',
+			), native);
+			const result = spawnSync('bash', ['-c', 'ulimit -c 0; exec "$1"', 'gbc', native], { encoding: 'utf8' });
+			a.ok(result.signal);
+			a.equal(result.stdout, 'before');
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
 	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
 	if (!(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT')) {
