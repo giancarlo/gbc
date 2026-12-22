@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import cli from './index.js';
-import { nativeToolchain } from './llvm.js';
+import { buildNative, nativeToolchain } from './llvm.js';
 import { Program } from '../compiler/program.js';
 import { runWasm } from '../compiler/host.js';
 
@@ -165,6 +165,55 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		a.equal(failures[0], '6 != 7');
 	});
 
+	s.test('random bytes are exact on native and Node Wasm and recover after native failure', async (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-random-'));
+		try {
+			const path = join(directory, 'random.gb');
+			const native = join(directory, 'random');
+			const probe = `probe = (size: Int32): Void {
+				randomBytes(size) >> Buffer<Uint8> {
+					stdout($) >> Int32 { $ != size ? 'bad' >> out } | Error { 'write' >> out }
+				} | InvalidRange { 'R' >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out }
+			};`;
+			const source = `${probe}
+				main { probe(-1); probe(2147483640); probe(0); probe(1); probe(256); probe(257) }`;
+			writeFileSync(path, source);
+			await execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, path]);
+			for (const output of [
+				execFileSync(native, [], { timeout: 10000 }),
+				execFileSync(process.execPath, [executable, 'run', path], { timeout: 10000 }),
+			]) {
+				a.equal(output.subarray(0, 2).toString(), 'RR');
+				a.equal(output.length, 2 + 1 + 256 + 257);
+			}
+			const wasm = Program().compile(source, { target: 'llvm-wasm' });
+			a.assert(wasm.ir, wasm.errors.map(e => e.message).join('; '));
+			a.ok(wasm.ir.includes('"wasm-import-module"="env" "wasm-import-name"="randomHost"'));
+			execFileSync('opt', ['-passes=verify', '-disable-output', '-'], { input: wasm.ir });
+			const result = Program().compile(`${probe} main { probe(0); probe(257); probe(257) }`, { target: 'llvm' });
+			a.assert(result.ir, result.errors.map(e => e.message).join('; '));
+			const absent = result.ir.replaceAll('@getentropy', '@missing_entropy');
+			buildNative(absent, native);
+			a.equal(execFileSync(native).toString(), 'UU');
+			buildNative(absent.replace('declare extern_weak i32 @missing_entropy(ptr, i64)', `
+				@calls = internal global i32 0
+				declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+				define i32 @missing_entropy(ptr %dst, i64 %size) {
+					%n = load i32, ptr @calls
+					%next = add i32 %n, 1
+					store i32 %next, ptr @calls
+					%byte = trunc i32 %next to i8
+					call void @llvm.memset.p0.i64(ptr %dst, i8 %byte, i64 %size, i1 false)
+					%fail = icmp eq i32 %next, 2
+					%status = sext i1 %fail to i32
+					ret i32 %status
+				}`), native);
+			a.ok(execFileSync(native).equals(Buffer.concat([Buffer.from('E'), Buffer.alloc(256, 3), Buffer.from([4])])));
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('runs the same binary streams on native and Node Wasm', async (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-streams-'));
 		try {
@@ -193,6 +242,7 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 			}
 			const wasm = Program().compile(source, { target: 'llvm-wasm' });
 			a.assert(wasm.ir, wasm.errors.map(e => e.message).join('; '));
+			a.ok(!wasm.ir.includes('randomHost'));
 			const checked = spawnSync('opt', ['-passes=verify', '-disable-output', '-'], { input: wasm.ir });
 			a.equal(checked.status, 0, checked.stderr.toString());
 			writeFileSync(path, `main {

@@ -183,3 +183,15 @@ export stdin = (): { ...Buffer<Uint8> | Unsupported | InvalidRange | IoError } {
 		next bytes
 	}
 };
+
+external randomHost: (bytes: var Buffer<Uint8>): Int32;
+
+fillRandom = (bytes: own Buffer<Uint8>): own Buffer<Uint8> | Unsupported | InvalidRange | IoError {
+	size = length(bytes);
+	n = size == 0 ? 0 : randomHost(bytes);
+	next n == size ? bytes : n == -1 ? Unsupported() : n == -2 ? InvalidRange() : IoError()
+};
+
+export randomBytes = (length: Int32): own Buffer<Uint8> | Unsupported | InvalidRange | IoError {
+	length < 0 || length > 2147483639 ? InvalidRange() : fillRandom(Buffer<Uint8>(length))
+};

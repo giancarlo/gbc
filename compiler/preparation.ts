@@ -11,6 +11,10 @@ import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isNumericType, isVectorType } from './symbol-table.js';
 import type { ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
+function isByteHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['stream']> {
+	return name === 'randomHost' || name === 'stdinHost' || name === 'stdoutHost' || name === 'stderrHost';
+}
+
 export type BackendNodeMap = {
 	[K in keyof NodeMap]: NodeMap[K] extends { symbol: infer S } ? Omit<Readonly<NodeMap[K]>, 'symbol'> & { readonly symbol: Readonly<S> } : Readonly<NodeMap[K]>;
 };
@@ -729,7 +733,7 @@ export function prepareCheckedProgram(
 			const result = preparation.functionResult(target, typeArguments, BaseTypes.Void);
 			const emitted = emissionTypes(result);
 			if (target.flags & Flags.External && options.standardExternals?.has(target) &&
-				(target.name === 'stdinHost' || target.name === 'stdoutHost' || target.name === 'stderrHost'))
+				isByteHost(target.name))
 				return { call: { ...bound, stream: target.name }, result: BaseTypes.Int32, emitted: [BaseTypes.Int32] };
 			if (target.flags & Flags.Intrinsic)
 				return { call: { ...bound, intrinsic: target, inputs: argTypes }, result: result.type, emitted };

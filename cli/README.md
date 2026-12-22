@@ -6,7 +6,7 @@ GB Language CLI
 
 ## Project Details
 
--   Branch Version: [0.1.0](https://npmjs.com/package/@cxl/gbc/v/0.1.0)
+-   Branch Version: [0.2.0](https://npmjs.com/package/@cxl/gbc/v/0.2.0)
 -   License: GPL-3.0
 -   Documentation: [Link](https://github.com/giancarlo/@cxl/gbc)
 -   Report Issues: [Github](https://github.com/giancarlo/gbc/issues)

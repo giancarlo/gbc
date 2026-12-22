@@ -1442,6 +1442,10 @@ ${members.join('\n')}
 					runtime.add(`declare i32 @${name}(ptr, ptr) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
 					return value('i32', `call i32 @${name}(ptr ${header(buffer.operand)}, ptr ${data})`);
 				}
+				if (bound.stream === 'randomHost') {
+					runtime.add(nativeRandom);
+					return value('i32', `call i32 @gb.random(ptr ${data}, i32 ${length(buffer)})`);
+				}
 				flushOutput();
 				if (bound.stream === 'stdinHost') {
 					runtime.add('declare i64 @read(i32, ptr, i64)');
@@ -2282,6 +2286,32 @@ ${members.join('\n')}
 		: [];
 	return [...layout, ...heapPrelude, ...runtime, ...bodies, ''].join('\n');
 }
+const nativeRandom = `declare extern_weak i32 @getentropy(ptr, i64)
+define internal i32 @gb.random(ptr %data, i32 %length) {
+entry:
+  %missing = icmp eq ptr @getentropy, null
+  %size = zext i32 %length to i64
+  br i1 %missing, label %unsupported, label %fill
+unsupported:
+  ret i32 -1
+fill:
+  %offset = phi i64 [ 0, %entry ], [ %next, %check ]
+  %start = getelementptr i8, ptr %data, i64 %offset
+  %remaining = sub i64 %size, %offset
+  %last = icmp ule i64 %remaining, 256
+  %chunk = select i1 %last, i64 %remaining, i64 256
+  %status = call i32 @getentropy(ptr %start, i64 %chunk)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %check, label %failure
+failure:
+  ret i32 -3
+check:
+  %next = add i64 %offset, %chunk
+  br i1 %last, label %done, label %fill
+done:
+  ret i32 %length
+}`;
+
 const nativeWrite = `declare i64 @write(i32, ptr, i64)
 declare ptr @signal(i32, ptr)
 define internal i32 @gb.write(i32 %fd, ptr %data, i32 %length) {

@@ -1440,11 +1440,60 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 
 	s.test('byte stream operations stay private and writer results must be consumed', (a: TestApi) => {
 		for (const source of [
+			'randomHost(Buffer<Uint8>(1)) >> out',
 			'stdinHost(Buffer<Uint8>(1)) >> out',
 			'streamResult(1) >> out',
 			'Buffer<Uint8>(1) >> stdout',
 			'stdin() >> stderr',
 		]) a.ok(Program().compile(`main { ${source} }`).errors.length > 0, source);
+	});
+
+	s.test('nested union branches can both tail-call', (a: TestApi) => {
+		const result = Program().compile(`spin = (n: Int32): Int32 | String {
+			n <= 0 ? 'ok' : n > 2 ? spin(n - 2) : spin(n - 1)
+		};
+		main { spin(50000) >> Int32 { $ >> out } | String { $ >> out } }`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const output: string[] = [];
+		runWasm(result.bytes, chunk => output.push(chunk));
+		a.equalValues(output, ['ok']);
+	});
+
+	s.test('random bytes require a secure provider and publish only complete fills', (a: TestApi) => {
+		const read = `randomBytes(3) >> Buffer<Uint8> {
+			Int32(get($, 0)) >> out; Int32(get($, 1)) >> out; Int32(get($, 2)) >> out
+		} | Unsupported { 'absent' >> out } | InvalidRange { 'invalid' >> out } | IoError { 'failed' >> out }`;
+		const result = Program().compile(`main {
+			randomBytes(0) >> Buffer<Uint8> { length($) >> out } | Error { 'unexpected' >> out };
+			${read}; ${read}; 'ok' >> out
+		}`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const imports = WebAssembly.Module.imports(new WebAssembly.Module(result.bytes));
+		a.ok(imports.some(entry => entry.name === 'randomHost'));
+		const text: string[] = [];
+		runWasm(result.bytes, chunk => text.push(chunk));
+		a.equalValues(text, ['0', 'absent', 'absent', 'ok']);
+		for (const failure of [0, -1, 3, 0.5, NaN, 'throw', 'grow'] as const) {
+			let calls = 0;
+			text.length = 0;
+			const instance = instantiateWasm(result.bytes, chunk => text.push(chunk), {
+				random(bytes) {
+					calls++;
+					if (calls === 2) {
+						if (failure === 'throw') throw new Error('denied');
+						if (failure === 'grow') {
+							(instance.exports.memory as WebAssembly.Memory).grow(1);
+							return bytes.length;
+						}
+						return failure;
+					}
+					bytes[0] = calls === 1 ? 255 : calls;
+					return 1;
+				},
+			});
+			instance.exports.main?.();
+			a.equalValues(text, ['0', 'failed', '3', '4', '5', 'ok']);
+		}
 	});
 
 	s.test('streams isolated binary chunks, completes short writes and stops on break', (a: TestApi) => {

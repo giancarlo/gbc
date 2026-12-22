@@ -86,6 +86,7 @@ class ExitSignal {
 }
 
 export interface ByteStreams {
+	random?(bytes: Uint8Array): number;
 	stdin?(bytes: Uint8Array): number;
 	stdout?(bytes: Uint8Array): number;
 	stderr?(bytes: Uint8Array): number;
@@ -95,12 +96,17 @@ const unsupported = -1;
 const invalidRange = -2;
 const ioError = -3;
 
-function writeBytes(write: (bytes: Uint8Array) => number, bytes: Uint8Array): number {
+function validCount(count: number, size: number): boolean {
+	return Number.isInteger(count) && count >= 0 && count <= size;
+}
+
+function transferAll(transfer: (bytes: Uint8Array) => number, bytes: Uint8Array): number {
 	let offset = 0;
+	const size = bytes.length;
 	try {
-		while (offset < bytes.length) {
-			const count = write(bytes.subarray(offset));
-			if (!Number.isInteger(count) || count <= 0 || count > bytes.length - offset) return ioError;
+		while (offset < size) {
+			const count = transfer(bytes.subarray(offset));
+			if (!count || !validCount(count, size - offset)) return ioError;
 			offset += count;
 		}
 		return offset;
@@ -119,17 +125,16 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 		const capacity = header.getUint32(4, true);
 		if (length > capacity || capacity > memory.byteLength - data || capacity > 0x7fffffff)
 			return invalidRange;
-		const read = name === 'stdin';
-		const size = read ? capacity : length;
+		const size = name === 'stdin' ? capacity : length;
 		if (!size) return 0;
 		const provider = streams[name];
 		if (!provider) return unsupported;
 		try {
 			const view = new Uint8Array(memory, data, size);
-			if (!read) return writeBytes(provider, view.slice());
+			if (name === 'stdout' || name === 'stderr') return transferAll(provider, view.slice());
 			const bytes = new Uint8Array(size);
-			const count = provider(bytes);
-			if (!Number.isInteger(count) || count < 0 || count > size || memory !== bound.memory?.buffer)
+			const count = name === 'random' ? transferAll(provider, bytes) : provider(bytes);
+			if (!validCount(count, size) || memory !== bound.memory?.buffer)
 				return ioError;
 			view.set(bytes.subarray(0, count));
 			header.setUint32(0, count, true);
@@ -140,6 +145,7 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 	}
 
 	return {
+		randomHost: (pointer: number, data?: number) => transfer('random', pointer, data),
 		stdinHost: (pointer: number, data?: number) => transfer('stdin', pointer, data),
 		stdoutHost: (pointer: number, data?: number) => transfer('stdout', pointer, data),
 		stderrHost: (pointer: number, data?: number) => transfer('stderr', pointer, data),
@@ -150,7 +156,7 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 			if (!bound.memory) throw new Error('memory not bound');
 			const buf = new Uint8Array(bound.memory.buffer);
 			if (ptr < 0 || len < 0 || len > buf.length - ptr) throw new RangeError('Invalid output range');
-			if (streams.stdout) writeBytes(streams.stdout, buf.slice(ptr, ptr + len));
+			if (streams.stdout) transferAll(streams.stdout, buf.slice(ptr, ptr + len));
 			else write(new TextDecoder().decode(buf.subarray(ptr, ptr + len)));
 		},
 		exitHost(code: number) {

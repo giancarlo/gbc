@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomFillSync } from 'node:crypto';
 import { readSync, writeSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { basename, extname, join, resolve } from 'path';
@@ -43,6 +44,7 @@ function runCommand(files: string[], debug = false): number {
 		}
 		try {
 			const result = runWasm(bytes, undefined, {
+				random: buffer => randomFillSync(buffer).length,
 				stdin: buffer => readSync(0, buffer, 0, buffer.length, null),
 				stdout: buffer => writeSync(1, buffer),
 				stderr: buffer => writeSync(2, buffer),

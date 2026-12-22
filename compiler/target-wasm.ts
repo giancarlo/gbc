@@ -7454,33 +7454,27 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): boolean {
 		const payloadLocal = allocLocal(fn, unionPayloadWasm(rt));
 		const tagLocal = allocLocal(fn, I32);
-		const emitBranch = (branch: Node): boolean => {
-			if (branch.kind === 'call' && tryTailCall(branch, fn)) return true;
-			if (branch.kind === '>>' && tryTailPipe(branch, fn)) return true;
-			const t = compileExpr(branch, fn);
-			if (!hasRuntimeValue(t)) return false;
-			if (!isUnionType(t)) coerceToUnion(t, rt, fn);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(tagLocal, fn.body);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(payloadLocal, fn.body);
-			return false;
+		const emitBranch = (branch: Node): void => {
+			if (compileTail(branch, fn)) return;
+			emitStoreLocal(tagLocal, fn);
+			emitStoreLocal(payloadLocal, fn);
+			emitOwnedFrees(fn);
 		};
 		compileExpr(cond, fn);
 		fn.body.push(OP_IF);
 		fn.body.push(0x40);
 		fn.blockDepth++;
 		const snap = fn.owned ? [...fn.owned] : undefined;
-		const exits1 = emitBranch(thenB);
-		const after1 = fn.owned;
-		fn.owned = snap ? [...snap] : undefined;
+		emitBranch(thenB);
+		fn.owned = snap;
 		fn.body.push(OP_ELSE);
-		const exits2 = emitBranch(elseB);
-		fn.owned = mergeOwnedTail({ exits: exits1, after: after1 }, { exits: exits2, after: fn.owned });
+		emitBranch(elseB);
+		fn.owned = [];
 		fn.body.push(OP_END);
 		fn.blockDepth--;
-		emitUnionReturn(rt, payloadLocal, tagLocal, fn);
-		return exits1 && exits2;
+		emitLoadLocal(payloadLocal, fn);
+		emitLoadLocal(tagLocal, fn);
+		return false;
 	}
 
 	function compileTail(node: Node, fn: FuncBuilder): boolean {
