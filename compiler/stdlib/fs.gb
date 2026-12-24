@@ -1,0 +1,17 @@
+external readFileHost: (path: String, bytes: var Buffer<Uint8>): Int32;
+external writeFileHost: (path: String, bytes: Buffer<Uint8>): Int32;
+
+readInto = (path: String, bytes: own Buffer<Uint8>): own Buffer<Uint8> | Unsupported | InvalidRange | IoError {
+	n = readFileHost(path, bytes);
+	next n >= 0 ? bytes : n == -1 ? Unsupported() : n == -2 ? InvalidRange() : IoError()
+};
+
+export read = (path: String, limit: Int32): own Buffer<Uint8> | Unsupported | InvalidRange | IoError {
+	limit < 0 || limit > 2147483639 ? InvalidRange() : readInto(path, Buffer<Uint8>(limit))
+};
+
+export write = (path: String, bytes: Buffer<Uint8>): own Int32 | Unsupported | InvalidRange | IoError {
+	writeFileHost(path, bytes) >> (n: Int32) {
+		n >= 0 ? n : n == -1 ? Unsupported() : n == -2 ? InvalidRange() : IoError()
+	}
+};

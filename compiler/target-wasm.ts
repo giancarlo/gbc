@@ -5295,7 +5295,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				: stage.kind === 'ident'
 					? compileIdentCall(stage.symbol, args, fn)
 					: BaseTypes.Unknown;
-		return driveStages(stages.slice(1), result, fn);
+		const owned = fnSym && isUnionType(result) && calleeCannotRetain(fnSym);
+		return driveStages(stages.slice(1), result, fn, owned ? [] : undefined);
 	}
 
 	function compilePipe(children: Node[], fn: FuncBuilder): Type {

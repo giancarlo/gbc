@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomFillSync } from 'node:crypto';
-import { readSync, writeSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'fs';
+import { openSync, closeSync, readSync, writeSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { basename, extname, join, resolve } from 'path';
 
@@ -25,6 +25,22 @@ const fileSys = {
 	readBytes: (path: string) => readFileSync(path),
 };
 
+function transferFile(path: string, bytes: Uint8Array, read: boolean): number {
+	const fd = openSync(path, read ? 'r' : 'w');
+	try {
+		let offset = 0;
+		while (offset < bytes.length) {
+			const count = read ? readSync(fd, bytes, offset, bytes.length - offset, null)
+				: writeSync(fd, bytes, offset, bytes.length - offset);
+			if (!count) return read ? offset : -3;
+			offset += count;
+		}
+		return read && readSync(fd, new Uint8Array(1), 0, 1, null) ? -2 : offset;
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /** `gbc run x.gb | x.wasm` — compile if needed, then execute; each `out`
  * emission is a line. `main` is a run requirement. */
 function runCommand(files: string[], debug = false): number {
@@ -45,6 +61,8 @@ function runCommand(files: string[], debug = false): number {
 		}
 		try {
 			const result = runWasm(bytes, undefined, {
+				readFile: (path, bytes) => transferFile(path, bytes, true),
+				writeFile: (path, bytes) => transferFile(path, bytes, false),
 				random: buffer => randomFillSync(buffer).length,
 				stdin: buffer => readSync(0, buffer, 0, buffer.length, null),
 				stdout: buffer => writeSync(1, buffer),

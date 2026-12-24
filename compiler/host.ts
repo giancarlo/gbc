@@ -1,5 +1,5 @@
 declare class TextDecoder {
-	constructor(label?: string);
+	constructor(label?: string, options?: { ignoreBOM: boolean; fatal: boolean });
 	decode(input: Uint8Array): string;
 }
 declare const performance: {
@@ -86,6 +86,8 @@ class ExitSignal {
 }
 
 export interface ByteStreams {
+	readFile?(path: string, bytes: Uint8Array): number;
+	writeFile?(path: string, bytes: Uint8Array): number;
 	random?(bytes: Uint8Array): number;
 	stdin?(bytes: Uint8Array): number;
 	stdout?(bytes: Uint8Array): number;
@@ -95,6 +97,10 @@ export interface ByteStreams {
 const unsupported = -1;
 const invalidRange = -2;
 const ioError = -3;
+
+function transferSize(name: keyof ByteStreams, capacity: number, length: number) {
+	return name === 'stdin' || name === 'readFile' ? capacity : length;
+}
 
 function validCount(count: number, size: number): boolean {
 	return Number.isInteger(count) && count >= 0 && count <= size;
@@ -127,26 +133,35 @@ function readClock(clock: 'wall' | 'monotonic'): number {
 }
 
 function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) => void, streams: ByteStreams = {}) {
-	function transfer(name: keyof ByteStreams, pointer: number, data = pointer + 8): number {
+	function region(pointer: number, data = pointer + 8, string = false) {
 		const memory = bound.memory?.buffer;
-		if (!memory || pointer < 0 || pointer % 4 || data < pointer + 8 || data > memory.byteLength)
-			return invalidRange;
+		if (!memory || !Number.isInteger(pointer) || !Number.isInteger(data) ||
+			pointer < 0 || pointer % 4 || data < pointer + 8 || data > memory.byteLength) return;
 		const header = new DataView(memory, pointer, 8);
 		const length = header.getUint32(0, true);
-		const capacity = header.getUint32(4, true);
-		if (length > capacity || capacity > memory.byteLength - data || capacity > 0x7fffffff)
-			return invalidRange;
-		const size = name === 'stdin' ? capacity : length;
-		if (!size) return 0;
-		const provider = streams[name];
-		if (!provider) return unsupported;
+		const capacity = string ? length : header.getUint32(4, true);
+		if (length > capacity || capacity > memory.byteLength - data || capacity > 0x7fffffff) return;
+		return { memory, header, length, capacity, data };
+	}
+
+	function transfer(name: keyof ByteStreams, pointer: number, payload?: number, path = ''): number {
+		const buffer = region(pointer, payload);
+		if (!buffer) return invalidRange;
+		const { memory, header, length, capacity, data } = buffer;
+		const size = transferSize(name, capacity, length);
+		const file = name === 'readFile' || name === 'writeFile';
+		if (!size && !file) return 0;
 		try {
+			const provider = file ? streams[name]?.bind(streams, path) : streams[name];
+			if (!provider) return unsupported;
 			const view = new Uint8Array(memory, data, size);
 			if (name === 'stdout' || name === 'stderr') return transferAll(provider, view.slice());
-			const bytes = new Uint8Array(size);
+			const bytes = name === 'writeFile' ? view.slice() : new Uint8Array(size);
 			const count = name === 'random' ? transferAll(provider, bytes) : provider(bytes);
-			if (!validCount(count, size) || memory !== bound.memory?.buffer)
-				return ioError;
+			if (memory !== bound.memory?.buffer) return ioError;
+			if (name === 'writeFile') return count === size ? count : ioError;
+			if (file && count === invalidRange) return invalidRange;
+			if (!validCount(count, size)) return ioError;
 			view.set(bytes.subarray(0, count));
 			header.setUint32(0, count, true);
 			return count;
@@ -155,7 +170,23 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 		}
 	}
 
+	function file(name: 'readFile' | 'writeFile') {
+		return (pointer: number, bytes: number, source?: number, data?: number) => {
+			const path = region(pointer, source, true);
+			if (!path) return invalidRange;
+			try {
+				const raw = new Uint8Array(path.memory, path.data, path.length);
+				if (raw.includes(0)) return invalidRange;
+				return transfer(name, bytes, data, new TextDecoder('utf-8', { ignoreBOM: true, fatal: true }).decode(raw));
+			} catch {
+				return ioError;
+			}
+		};
+	}
+
 	return {
+		readFileHost: file('readFile'),
+		writeFileHost: file('writeFile'),
 		randomHost: (pointer: number, data?: number) => transfer('random', pointer, data),
 		stdinHost: (pointer: number, data?: number) => transfer('stdin', pointer, data),
 		stdoutHost: (pointer: number, data?: number) => transfer('stdout', pointer, data),

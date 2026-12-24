@@ -1446,6 +1446,24 @@ ${members.join('\n')}
 			return value('double', `call double @gb.clock(i32 ${id})`);
 		}
 
+		function emitFileHost(name: NonNullable<CheckedCall<Node>['file']>, path: Value, bytes: Value): Value {
+			const source = payload(path.operand);
+			const data = payload(bytes.operand);
+			const pointer = header(bytes.operand);
+			if (target === 'wasm32') {
+				runtime.add(`declare i32 @${name}(ptr, ptr, ptr, ptr) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
+				return value('i32', `call i32 @${name}(ptr ${header(path.operand)}, ptr ${pointer}, ptr ${source}, ptr ${data})`);
+			}
+			runtime.add(referenceRuntime);
+			runtime.add('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)');
+			runtime.add(nativeFile);
+			const read = name === 'readFileHost';
+			const count = register(`call i32 @gb.file(ptr ${source}, i32 ${length(path)}, ptr ${data}, i32 ${length(bytes, read)}, i1 ${read})`);
+			if (read) branches(register(`icmp sge i32 ${count}, 0`),
+				() => instruction(`store i32 ${count}, ptr ${pointer}`), () => {});
+			return { type: 'i32', operand: count };
+		}
+
 		function emitByteHost(stream: NonNullable<CheckedCall<Node>['stream']>, node: Node, buffer?: Value): Value {
 			if (!buffer || buffer.heap?.family !== 'buffer' || buffer.heap.elem?.name !== 'Uint8')
 				return unsupported(node);
@@ -1479,6 +1497,7 @@ ${members.join('\n')}
 
 		function emitBuiltin(bound: CheckedCall<Node>, node: Node, args: readonly Value[], delayed?: Node): Value | undefined {
 			if (bound.clock) return emitClock(bound.clock);
+			if (bound.file) return emitFileHost(bound.file, args[0] ?? unsupported(node), args[1] ?? unsupported(node));
 			if (bound.stream) return emitByteHost(bound.stream, node, args[0]);
 			if (bound.output) {
 				emitOutput(args[0] ?? unsupported(node), node);
@@ -2337,6 +2356,81 @@ convert:
   ret double %ms
 failure:
   ret double -3.0
+}`;
+
+const nativeFile = `declare ptr @memchr(ptr, i32, i64)
+declare ptr @malloc(i64)
+declare ptr @fopen(ptr, ptr)
+declare i64 @fread(ptr, i64, i64, ptr)
+declare i64 @fwrite(ptr, i64, i64, ptr)
+declare i32 @fgetc(ptr)
+declare i32 @feof(ptr)
+declare i32 @ferror(ptr)
+declare i32 @fclose(ptr)
+@gb.rb = private constant [3 x i8] c"rb\\00"
+@gb.wb = private constant [3 x i8] c"wb\\00"
+define internal i32 @gb.file(ptr %path, i32 %length, ptr %data, i32 %size, i1 %read) {
+entry:
+  %len = zext i32 %length to i64
+  %nul = call ptr @memchr(ptr %path, i32 0, i64 %len)
+  %valid = icmp eq ptr %nul, null
+  br i1 %valid, label %allocate, label %invalid
+invalid:
+  ret i32 -2
+allocate:
+  %space = add i64 %len, 1
+  %name = call ptr @malloc(i64 %space)
+  %oom = icmp eq ptr %name, null
+  br i1 %oom, label %failure, label %open
+open:
+  call void @llvm.memcpy.p0.p0.i64(ptr %name, ptr %path, i64 %len, i1 false)
+  %end = getelementptr i8, ptr %name, i64 %len
+  store i8 0, ptr %end
+  %mode = select i1 %read, ptr @gb.rb, ptr @gb.wb
+  %file = call ptr @fopen(ptr %name, ptr %mode)
+  call void @free(ptr %name)
+  %missing = icmp eq ptr %file, null
+  %limit = zext i32 %size to i64
+  %transfer = select i1 %read, ptr @fread, ptr @fwrite
+  br i1 %missing, label %failure, label %loop
+loop:
+  %offset = phi i64 [ 0, %open ], [ %next, %progress ]
+  %count = trunc i64 %offset to i32
+  %remaining = sub i64 %limit, %offset
+  %full = icmp eq i64 %remaining, 0
+  br i1 %full, label %complete, label %step
+step:
+  %start = getelementptr i8, ptr %data, i64 %offset
+  %n = call i64 %transfer(ptr %start, i64 1, i64 %remaining, ptr %file)
+  %err = call i32 @ferror(ptr %file)
+  %ok = icmp eq i32 %err, 0
+  br i1 %ok, label %progress, label %close
+progress:
+  %next = add i64 %offset, %n
+  %stalled = icmp eq i64 %n, 0
+  br i1 %stalled, label %check, label %loop
+complete:
+  br i1 %read, label %probe, label %close
+probe:
+  %extra = call i32 @fgetc(ptr %file)
+  %more = icmp sge i32 %extra, 0
+  br i1 %more, label %close, label %check
+check:
+  %eof = call i32 @feof(ptr %file)
+  %ended = icmp ne i32 %eof, 0
+  %done = and i1 %read, %ended
+  %result = select i1 %done, i32 %count, i32 -3
+  br label %close
+close:
+  %status = phi i32 [ %result, %check ], [ -2, %probe ], [ %count, %complete ], [ -3, %step ]
+  %error = call i32 @ferror(ptr %file)
+  %closed = call i32 @fclose(ptr %file)
+  %errors = or i32 %error, %closed
+  %success = icmp eq i32 %errors, 0
+  %final = select i1 %success, i32 %status, i32 -3
+  ret i32 %final
+failure:
+  ret i32 -3
 }`;
 
 const nativeRandom = `declare extern_weak i32 @getentropy(ptr, i64)

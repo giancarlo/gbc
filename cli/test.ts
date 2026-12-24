@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import cli from './index.js';
-import { buildNative, nativeToolchain } from './llvm.js';
+import { buildLlvmWasm, buildNative, nativeToolchain } from './llvm.js';
 import { Program } from '../compiler/program.js';
 import { runWasm } from '../compiler/host.js';
 
@@ -107,6 +107,124 @@ long testwrite(int fd, const char *bytes, size_t size) {
 }
 
 export default spec('gbc', s => {
+	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
+	const hasLinker = !(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT');
+
+	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
+	if (hasLinker)
+		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
+
+	s.test('copies bounded files with direct calls and pipes across targets', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-files-'));
+		const source = `copy = (path: String, limit: Int32, dest: String): Void {
+			[path, limit] >> @fs.read >> Buffer<Uint8> { [dest, $] >> @fs.write } | Error { $ } >> out; '/' >> out
+		};
+		check = (path: String, limit: Int32): Void {
+			@fs.read(path, limit) >> Buffer<Uint8> { 'unexpected' >> out }
+				| Unsupported { 'U' >> out } | InvalidRange { 'R' >> out } | IoError { 'E' >> out }
+		};
+		main {
+			check('π', -1); check('π', 2147483640); check('π\0x', 1); check('missing', 1); check('.', 1);
+			loop >> (i: Int32) { i >= 80 ? break; check('π', 2) };
+			copy('π', 0, 'untouched');
+			copy('empty', 0, 'truncate');
+			copy('π', 3, '.');
+			copy('π', 3, 'pipe');
+			@fs.read('π', 5) >> Buffer<Uint8> { @fs.write('direct', $) >> out } | Error { 'bad' >> out }
+		}`;
+		const bytes = Buffer.from([255, 0, 128]);
+		function run(...command: string[]) {
+			for (const name of ['untouched', 'truncate', 'pipe', 'direct'])
+				writeFileSync(join(directory, name), 'original');
+			const output = execFileSync('bash', ['-c', 'ulimit -n 64; exec "$@"', 'test', ...command],
+				{ cwd: directory, encoding: 'utf8', timeout: 10000 });
+			a.equal(output.replace(/(InvalidRange|IoError) at \w+:\d+/g, '$1'), 'RRREE' + 'R'.repeat(80) + 'InvalidRange/0/IoError/3/3');
+			a.equal(readFileSync(join(directory, 'untouched'), 'utf8'), 'original');
+			a.equal(readFileSync(join(directory, 'truncate')).length, 0);
+			for (const name of ['pipe', 'direct']) a.ok(readFileSync(join(directory, name)).equals(bytes));
+		}
+		try {
+			writeFileSync(join(directory, 'π'), bytes);
+			writeFileSync(join(directory, 'empty'), '');
+			writeFileSync(join(directory, 'copy.gb'), source);
+			run(process.execPath, executable, 'run', 'copy.gb');
+			const native = join(directory, 'native');
+			const result = Program().compile(source, { target: 'llvm' });
+			a.assert(result.ir, result.errors.map(e => e.message).join('; '));
+			buildNative(result.ir, native);
+			run(native);
+			if (hasLinker) {
+				const wasm = Program().compile(source, { target: 'llvm-wasm' });
+				a.assert(wasm.ir, wasm.errors.map(e => e.message).join('; '));
+				const linked = join(directory, 'linked.wasm');
+				buildLlvmWasm(wasm.ir.replace('declare ptr @calloc(i64, i64)', `
+					declare i32 @llvm.wasm.memory.grow.i32(i32, i32)
+					define ptr @calloc(i64, i64) {
+						%page = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 1)
+						%base = shl i32 %page, 16
+						%ptr = inttoptr i32 %base to ptr
+						ret ptr %ptr
+					}`).replace('declare void @free(ptr)', 'define void @free(ptr) { ret void }')
+					.replace('declare i32 @fflush(ptr)', 'define i32 @fflush(ptr) { ret i32 0 }'), linked);
+				run(process.execPath, executable, 'run', linked);
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	s.test('finishes short file transfers and retries after a stalled write', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-short-files-'));
+		const source = `copy = (dest: String): Void {
+			@fs.read('input', 4) >> Buffer<Uint8> {
+				@fs.write(dest, $) >> Int32 { $ >> out } | IoError { 'E' >> out }
+					| InvalidRange { 'R' >> out } | Unsupported { 'U' >> out }
+			} | Error { 'bad' >> out }
+		};
+		main { copy('partial'); copy('retry') }`;
+		try {
+			writeFileSync(join(directory, 'input'), 'abc');
+			writeFileSync(join(directory, 'copy.gb'), source);
+			writeFileSync(join(directory, 'short.cjs'), `
+				const fs = require('node:fs');
+				const { readSync, writeSync } = fs;
+				let writes = 0;
+				fs.readSync = (fd, data, offset, size, pos) =>
+					readSync(fd, data, offset, Math.min(size, 1), pos);
+				fs.writeSync = (fd, data, offset, size) => fd <= 2 ? writeSync(fd, data)
+					: ++writes === 2 ? 0 : writeSync(fd, data, offset, Math.min(size, 1));
+				require('node:module').syncBuiltinESMExports();
+			`);
+			const native = join(directory, 'native');
+			const result = Program().compile(source, { target: 'llvm' });
+			a.assert(result.ir, result.errors.map(e => e.message).join('; '));
+			buildNative(result.ir.replace('ptr @fread, ptr @fwrite', 'ptr @shortRead, ptr @shortWrite') + `
+				@writes = internal global i32 0
+				define i64 @shortRead(ptr %data, i64, i64, ptr %file) {
+					%n = call i64 @fread(ptr %data, i64 1, i64 1, ptr %file)
+					ret i64 %n
+				}
+				define i64 @shortWrite(ptr %data, i64, i64, ptr %file) {
+					%calls = load i32, ptr @writes
+					%next = add i32 %calls, 1
+					store i32 %next, ptr @writes
+					%stall = icmp eq i32 %next, 2
+					%size = select i1 %stall, i64 0, i64 1
+					%n = call i64 @fwrite(ptr %data, i64 1, i64 %size, ptr %file)
+					ret i64 %n
+				}`, native);
+			for (const [program, ...args] of [[native], [process.execPath, '-r', './short.cjs', executable, 'run', 'copy.gb']] as const) {
+				writeFileSync(join(directory, 'partial'), 'original');
+				writeFileSync(join(directory, 'retry'), 'original');
+				a.equal(execFileSync(program, args, { cwd: directory, encoding: 'utf8', timeout: 10000 }), 'E3');
+				a.equal(readFileSync(join(directory, 'partial'), 'utf8'), 'a');
+				a.equal(readFileSync(join(directory, 'retry'), 'utf8'), 'abc');
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('should load', a => {
 		a.ok(cli);
 	});
@@ -937,10 +1055,7 @@ main { b = Buffer<Int32>(1); 1 >> out; set(b, 2, mark(3)); 4 >> out }`, output: 
 		}
 	});
 
-	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
-	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
-	if (!(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT')) {
-		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
+	if (hasLinker) {
 		s.test('links runnable GB WebAssembly with real LLVM and supports concurrent replacement', async a => {
 			const directory = mkdtempSync(join(process.cwd(), '.gbc-llvm-wasm-test-'));
 			const source = join(directory, 'input.gb');

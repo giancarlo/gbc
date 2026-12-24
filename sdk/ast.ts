@@ -141,6 +141,7 @@ export interface CheckedCall<Node> {
 	readonly exit?: true;
 	readonly clock?: 'monotonicHost' | 'wallHost';
 	readonly stream?: 'randomHost' | 'stdinHost' | 'stdoutHost' | 'stderrHost';
+	readonly file?: 'readFileHost' | 'writeFileHost';
 }
 
 export interface CheckedThread<Node> {

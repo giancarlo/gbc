@@ -1441,6 +1441,8 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 
 	s.test('byte stream operations stay private and writer results must be consumed', (a: TestApi) => {
 		for (const source of [
+			"@fs.readFileHost('p', Buffer<Uint8>(1)) >> out",
+			"@fs.writeFileHost('p', Buffer<Uint8>(1)) >> out",
 			'randomHost(Buffer<Uint8>(1)) >> out',
 			'stdinHost(Buffer<Uint8>(1)) >> out',
 			'streamResult(1) >> out',
@@ -1458,6 +1460,99 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		const output: string[] = [];
 		runWasm(result.bytes, chunk => output.push(chunk));
 		a.equalValues(output, ['ok']);
+	});
+
+	s.test('file pipes isolate buffers, bypass failed reads and recover', (a: TestApi) => {
+		const copy = `['π', 3] >> @fs.read
+			>> Buffer<Uint8> { ['out', $] >> @fs.write >> Int32 { $ } | Error { -4 } }
+			| Unsupported { -1 } | InvalidRange { -2 } | IoError { -3 } >> out`;
+		const result = Program().compile(`main {
+			${copy}; ${copy}; ${copy};
+			@fs.write('empty', Buffer<Uint8>(0)) >> Int32 { $ } | Unsupported { -1 } | InvalidRange { -2 } | IoError { -3 } >> out;
+			'ok' >> out
+		}`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const text: string[] = [];
+		runWasm(result.bytes, chunk => text.push(chunk));
+		a.equalValues(text, ['-1', '-1', '-1', '-1', 'ok']);
+		for (const failure of [-2, -1, NaN, 4, 0.5, 'throw', 'grow'] as const) {
+			const writes: string[] = [];
+			let reads = 0;
+			text.length = 0;
+			const instance = instantiateWasm(result.bytes, chunk => text.push(chunk), {
+				readFile(path, bytes) {
+					a.equal(path, 'π');
+					a.equal(bytes.length, 3);
+					bytes.set([255, 0, 99]);
+					if (++reads !== 1) return 2;
+					if (failure === 'throw') throw new Error('denied');
+					if (failure === 'grow') {
+						(instance.exports.memory as WebAssembly.Memory).grow(1);
+						return 2;
+					}
+					return failure;
+				},
+				writeFile(path, bytes) {
+					writes.push(path + ':' + bytes);
+					return writes.length === 1 ? 1 : bytes.length;
+				},
+			});
+			instance.exports.main?.();
+			a.equalValues(writes, ['out:255,0', 'out:255,0', 'empty:']);
+			a.equalValues(text, [failure === -2 ? '-2' : '-3', '-4', '2', '0', 'ok']);
+		}
+	});
+
+	s.test('releases owned file results after positional pipe dispatch', (a: TestApi) => {
+		const result = Program().compile(`step = (path: String): Void {
+			[path, 4096] >> @fs.read >> Buffer<Uint8> { ['out', $] >> @fs.write >> out }
+				| Error { 'E' >> out }
+		};
+		main { loop >> (i: Int32) { i >= 200 ? break; step('input') } }`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		let calls = 0, output = '';
+		const run = runWasm(result.bytes, chunk => output += chunk, {
+			readFile: (_, bytes) => ++calls % 2 ? -2 : bytes.length,
+			writeFile: (_, bytes) => bytes.length,
+		});
+		a.equal(output, 'E4096'.repeat(100));
+		a.equal(run.pages, 1);
+	});
+
+	s.test('file bounds are checked before calling providers', (a: TestApi) => {
+		const source = `export send = (path: String, bytes: Buffer<Uint8>): Int32 {
+			@fs.write(path, bytes) >> Int32 { $ } | InvalidRange { -2 } | Unsupported { -1 } | IoError { -3 }
+		};`;
+		const result = Program({ sys: {
+			readFile: () => source, readBytes: () => new Uint8Array(),
+		} }).compileFile('files.gb');
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const imports = WebAssembly.Module.imports(new WebAssembly.Module(result.bytes));
+		a.equalValues(imports.map(i => i.name), ['writeFileHost']);
+		let calls = 0;
+		const { memory, send } = instantiateWasm(result.bytes, undefined, {
+			writeFile(path, bytes) {
+				calls++;
+				a.equal(path, 'x');
+				bytes.fill(0);
+				return bytes.length;
+			},
+		}).exports;
+		a.assert(typeof send === 'function');
+		const pointer = memory.buffer.byteLength - 12;
+		const header = new DataView(memory.buffer, pointer);
+		header.setUint32(0, 1, true);
+		header.setUint32(4, 1, true);
+		a.equal(send(pointer, pointer), -2);
+		header.setUint8(8, 120);
+		a.equal(send(-1, pointer), -2);
+		a.equal(send(pointer, pointer + 8), -2);
+		header.setUint32(4, 5, true);
+		a.equal(send(pointer, pointer), -2);
+		a.equal(calls, 0);
+		header.setUint32(4, 1, true);
+		a.equal(send(pointer, pointer), 1);
+		a.equal(header.getUint8(8), 120);
 	});
 
 	s.test('random bytes require a secure provider and publish only complete fills', (a: TestApi) => {
