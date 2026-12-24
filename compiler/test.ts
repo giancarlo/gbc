@@ -6702,6 +6702,10 @@ main {
 			expected: 'does not consume',
 		});
 		compileError({
+			src: `main { randomBytes(-1) >> Buffer<Uint8> { 1 } | Error { $ } >> Int32 { $ >> out } }`,
+			expected: 'does not consume "Error" of "Int32 | Error"',
+		});
+		compileError({
 			src: `type NotFound = Error & [ resource: String ]; type Forbidden = Error & [ resource: String ]; nf = (): own NotFound { [ resource = 'x' ] }; fb = (): own Forbidden { [ resource = 'y' ] }; pick = (n: Int32): own Int32 | NotFound | Forbidden { n > 0 ? nf() : fb() }; main { pick(1) >> Int32 { 1 } | NotFound { 2 } >> out }`,
 			expected: 'does not consume "Forbidden"',
 		});

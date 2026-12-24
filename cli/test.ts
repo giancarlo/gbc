@@ -675,6 +675,14 @@ main {
 						sum(lanes.map(x => x * 0.5)), sum(lanes.map(x => x / 0.5)), sum(lanes.map(x => x / 0.5)),
 						-4, 8, 8, sum(lanes), sum([round(1e20), 1, round(-1e20), 1]), '8', '0text'].join(''),
 				},
+				{
+					name: 'forwarded-error',
+					source: `main {
+	randomBytes(-1) >> Buffer<Uint8> { 1 } | Error { $ } >> Int32 { $ >> out } | Error { 3 >> out };
+	randomBytes(0) >> Buffer<Uint8> { 1 } | Error { $ } >> Int32 { $ >> out } | Error { 3 >> out }
+}`,
+					output: '31',
+				},
 				{ name: 'empty', source: 'main {}', output: '' },
 				{ name: 'limits', source: 'main { -2147483648 >> out; 0 >> out; 2147483647 >> out }', output: '-214748364802147483647' },
 			];

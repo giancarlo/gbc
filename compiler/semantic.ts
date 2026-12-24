@@ -1624,7 +1624,7 @@ export function createSemanticContext(readOnly = false) {
 		) {
 			inferringReturn.add(sym);
 			try {
-				const inferred = inferFnEmission(node);
+				const inferred = inferFnEmission(node, true);
 				if (inferred) {
 					sym.emissionType = inferred;
 					if (!inferred.rest) {
