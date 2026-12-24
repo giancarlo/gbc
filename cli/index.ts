@@ -131,7 +131,14 @@ function buildCommand(
 function libraryCommand(files: string[], outdir: string | undefined): number {
 	for (const srcFile of files) {
 		const resolved = resolve(srcFile);
-		const out = Program({ sys: fileSys }).buildLibrary(resolved);
+		const inputs = new Set(files.map(file => resolve(file)));
+		const track = <T>(read: (path: string) => T) => (path: string) => {
+			const data = read(path);
+			inputs.add(resolve(path));
+			return data;
+		};
+		const sys = { readFile: track(fileSys.readFile), readBytes: track(fileSys.readBytes) };
+		const out = Program({ sys }).buildLibrary(resolved);
 		if (out.errors.length || !out.bundle) {
 			for (const e of out.errors) console.error(e.message);
 			return 1;
@@ -140,8 +147,7 @@ function libraryCommand(files: string[], outdir: string | undefined): number {
 		const outFile = join(dir, `${basename(resolved, extname(resolved))}.gbm`);
 		try {
 			mkdirSync(dir, { recursive: true });
-			for (const file of files) {
-				const source = resolve(file);
+			for (const source of inputs) {
 				if (outFile === source || sameFile(source, outFile))
 					throw new Error('Library output would overwrite source; choose a different --outdir');
 			}
