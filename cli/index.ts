@@ -227,6 +227,51 @@ function buildTarget(
 	} else return 'wasm';
 }
 
+function checkCommand(files: string[], dir: string | undefined, emitTypes: boolean, debug: boolean): number {
+	// Bare `gbc x.gb` — module-aware check: a main-less file validates as
+	// a library module; with `main` it compiles as a program. Artifacts
+	// only with --outdir.
+	const program = Program({ sys: fileSys, debug });
+	let hasErrors = false;
+
+	const sources = files.map(file => resolve(file));
+	const outdir = dir && resolve(dir);
+	for (const resolvedFile of sources) {
+		const out = program.compileFile(resolvedFile, {
+			requireMain: false,
+		});
+
+		if (out.errors.length) {
+			hasErrors = true;
+			for (const e of out.errors) console.error(formatError(e));
+		} else if (outdir) {
+			const stem = basename(resolvedFile, extname(resolvedFile));
+			const js = out.bytes && join(outdir, `${stem}.js`);
+			const types = emitTypes && join(outdir, `${stem}.d.ts`);
+			try {
+				for (const output of [js, types]) {
+					if (!output) continue;
+					for (const source of sources)
+						if (output === source || sameFile(source, output))
+							throw new Error(`${output} would overwrite source ${source}; choose a different --outdir`);
+				}
+			} catch (error) {
+				console.error(`${resolvedFile}: ${error instanceof Error ? error.message : error}`);
+				return 1;
+			}
+			mkdirSync(outdir, { recursive: true });
+			if (js && out.bytes) writeFileSync(js, out.bytes);
+			if (types) {
+				const dts = program.compileTypes(out.ast);
+				console.log(ast(out.ast));
+				console.log(dts);
+				writeFileSync(types, dts);
+			}
+		}
+	}
+	return hasErrors ? 1 : 0;
+}
+
 const start = program('gbc', () => {
 	const options = parseParameters(
 		{
@@ -294,50 +339,8 @@ const start = program('gbc', () => {
 		return;
 	}
 
-	if (options.$.length) {
-		// Bare `gbc x.gb` — module-aware check: a main-less file validates as
-		// a library module; with `main` it compiles as a program. Artifacts
-		// only with --outdir.
-		const program = Program({ sys: fileSys, debug: !!options.debug });
-		let hasErrors = false;
-
-		for (const srcFile of options.$) {
-			const resolvedFile = resolve(srcFile);
-			const out = program.compileFile(resolvedFile, {
-				requireMain: false,
-			});
-
-			if (out.errors.length) {
-				hasErrors = true;
-				for (const e of out.errors) console.error(formatError(e));
-			} else {
-				if (options.outdir) {
-					const ext = extname(srcFile);
-					const outdir = options.outdir
-						? resolve(options.outdir)
-						: process.cwd();
-					const outFile = join(
-						outdir,
-						`${basename(resolvedFile, ext)}.js`,
-					);
-					mkdirSync(outdir, { recursive: true });
-					if (out.bytes) writeFileSync(outFile, out.bytes);
-
-					if (options.types) {
-						const dts = program.compileTypes(out.ast);
-						const dtsFile = join(
-							outdir,
-							`${basename(resolvedFile, ext)}.d.ts`,
-						);
-						console.log(ast(out.ast));
-						console.log(dts);
-						writeFileSync(dtsFile, dts);
-					}
-				}
-			}
-		}
-		if (hasErrors) process.exitCode = 1;
-	}
+	if (options.$.length)
+		process.exitCode = checkCommand(options.$, options.outdir, !!options.types, !!options.debug);
 });
 
 export default start;

@@ -110,6 +110,61 @@ export default spec('gbc', s => {
 	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
 	const hasLinker = !(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT');
 
+	s.test('bare --outdir protects all inputs before writing either artifact', a => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-bare-test-'));
+		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
+		const source = join(cwd, 'demo.gb');
+		const later = join(cwd, 'later.gb');
+		const js = join(cwd, 'demo.js');
+		const types = join(cwd, 'demo.d.ts');
+		const original = 'main { 42 >> out }';
+		const reject = (companion: string, ...files: string[]) => {
+			const before = files.map(file => [file, readFileSync(file)] as const);
+			const result = run('--outdir', '.', '--types', ...files);
+			a.equal(result.status, 1);
+			a.ok(result.stderr.includes('overwrite source'), result.stderr);
+			a.ok(result.stderr.includes('--outdir'), result.stderr);
+			for (const [file, bytes] of before) a.ok(readFileSync(file).equals(bytes));
+			a.ok(!readdirSync(cwd).includes(companion));
+		};
+		try {
+			writeFileSync(js, original);
+			reject('demo.d.ts', js);
+			rmSync(js);
+
+			writeFileSync(source, original);
+			writeFileSync(later, 'main { 7 >> out }');
+			symlinkSync(later, js);
+			reject('demo.d.ts', source, later);
+			rmSync(js);
+			linkSync(source, types);
+			reject('demo.js', source);
+			rmSync(types);
+
+			symlinkSync(types, types);
+			const loop = run('--outdir', '.', '--types', source);
+			a.equal(loop.status, 1);
+			a.ok(loop.stderr.includes('ELOOP'), loop.stderr);
+			a.equal(loop.stdout, '');
+			a.ok(!readdirSync(cwd).includes('demo.js'));
+			rmSync(types);
+
+			const check = run('--types', source);
+			a.equal(check.status, 0, check.stderr);
+			a.equal(readdirSync(cwd).length, 2);
+			const out = join(cwd, 'out');
+			mkdirSync(out);
+			for (const name of ['demo.js', 'demo.d.ts']) writeFileSync(join(out, name), 'old');
+			const replace = run('--outdir', out, '--types', source);
+			a.equal(replace.status, 0, replace.stderr);
+			a.ok(readFileSync(join(out, 'demo.js')).subarray(0, 4).equals(Buffer.from('0061736d', 'hex')));
+			a.equal(readFileSync(join(out, 'demo.d.ts'), 'utf8'), '');
+			a.equal(readFileSync(source, 'utf8'), original);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('library protects all source files and replaces unrelated bundles', a => {
 		const cwd = mkdtempSync(join(process.cwd(), '.gbc-library-test-'));
 		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
