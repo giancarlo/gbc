@@ -114,7 +114,7 @@ function buildCommand(
 ): number {
 	for (const srcFile of files) {
 		const resolved = resolve(srcFile);
-		const tracked = target === 'wasm' ? trackInputs(files) : undefined;
+		const tracked = target === 'llvm-wasm' ? undefined : trackInputs(files);
 		const out = Program({ debug, sys: tracked?.sys ?? fileSys }).compileFile(resolved, {
 			requireMain: target !== 'wasm',
 			target, nativeOS,
@@ -128,8 +128,9 @@ function buildCommand(
 		const output = join(dir, basename(resolved, extname(resolved)) + (native ? '' : '.wasm'));
 		try {
 			if (out.ir !== undefined) {
-				if (output === resolved || (!native && sameFile(resolved, outputStat(output))))
-					throw new Error(`${native ? 'Native' : 'LLVM Wasm'} output would overwrite source; choose a different --outdir`);
+				if (tracked) protectInputs(tracked.inputs, output, 'Native output');
+				else if (output === resolved || sameFile(resolved, outputStat(output)))
+					throw new Error('LLVM Wasm output would overwrite source; choose a different --outdir');
 				(native ? buildNative : buildLlvmWasm)(out.ir, output);
 			} else if (out.bytes && tracked) {
 				mkdirSync(dir, { recursive: true });

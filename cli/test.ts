@@ -395,6 +395,57 @@ main { lib.other() >> out }`);
 		});
 	}
 
+	s.test('native builds protect inputs before invoking the toolchain', a => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-native-test-'));
+		const source = 'main { 42 >> out }';
+		const reject = (dir: string, files: string[], ...dependencies: string[]) => {
+			const before = [...files, ...dependencies].map(file => {
+				const path = join(cwd, file);
+				return [path, readFileSync(path)] as const;
+			});
+			const result = spawnSync(process.execPath, [executable, 'build', '--native', '--outdir', dir, ...files], {
+				cwd, encoding: 'utf8', env: { ...process.env, PATH: cwd },
+			});
+			a.equal(result.status, 1, result.stderr);
+			a.ok(result.stderr.includes('overwrite source'), result.stderr);
+			a.ok(result.stderr.includes('--outdir'), result.stderr);
+			a.equal(result.stdout, '');
+			for (const [path, bytes] of before) a.ok(readFileSync(path).equals(bytes));
+		};
+		try {
+			writeFileSync(join(cwd, 'source'), source);
+			symlinkSync(cwd, join(cwd, 'alias'), 'dir');
+			reject('alias', ['source']);
+			writeFileSync(join(cwd, 'source.gb'), source);
+			reject('.', ['source.gb', 'source']);
+
+			writeFileSync(join(cwd, 'dep.gb'), 'export value = (): Int32 { 42 };');
+			execFileSync(process.execPath, [executable, 'library', 'dep.gb'], { cwd });
+			for (const dependency of ['dep.gb', 'dep.gbm']) {
+				const entry = dependency + '.gb';
+				writeFileSync(join(cwd, entry), `#importmap { @lib = './${dependency}'; }
+lib = @lib;
+main { lib.value() >> out }`);
+				reject('.', [entry], dependency);
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('native builds can replace an unrelated executable', a => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-native-test-'));
+		try {
+			writeFileSync(join(cwd, 'source'), 'main { 42 >> out }');
+			const args = [executable, 'build', '--native', '--outdir', 'safe', 'source'];
+			execFileSync(process.execPath, args, { cwd });
+			execFileSync(process.execPath, args, { cwd });
+			a.equal(execFileSync(join(cwd, 'safe/source'), { encoding: 'utf8' }), '42');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
 	if (hasLinker)
 		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
@@ -614,6 +665,49 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		}
 	});
 
+	s.test('formats a file through the CLI', a => {
+		const directory = mkdtempSync(join(tmpdir(), 'gbc-fmt-'));
+		const path = join(directory, 'input.gb');
+		const source = 'value = true?1:false?2:3;\n';
+		const expected = 'value = true ? 1\n: false ? 2\n: 3;\n';
+		const executable = new URL('./package/index.js', import.meta.url);
+		try {
+			writeFileSync(path, source);
+			const before = spawnSync(
+				process.execPath,
+				[executable.pathname, 'fmt', '--check', path],
+				{ encoding: 'utf8' },
+			);
+			a.equal(before.status, 1);
+			a.equal(before.stderr, `${path}: formatting differs\n`);
+
+			const formatted = spawnSync(
+				process.execPath,
+				[executable.pathname, 'fmt', path],
+				{ encoding: 'utf8' },
+			);
+			a.equal(formatted.status, 0);
+			a.equal(readFileSync(path, 'utf8'), expected);
+
+			const after = spawnSync(
+				process.execPath,
+				[executable.pathname, 'fmt', '--check', path],
+				{ encoding: 'utf8' },
+			);
+			a.equal(after.status, 0);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	nativeLifecycleTests(s);
+	nativeFailureTests(s);
+	nativeExecutionTests(s);
+	nativeInstructionTests(s);
+	llvmWasmTests(s, hasLinker);
+});
+
+function nativeExecutionTests(s: TestApi) {
 	s.test('guards loop exits by buffer length on native and Node Wasm', async (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-guard-'));
 		try {
@@ -1010,7 +1104,9 @@ main {
 			rmSync(directory, { recursive: true, force: true });
 		}
 	});
+}
 
+function nativeLifecycleTests(s: TestApi) {
 	s.test('matches direct Wasm initialization, exit, debug traces and test reporting', a => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-lifecycle-test-'));
 		const path = join(directory, 'entry.gb');
@@ -1101,7 +1197,9 @@ export target = (): Int32 { 5 }`);
 			rmSync(directory, { recursive: true, force: true });
 		}
 	});
+}
 
+function nativeInstructionTests(s: TestApi) {
 	s.test('native unary and comparison instructions use the operand width', async a => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-native-test-'));
 		try {
@@ -1168,7 +1266,9 @@ main { b = Buffer<Int32>(1); 1 >> out; set(b, 2, mark(3)); 4 >> out }`, output: 
 			rmSync(directory, { recursive: true, force: true });
 		}
 	});
+}
 
+function nativeFailureTests(s: TestApi) {
 	s.test('rejects unsupported native builds without replacing an executable', a => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-native-test-'));
 		const path = join(directory, 'input.gb');
@@ -1347,7 +1447,9 @@ main { b = Buffer<Int32>(1); 1 >> out; set(b, 2, mark(3)); 4 >> out }`, output: 
 			rmSync(directory, { recursive: true, force: true });
 		}
 	});
+}
 
+function llvmWasmTests(s: TestApi, hasLinker: boolean) {
 	if (hasLinker) {
 		s.test('links runnable GB WebAssembly with real LLVM and supports concurrent replacement', async a => {
 			const directory = mkdtempSync(join(process.cwd(), '.gbc-llvm-wasm-test-'));
@@ -1394,39 +1496,4 @@ main {
 			}
 		});
 	}
-
-	s.test('formats a file through the CLI', a => {
-		const directory = mkdtempSync(join(tmpdir(), 'gbc-fmt-'));
-		const path = join(directory, 'input.gb');
-		const source = 'value = true?1:false?2:3;\n';
-		const expected = 'value = true ? 1\n: false ? 2\n: 3;\n';
-		const executable = new URL('./package/index.js', import.meta.url);
-		try {
-			writeFileSync(path, source);
-			const before = spawnSync(
-				process.execPath,
-				[executable.pathname, 'fmt', '--check', path],
-				{ encoding: 'utf8' },
-			);
-			a.equal(before.status, 1);
-			a.equal(before.stderr, `${path}: formatting differs\n`);
-
-			const formatted = spawnSync(
-				process.execPath,
-				[executable.pathname, 'fmt', path],
-				{ encoding: 'utf8' },
-			);
-			a.equal(formatted.status, 0);
-			a.equal(readFileSync(path, 'utf8'), expected);
-
-			const after = spawnSync(
-				process.execPath,
-				[executable.pathname, 'fmt', '--check', path],
-				{ encoding: 'utf8' },
-			);
-			a.equal(after.status, 0);
-		} finally {
-			rmSync(directory, { recursive: true, force: true });
-		}
-	});
-});
+}
