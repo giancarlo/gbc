@@ -55,6 +55,8 @@ export function setDebug(on: boolean): void {
 	debugMode = on;
 }
 
+export class InvalidUtf8Error extends Error {}
+
 export interface System {
 	readFile(path: string): string;
 	readBytes(path: string): Uint8Array;
@@ -425,7 +427,8 @@ function createModuleLoader(
 	function readSource(path: string): string {
 		try {
 			return sys.readFile(path);
-		} catch {
+		} catch (error) {
+			if (error instanceof InvalidUtf8Error) throw error;
 			throw new Error(`cannot read module "${path}"`);
 		}
 	}

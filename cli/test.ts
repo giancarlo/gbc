@@ -897,6 +897,52 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		}
 	});
 
+	s.test('compilation rejects malformed UTF-8 in entries and imports before execution or output', a => {
+		const cwd = mkdtempSync(join(tmpdir(), 'gbc-utf8-'));
+		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
+		const entry = join(cwd, 'entry.gb');
+		const dep = join(cwd, 'dep.gb');
+		const imports = "#importmap { @lib = './dep.gb'; } lib = @lib; ";
+		const program = imports + 'main { lib.value() >> out }';
+		const library = imports + 'export other = (): String { lib.value() };';
+		function reject(path: string, ...args: string[]) {
+			const result = run(...args, entry);
+			a.equal(result.status, 1, result.stderr);
+			a.ok(result.stderr.includes(path + ': invalid UTF-8'), result.stderr);
+			a.ok(!result.stdout.includes('ok') && !result.stdout.includes('caf'));
+		}
+		try {
+			writeFileSync(entry, Buffer.from("#test { equal('caf\xe9', 'caf\xff') } export target = (): Int32 { 5 }", 'latin1'));
+			reject(entry, 'test');
+			writeFileSync(entry, Buffer.from("main { 'caf\xe9' >> out }", 'latin1'));
+			reject(entry, 'run');
+
+			writeFileSync(entry, program);
+			a.ok(run('run', entry).stderr.includes(`cannot read module "${dep}"`));
+			writeFileSync(dep, Buffer.from("export value = (): String { 'caf\xff' };", 'latin1'));
+			reject(dep, 'run');
+			reject(dep, 'test');
+			reject(dep);
+			for (const [suffix, ...args] of [['.js'], ['.wasm', 'build'], ['.gbm', 'library']]) {
+				writeFileSync(entry, suffix === '.gbm' ? library : program);
+				const output = join(cwd, 'entry' + suffix);
+				reject(dep, ...args, '--outdir', cwd);
+				a.ok(!existsSync(output));
+				writeFileSync(output, 'original');
+				reject(dep, ...args, '--outdir', cwd);
+				a.equal(readFileSync(output, 'utf8'), 'original');
+			}
+
+			writeFileSync(entry, program);
+			writeFileSync(dep, "export value = (): String { 'café\uFFFD' };");
+			const valid = run('run', entry);
+			a.equal(valid.status, 0, valid.stderr);
+			a.equal(valid.stdout, 'café\uFFFD');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('fmt rejects invalid UTF-8 without changing source bytes', a => {
 		const cwd = mkdtempSync(join(tmpdir(), 'gbc-fmt-'));
 		const fmt = (...args: string[]) => spawnSync(process.execPath, [executable, 'fmt', ...args], { cwd, encoding: 'utf8' });

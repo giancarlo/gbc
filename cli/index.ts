@@ -5,7 +5,7 @@ import { readFile } from 'fs/promises';
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'path';
 
 import { parseParameters, program } from '@cxl/program';
-import { loadCompiler, type CompileOptions } from '../compiler/program.js';
+import { InvalidUtf8Error, loadCompiler, type CompileOptions } from '../compiler/program.js';
 import { runWasm } from '../compiler/host.js';
 import { ast } from '../compiler/debug.js';
 import { formatError } from '../sdk/index.js';
@@ -20,10 +20,22 @@ export interface Project {
 }
 
 const nativeOS = process.platform === 'darwin' || process.platform === 'linux' ? process.platform : undefined;
-const fileSys = {
-	readFile: (path: string) => readFileSync(path, 'utf8'),
-	readBytes: (path: string) => readFileSync(path),
-};
+const fileSys = sourceSystem(path => readFileSync(path));
+
+function sourceSystem(readBytes: (path: string) => Uint8Array) {
+	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+	return {
+		readBytes,
+		readFile(path: string) {
+			const bytes = readBytes(path);
+			try {
+				return decoder.decode(bytes);
+			} catch {
+				throw new InvalidUtf8Error(`${path}: invalid UTF-8`);
+			}
+		},
+	};
+}
 
 function transferFile(path: string, bytes: Uint8Array, read: boolean): number {
 	const fd = openSync(path, read ? 'r' : 'w');
@@ -79,12 +91,11 @@ function runCommand(files: string[], debug = false): number {
 
 function trackArtifacts(files: string[]) {
 	const inputs = new Set(files.map(file => resolve(file)));
-	const track = <T>(read: (path: string) => T) => (path: string) => {
-		const data = read(path);
+	const sys = sourceSystem(path => {
+		const data = fileSys.readBytes(path);
 		inputs.add(resolve(path));
 		return data;
-	};
-	const sys = { readFile: track(fileSys.readFile), readBytes: track(fileSys.readBytes) };
+	});
 	const owners = new Map<string, string>();
 	const identities = new Map<string, string>();
 	const spellings = new Map<string, string[]>();
@@ -297,21 +308,8 @@ function testCommand(files: string[], native: boolean): number {
 	return 0;
 }
 
-class InvalidUtf8Error extends Error {}
-
 function formatCommand(files: string[], check: boolean): number {
-	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-	const program = Program({ sys: {
-		readBytes: fileSys.readBytes,
-		readFile(path: string) {
-			const bytes = fileSys.readBytes(path);
-			try {
-				return decoder.decode(bytes);
-			} catch {
-				throw new InvalidUtf8Error(`${path}: invalid UTF-8`);
-			}
-		},
-	} });
+	const program = Program({ sys: fileSys });
 	let failed = false;
 	for (const srcFile of files) {
 		const resolved = resolve(srcFile);
