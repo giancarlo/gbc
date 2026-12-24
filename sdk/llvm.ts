@@ -1516,7 +1516,8 @@ ${members.join('\n')}
 					? 'declare void @exitHost(i32) noreturn "wasm-import-module"="env" "wasm-import-name"="exitHost"'
 					: 'declare void @exit(i32) noreturn');
 				cleanup();
-				instruction(`call void @${exit}(i32 ${scalarArgument(args[0] ?? unsupported(node), 'i32', node)})`);
+				const code = scalarArgument(args[0] ?? unsupported(node), 'i32', node);
+				instruction(`call void @${exit}(i32 ${entry?.testMode ? 1 : code})`);
 				instruction('unreachable');
 				label(`after.exit${nextBlock++}`);
 				return;

@@ -1236,6 +1236,35 @@ main {
 }
 
 function nativeLifecycleTests(s: TestApi) {
+	s.test('runtime.exit fails only the current test file on Wasm and native', a => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-exit-test-'));
+		const path = join(directory, 'exit.gb');
+		const other = join(directory, 'other.gb');
+		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { encoding: 'utf8', timeout: 10000 });
+		try {
+			writeFileSync(other, '#test { ok(false) } export target = (): Int32 { 5 }');
+			for (const flags of [[], ['--native']]) {
+				for (const code of [0, 7, 256]) {
+					writeFileSync(path, `#test { stop(); ok(false) } export stop = () { runtime.exit(${code}) }`);
+					for (const rest of [[], [other]]) {
+						const result = run('test', ...flags, path, ...rest);
+						a.equal(result.status, 1, result.stderr);
+						a.equal(result.stderr, `${path}: runtime.exit terminated tests prematurely\n`);
+						a.equal(result.stdout, rest.length ? `${other}: assertion failed\n2 failed\n` : '1 failed\n');
+					}
+				}
+				writeFileSync(path, '#test { ok(true) } export target = (): Int32 { 5 }');
+				const passed = run('test', ...flags, path);
+				a.equal(passed.status, 0, passed.stderr);
+				a.equal(passed.stdout, 'ok\n');
+			}
+			writeFileSync(path, 'main { runtime.exit(7) }');
+			a.equal(run('run', path).status, 7);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('matches direct Wasm initialization, exit, debug traces and test reporting', a => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-lifecycle-test-'));
 		const path = join(directory, 'entry.gb');

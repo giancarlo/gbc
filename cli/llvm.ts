@@ -81,6 +81,7 @@ export function runNativeTests(ir: string, write: (chunk: string) => void): void
 		}
 		if (result.signal) throw new Error('unreachable');
 		if (offset !== bytes.length) throw new Error('Invalid native test output');
+		if (result.status !== 0) throw new Error('runtime.exit terminated tests prematurely');
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}

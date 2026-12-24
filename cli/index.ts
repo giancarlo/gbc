@@ -222,7 +222,8 @@ function testCommand(files: string[], native: boolean): number {
 				process.stdout.write(`${srcFile}: ${chunk}\n`);
 			};
 			if (native && out.ir !== undefined) runNativeTests(out.ir, report);
-			else if (out.bytes) runWasm(out.bytes, report);
+			else if (out.bytes && !runWasm(out.bytes, report).completed)
+				throw new Error('runtime.exit terminated tests prematurely');
 		} catch (e) {
 			failures++;
 			console.error(`${srcFile}: ${e instanceof Error ? e.message : e}`);

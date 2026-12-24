@@ -53,6 +53,7 @@ declare const WebAssembly: {
  * invocation. Each `out` emission arrives as one `write` call.
  */
 export interface RunResult {
+	completed: boolean;
 	/** Memory size in 64KB pages after `main` returned. */
 	pages: number;
 	/** Code passed to `runtime.exit`; 0 when `main` ran to completion. */
@@ -252,12 +253,12 @@ export function runWasm(
 		throw new Error(
 			'module has no `main` export — built as a library? (its exports are host-callable instead)',
 		);
-	let exitCode = 0;
+	let exitCode: number | undefined;
 	try {
 		instance.exports.main();
 	} catch (e) {
 		if (e instanceof ExitSignal) exitCode = e.code;
 		else throw e;
 	}
-	return { pages: memory.buffer.byteLength / 65536, exitCode };
+	return { pages: memory.buffer.byteLength / 65536, completed: exitCode === undefined, exitCode: exitCode ?? 0 };
 }
