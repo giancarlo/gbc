@@ -794,6 +794,86 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		}
 	});
 
+	s.test('formats only the requested paths with spaces', a => {
+		const cwd = mkdtempSync(join(tmpdir(), 'gbc-fmt-'));
+		const fmt = (...args: string[]) => spawnSync(process.execPath, [executable, 'fmt', ...args], { cwd, encoding: 'utf8' });
+		const source = (name: string) => `${name} = true?1:false?2:3;\n`;
+		const formatted = (name: string) => `${name} = true ? 1\n: false ? 2\n: 3;\n`;
+		const read = (file: string) => readFileSync(join(cwd, file), 'utf8');
+		const combined = 'first.gb second.gb';
+		const other = 'another file.gb';
+		const checkShortNames = () => {
+			a.equal(read('first.gb'), source('a'));
+			a.equal(read('second.gb'), source('b'));
+		};
+		try {
+			writeFileSync(join(cwd, 'first.gb'), source('a'));
+			writeFileSync(join(cwd, 'second.gb'), source('b'));
+			writeFileSync(join(cwd, combined), source('c'));
+			const check = fmt('--check', combined);
+			a.equal(check.status, 1);
+			a.equal(check.stderr, `${combined}: formatting differs\n`);
+			const duplicate = fmt('--check', '--check', combined);
+			a.equal(duplicate.status, 1);
+			a.ok(duplicate.stderr.includes('Parameter check does not support multiple values'));
+			const invalid = fmt('--check first.gb', combined);
+			a.equal(invalid.status, 1);
+			a.ok(invalid.stderr.includes('Invalid flag: --check first.gb'));
+			checkShortNames();
+			a.equal(read(combined), source('c'));
+
+			a.equal(fmt(combined).status, 0);
+			a.equal(read(combined), formatted('c'));
+			checkShortNames();
+			rmSync(join(cwd, combined));
+			const missing = fmt(combined);
+			a.equal(missing.status, 1);
+			a.ok(missing.stderr.includes('ENOENT') && missing.stderr.includes(combined));
+			checkShortNames();
+
+			writeFileSync(join(cwd, combined), source('c'));
+			writeFileSync(join(cwd, other), source('d'));
+			a.equal(fmt(combined, other).status, 0);
+			a.equal(read(combined), formatted('c'));
+			a.equal(read(other), formatted('d'));
+			checkShortNames();
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('builds and runs with spaces in source and output directories', a => {
+		const cwd = mkdtempSync(join(tmpdir(), 'gbc-build-'));
+		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
+		const source = 'my project/main.gb';
+		const out = 'release files';
+		const artifact = join(out, 'main.wasm');
+		try {
+			mkdirSync(join(cwd, 'my project'));
+			writeFileSync(join(cwd, source), 'main { 42 >> out }');
+			mkdirSync(join(cwd, 'release'));
+			writeFileSync(join(cwd, 'release', 'sentinel'), 'keep');
+			for (const flags of [['--outdir', out], [`--outdir=${out}`]]) {
+				const build = run('build', source, ...flags);
+				a.equal(build.status, 0, build.stderr);
+				a.equal(readdirSync(cwd).sort().join(), 'my project,release,release files');
+				a.equal(readdirSync(join(cwd, out)).join(), 'main.wasm');
+				a.equal(readdirSync(join(cwd, 'my project')).join(), 'main.gb');
+				const result = run('run', artifact);
+				a.equal(result.status, 0, result.stderr);
+				a.equal(result.stdout, '42');
+				rmSync(join(cwd, out), { recursive: true });
+			}
+			const trailing = run('build', source, '--outdir');
+			a.equal(trailing.status, 0, trailing.stderr);
+			a.equal(readdirSync(cwd).sort().join(), 'main.wasm,my project,release');
+			a.equal(readdirSync(join(cwd, 'release')).join(), 'sentinel');
+			a.equal(readFileSync(join(cwd, 'release', 'sentinel'), 'utf8'), 'keep');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('formats a file through the CLI', a => {
 		const directory = mkdtempSync(join(tmpdir(), 'gbc-fmt-'));
 		const path = join(directory, 'input.gb');

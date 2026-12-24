@@ -313,7 +313,17 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 	return hasErrors ? 1 : 0;
 }
 
-const start = program('gbc', () => {
+function parseArguments(args: string[]) {
+	const values: string[] = [];
+	const store = (value: string) => String(values.push(value) - 1);
+	const tokens = args.map(arg => {
+		if (!arg.startsWith('-') || arg === '-' || arg === '--') return store(arg);
+		const equals = arg.indexOf('=');
+		const name = equals < 0 ? arg : arg.slice(0, equals);
+		const flag = name === '--llvm-wasm' ? '--_llvm_wasm' : name;
+		if (!/^--?\w+$/.test(flag)) throw new Error(`Invalid flag: ${arg}`);
+		return equals < 0 ? flag : `${flag}=${store(arg.slice(equals + 1))}`;
+	});
 	const options = parseParameters(
 		{
 			outdir: {
@@ -345,9 +355,20 @@ const start = program('gbc', () => {
 				type: 'boolean',
 			},
 		},
-		process.argv.slice(2).map(arg => arg === '--llvm-wasm' ? '--_llvm_wasm' : arg).join(' '),
+		tokens.join(' '),
 	);
+	function restore(index: string) {
+		const value = values[Number(index)];
+		if (value === undefined) throw new Error('Invalid argument index');
+		return value;
+	}
+	options.$ = options.$.map(restore);
+	if (options.outdir) options.outdir = restore(options.outdir);
+	return options;
+}
 
+const start = program('gbc', () => {
+	const options = parseArguments(process.argv.slice(2));
 	const [cmd, ...rest] = options.$;
 	const target = buildTarget(cmd, rest, options);
 	if (!target) {
