@@ -794,6 +794,36 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		}
 	});
 
+	s.test('fmt rejects invalid UTF-8 without changing source bytes', a => {
+		const cwd = mkdtempSync(join(tmpdir(), 'gbc-fmt-'));
+		const fmt = (...args: string[]) => spawnSync(process.execPath, [executable, 'fmt', ...args], { cwd, encoding: 'utf8' });
+		const bad = join(cwd, 'bad.gb'), good = join(cwd, 'good.gb');
+		const conditional = 'value = true?1:false?2:3;\n';
+		try {
+			for (const suffix of ['', conditional]) {
+				const bytes = Buffer.from(`x='caf\xe9';\n${suffix}`, 'latin1');
+				for (const args of [[], ['--check']]) {
+					writeFileSync(bad, bytes);
+					const result = fmt(...args, bad);
+					a.equal(result.status, 1);
+					a.ok(result.stderr.includes(bad) && result.stderr.includes('invalid UTF-8'));
+					a.ok(readFileSync(bad).equals(bytes));
+				}
+			}
+
+			const literal = "x='café\uFFFD';\n";
+			const expected = Buffer.from(literal + 'value = true ? 1\n: false ? 2\n: 3;\n');
+			for (const args of [[], [bad]]) {
+				writeFileSync(good, literal + conditional);
+				a.equal(fmt(...args, good).status, args.length ? 1 : 0);
+				a.ok(readFileSync(good).equals(expected));
+				a.equal(fmt('--check', good).status, 0);
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('formats only the requested paths with spaces', a => {
 		const cwd = mkdtempSync(join(tmpdir(), 'gbc-fmt-'));
 		const fmt = (...args: string[]) => spawnSync(process.execPath, [executable, 'fmt', ...args], { cwd, encoding: 'utf8' });

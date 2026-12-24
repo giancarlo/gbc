@@ -237,12 +237,33 @@ function testCommand(files: string[], native: boolean): number {
 	return 0;
 }
 
+class InvalidUtf8Error extends Error {}
+
 function formatCommand(files: string[], check: boolean): number {
-	const program = Program({ sys: fileSys });
+	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+	const program = Program({ sys: {
+		readBytes: fileSys.readBytes,
+		readFile(path: string) {
+			const bytes = fileSys.readBytes(path);
+			try {
+				return decoder.decode(bytes);
+			} catch {
+				throw new InvalidUtf8Error(`${path}: invalid UTF-8`);
+			}
+		},
+	} });
 	let failed = false;
 	for (const srcFile of files) {
 		const resolved = resolve(srcFile);
-		const formatted = program.formatFile(resolved);
+		let formatted;
+		try {
+			formatted = program.formatFile(resolved);
+		} catch (error) {
+			if (!(error instanceof InvalidUtf8Error)) throw error;
+			console.error(error.message);
+			failed = true;
+			continue;
+		}
 		if (formatted.errors.length) {
 			for (const error of formatted.errors) console.error(formatError(error));
 			failed = true;
