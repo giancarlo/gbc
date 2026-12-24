@@ -77,7 +77,7 @@ function runCommand(files: string[], debug = false): number {
 	return 0;
 }
 
-function trackInputs(files: string[]) {
+function trackArtifacts(files: string[]) {
 	const inputs = new Set(files.map(file => resolve(file)));
 	const track = <T>(read: (path: string) => T) => (path: string) => {
 		const data = read(path);
@@ -85,7 +85,15 @@ function trackInputs(files: string[]) {
 		return data;
 	};
 	const sys = { readFile: track(fileSys.readFile), readBytes: track(fileSys.readBytes) };
-	return { inputs, sys };
+	const owners = new Map<string, string>();
+	function claim(entry: string, output: string, label?: string) {
+		protectInputs(inputs, output, label);
+		const owner = owners.get(output);
+		if (owner !== undefined && owner !== entry)
+			throw new Error(`${output} already claimed by ${owner}`);
+		owners.set(output, entry);
+	}
+	return { claim, sys };
 }
 
 function* prepareEntries<T>(files: string[], compile: (file: string) => T) {
@@ -126,7 +134,7 @@ function protectInputs(inputs: Set<string>, output: string, label = output) {
 function buildCommand(
 	files: string[], outdir: string | undefined, debug: boolean, target: NonNullable<CompileOptions['target']>,
 ): number {
-	const { inputs, sys } = trackInputs(files);
+	const { claim, sys } = trackArtifacts(files);
 	const entries = prepareEntries(files, srcFile => {
 		const resolved = resolve(srcFile);
 		const { errors, bytes, ir, hasMain } = Program({ debug, sys }).compileFile(resolved, {
@@ -145,11 +153,11 @@ function buildCommand(
 		const output = join(dir, basename(resolved, extname(resolved)) + (native ? '' : '.wasm'));
 		try {
 			if (out.ir !== undefined) {
-				protectInputs(inputs, output, native ? 'Native output' : 'LLVM Wasm output');
+				claim(resolved, output, native ? 'Native output' : 'LLVM Wasm output');
 				(native ? buildNative : buildLlvmWasm)(out.ir, output);
 			} else if (out.bytes) {
 				mkdirSync(dir, { recursive: true });
-				protectInputs(inputs, output, 'Wasm output');
+				claim(resolved, output, 'Wasm output');
 				writeFileSync(output, out.bytes);
 			}
 			process.stdout.write(`${output}${out.hasMain ? '' : ' (library exports, no main)'}\n`);
@@ -164,7 +172,7 @@ function buildCommand(
 /** `gbc library entry.gb` — validate the closure, seal it into a `.gbm`
  * bundle (checked graphs + closure hashes) for dependency-free distribution. */
 function libraryCommand(files: string[], outdir: string | undefined): number {
-	const { inputs, sys } = trackInputs(files);
+	const { claim, sys } = trackArtifacts(files);
 	const entries = prepareEntries(files, srcFile => {
 		const resolved = resolve(srcFile);
 		return { srcFile, resolved, out: Program({ sys }).buildLibrary(resolved) };
@@ -178,7 +186,7 @@ function libraryCommand(files: string[], outdir: string | undefined): number {
 		const outFile = join(dir, `${basename(resolved, extname(resolved))}.gbm`);
 		try {
 			mkdirSync(dir, { recursive: true });
-			protectInputs(inputs, outFile, 'Library output');
+			claim(resolved, outFile, 'Library output');
 			writeFileSync(outFile, out.bundle);
 		} catch (error) {
 			console.error(`${srcFile}: ${error instanceof Error ? error.message : error}`);
@@ -265,7 +273,7 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 	// Bare `gbc x.gb` — module-aware check: a main-less file validates as
 	// a library module; with `main` it compiles as a program. Artifacts
 	// only with --outdir.
-	const { inputs, sys } = trackInputs(files);
+	const { claim, sys } = trackArtifacts(files);
 	const program = Program({ sys, debug });
 	let hasErrors = false;
 
@@ -285,8 +293,8 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 			const js = bytes && join(outdir, `${stem}.js`);
 			const types = emitTypes && join(outdir, `${stem}.d.ts`);
 			try {
-				if (js) protectInputs(inputs, js);
-				if (types) protectInputs(inputs, types);
+				if (js) claim(resolvedFile, js);
+				if (types) claim(resolvedFile, types);
 			} catch (error) {
 				console.error(`${resolvedFile}: ${error instanceof Error ? error.message : error}`);
 				return 1;

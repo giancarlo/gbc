@@ -114,15 +114,76 @@ export default spec('gbc', s => {
 		['.wasm', 'build'], ['.gbm', 'library'], ['.js'], ['.d.ts', '--types'],
 		['', 'build', '--native'], ['.wasm', 'build', '--llvm-wasm'],
 	]) {
-		for (const first of [true, false]) s.test(`cross-entry collision: ${args.join(' ')} ${suffix} first=${first}`, a => {
-			const cwd = mkdtempSync(join(process.cwd(), '.gbc-cross-'));
+		function fixture(cwd: string, a: TestApi) {
 			const run = (...params: string[]) => spawnSync(process.execPath, [executable, ...params], {
 				cwd, encoding: 'utf8', env: { ...process.env, PATH: cwd },
 			});
 			const file = (name: string) => join(cwd, name);
 			const tool = (name: string, body: string) => writeFileSync(file(name),
 				`#!${process.execPath}\n${body}\n`, { mode: 0o755 });
+			if (args.length === 2) {
+				tool('opt', "import fs from 'node:fs'; fs.appendFileSync('calls', 'opt'); process.stdin.resume()");
+				tool('llc', 'process.stdin.resume()');
+				const target = (process.arch === 'x64' ? 'x86_64' : 'aarch64') +
+					(process.platform === 'linux' ? '-linux-gnu' : '-apple-darwin');
+				tool(process.platform === 'linux' ? 'cc' : 'xcrun',
+					`import fs from 'node:fs'; if (process.argv.includes('-o')) fs.writeFileSync(process.argv.at(-1), 'binary'); else console.log('${target}')`);
+				if (args.includes('--llvm-wasm')) {
+					writeFileSync(file('fixture.gb'), 'main { 1 >> out }');
+					const direct = run('build', 'fixture.gb');
+					a.equal(direct.status, 0, direct.stderr);
+					tool('wasm-ld', "import fs from 'node:fs'; fs.copyFileSync('fixture.wasm', process.argv.at(-1))");
+				}
+			}
+			return { file, run };
+		}
+
+		s.test(`same-stem outputs: ${args.join(' ')} ${suffix}`, a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-outputs-'));
 			try {
+				const entries = ['a/main.gb', 'b/main.gb'] as const;
+				for (const [index, dir] of ['a', 'b'].entries()) {
+					mkdirSync(join(cwd, dir));
+					const main = suffix === '.gbm' ? '' : `main { ${index + 1} >> out }`;
+					writeFileSync(join(cwd, dir, 'main.gb'), `export ${dir} = (): Int32 { ${index + 1} }; ${main}`);
+				}
+				writeFileSync(join(cwd, 'b.gb'), readFileSync(join(cwd, entries[1])));
+				const { file, run } = fixture(cwd, a);
+				const emit = (...files: string[]) => run(...args, '--outdir', 'out', ...files);
+				const distinct = emit(entries[0], 'b.gb');
+				a.equal(distinct.status, 0, distinct.stderr);
+				a.ok(readFileSync(file('out/b' + suffix)).length);
+				const output = file('out/main' + suffix);
+				const primary = suffix === '.d.ts' ? file('out/main.js') : output;
+				const paths = primary === output ? [output] : [primary, output];
+				const snapshot = () => paths.map(path => ({ path, bytes: readFileSync(path) }));
+				for (const [first, second, value] of [[...entries, '1'], [entries[1], entries[0], '2']] as const) {
+					const before = snapshot();
+					const single = emit(first);
+					a.equal(single.status, 0, single.stderr);
+					if (value === '2' && args.length !== 2)
+						for (const { path, bytes } of before) a.ok(!readFileSync(path).equals(bytes));
+					const expected = snapshot();
+					for (const path of paths) rmSync(path);
+					writeFileSync(file('calls'), '');
+					const result = emit(first, second);
+					a.equal(result.status, 1, result.stderr);
+					for (const path of [...entries, primary])
+						a.ok(result.stderr.includes(path), result.stderr);
+					a.equal(result.stdout, single.stdout);
+					for (const { path, bytes } of expected) a.ok(readFileSync(path).equals(bytes));
+					if (args.length === 2) a.equal(readFileSync(file('calls'), 'utf8'), 'opt');
+					if (suffix === '.wasm' && args.length === 1) a.equal(run('run', output).stdout, value);
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
+
+		for (const first of [true, false]) s.test(`cross-entry collision: ${args.join(' ')} ${suffix} first=${first}`, a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-cross-'));
+			try {
+				const { file, run } = fixture(cwd, a);
 				mkdirSync(file('out'));
 				writeFileSync(file('dep.gb'), 'export value = (): Int32 { 42 };');
 				const bundle = suffix === '.js';
@@ -135,19 +196,6 @@ export default spec('gbc', s => {
 					? `export readValue = (): Int32 { ${value} };` : `main { ${value} >> out }`;
 				writeFileSync(file('a.gb'), entry('1'));
 				writeFileSync(file('b.gb'), `#importmap { @lib = './${dep}'; }\nlib = @lib;\n${entry('lib.value()')}`);
-				if (args.length === 2) {
-					tool('opt', "import fs from 'node:fs'; fs.appendFileSync('calls', 'opt'); process.stdin.resume()");
-					tool('llc', 'process.stdin.resume()');
-					const target = (process.arch === 'x64' ? 'x86_64' : 'aarch64') +
-						(process.platform === 'linux' ? '-linux-gnu' : '-apple-darwin');
-					tool(process.platform === 'linux' ? 'cc' : 'xcrun',
-						`import fs from 'node:fs'; if (process.argv.includes('-o')) fs.writeFileSync(process.argv.at(-1), 'binary'); else console.log('${target}')`);
-					if (args.includes('--llvm-wasm')) {
-						const direct = run('build', 'b.gb');
-						a.equal(direct.status, 0, direct.stderr);
-						tool('wasm-ld', "import fs from 'node:fs'; fs.copyFileSync('b.wasm', process.argv.at(-1))");
-					}
-				}
 				writeFileSync(file('calls'), '');
 				const alias = file('out/a' + suffix);
 				(bundle || suffix === '.d.ts' ? symlinkSync : linkSync)(file(dep), alias);
