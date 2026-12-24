@@ -110,6 +110,87 @@ export default spec('gbc', s => {
 	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
 	const hasLinker = !(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT');
 
+	for (const [suffix, ...args] of [
+		['.wasm', 'build'], ['.gbm', 'library'], ['.js'], ['.d.ts', '--types'],
+		['', 'build', '--native'], ['.wasm', 'build', '--llvm-wasm'],
+	]) {
+		for (const first of [true, false]) s.test(`cross-entry collision: ${args.join(' ')} ${suffix} first=${first}`, a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-cross-'));
+			const run = (...params: string[]) => spawnSync(process.execPath, [executable, ...params], {
+				cwd, encoding: 'utf8', env: { ...process.env, PATH: cwd },
+			});
+			const file = (name: string) => join(cwd, name);
+			const tool = (name: string, body: string) => writeFileSync(file(name),
+				`#!${process.execPath}\n${body}\n`, { mode: 0o755 });
+			try {
+				mkdirSync(file('out'));
+				writeFileSync(file('dep.gb'), 'export value = (): Int32 { 42 };');
+				const bundle = suffix === '.js';
+				if (bundle) {
+					const result = run('library', 'dep.gb');
+					a.equal(result.status, 0, result.stderr);
+				}
+				const dep = bundle ? 'dep.gbm' : 'dep.gb';
+				const entry = (value: string) => suffix === '.gbm'
+					? `export readValue = (): Int32 { ${value} };` : `main { ${value} >> out }`;
+				writeFileSync(file('a.gb'), entry('1'));
+				writeFileSync(file('b.gb'), `#importmap { @lib = './${dep}'; }\nlib = @lib;\n${entry('lib.value()')}`);
+				if (args.length === 2) {
+					tool('opt', "import fs from 'node:fs'; fs.appendFileSync('calls', 'opt'); process.stdin.resume()");
+					tool('llc', 'process.stdin.resume()');
+					const target = (process.arch === 'x64' ? 'x86_64' : 'aarch64') +
+						(process.platform === 'linux' ? '-linux-gnu' : '-apple-darwin');
+					tool(process.platform === 'linux' ? 'cc' : 'xcrun',
+						`import fs from 'node:fs'; if (process.argv.includes('-o')) fs.writeFileSync(process.argv.at(-1), 'binary'); else console.log('${target}')`);
+					if (args.includes('--llvm-wasm')) {
+						const direct = run('build', 'b.gb');
+						a.equal(direct.status, 0, direct.stderr);
+						tool('wasm-ld', "import fs from 'node:fs'; fs.copyFileSync('b.wasm', process.argv.at(-1))");
+					}
+				}
+				writeFileSync(file('calls'), '');
+				const alias = file('out/a' + suffix);
+				(bundle || suffix === '.d.ts' ? symlinkSync : linkSync)(file(dep), alias);
+				const before = ['a.gb', 'b.gb', dep, 'out/a' + suffix].map(name => [file(name), readFileSync(file(name))] as const);
+				const safe = file('out/b' + suffix);
+				writeFileSync(safe, 'old');
+				const order = first ? ['a.gb', 'b.gb'] : ['b.gb', 'a.gb'];
+				const result = run(...args, '--outdir', 'out', ...order);
+				a.equal(result.status, 1, result.stderr);
+				a.ok(result.stderr.includes('overwrite source'), result.stderr);
+				a.ok(result.stderr.includes('--outdir'), result.stderr);
+				for (const [path, bytes] of before) a.ok(readFileSync(path).equals(bytes));
+				a.equal(readFileSync(safe, 'utf8') === 'old', first);
+				if (suffix === '.d.ts') a.ok(!readdirSync(file('out')).includes('a.js'));
+				if (first || suffix !== '.d.ts') a.equal(result.stdout, first || bundle ? '' : safe + '\n');
+				a.equal(readFileSync(file('calls'), 'utf8'), !first && args.length === 2 ? 'opt' : '');
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
+	}
+
+	s.test('only bare checks continue emitting after a compile error', a => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-order-'));
+		try {
+			writeFileSync(join(cwd, 'bad.gb'), 'export broken = ;');
+			writeFileSync(join(cwd, 'ok.gb'), 'export value = (): Int32 { 1 };');
+			for (const args of [['build'], ['library'], []]) {
+				const files = ['bad.gb', 'ok.gb'];
+				if (args.length) files.push('missing.gb');
+				const result = spawnSync(process.execPath, [executable, ...args, '--outdir', 'out', ...files], { cwd, encoding: 'utf8' });
+				a.ok(!result.stderr.includes('missing.gb'), result.stderr);
+				a.equal(result.status, 1);
+				a.ok(result.stderr.includes('Expected value'), result.stderr);
+				a.equal(result.stdout, '');
+				a.equal(readdirSync(cwd).includes('out'), !args.length);
+			}
+			a.ok(readFileSync(join(cwd, 'out/ok.js')).length);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('bare --outdir protects all inputs before writing either artifact', a => {
 		const cwd = mkdtempSync(join(process.cwd(), '.gbc-bare-test-'));
 		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });

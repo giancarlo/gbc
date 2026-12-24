@@ -88,6 +88,20 @@ function trackInputs(files: string[]) {
 	return { inputs, sys };
 }
 
+function* prepareEntries<T>(files: string[], compile: (file: string) => T) {
+	const entries = files.map(file => {
+		try {
+			return { ok: true as const, result: compile(file) };
+		} catch (error) {
+			return { ok: false as const, error };
+		}
+	});
+	for (const entry of entries) {
+		if (!entry.ok) throw entry.error;
+		yield entry.result;
+	}
+}
+
 function outputStat(output: string) {
 	return statSync(output, { bigint: true, throwIfNoEntry: false });
 }
@@ -112,13 +126,16 @@ function protectInputs(inputs: Set<string>, output: string, label = output) {
 function buildCommand(
 	files: string[], outdir: string | undefined, debug: boolean, target: NonNullable<CompileOptions['target']>,
 ): number {
-	for (const srcFile of files) {
+	const { inputs, sys } = trackInputs(files);
+	const entries = prepareEntries(files, srcFile => {
 		const resolved = resolve(srcFile);
-		const tracked = target === 'llvm-wasm' ? undefined : trackInputs(files);
-		const out = Program({ debug, sys: tracked?.sys ?? fileSys }).compileFile(resolved, {
+		const { errors, bytes, ir, hasMain } = Program({ debug, sys }).compileFile(resolved, {
 			requireMain: target !== 'wasm',
 			target, nativeOS,
 		});
+		return { srcFile, resolved, out: { errors, bytes, ir, hasMain } };
+	});
+	for (const { srcFile, resolved, out } of entries) {
 		if (out.errors.length || (target === 'wasm' ? !out.bytes : out.ir === undefined)) {
 			for (const e of out.errors) console.error(formatError(e));
 			return 1;
@@ -128,13 +145,11 @@ function buildCommand(
 		const output = join(dir, basename(resolved, extname(resolved)) + (native ? '' : '.wasm'));
 		try {
 			if (out.ir !== undefined) {
-				if (tracked) protectInputs(tracked.inputs, output, 'Native output');
-				else if (output === resolved || sameFile(resolved, outputStat(output)))
-					throw new Error('LLVM Wasm output would overwrite source; choose a different --outdir');
+				protectInputs(inputs, output, native ? 'Native output' : 'LLVM Wasm output');
 				(native ? buildNative : buildLlvmWasm)(out.ir, output);
-			} else if (out.bytes && tracked) {
+			} else if (out.bytes) {
 				mkdirSync(dir, { recursive: true });
-				protectInputs(tracked.inputs, output, 'Wasm output');
+				protectInputs(inputs, output, 'Wasm output');
 				writeFileSync(output, out.bytes);
 			}
 			process.stdout.write(`${output}${out.hasMain ? '' : ' (library exports, no main)'}\n`);
@@ -149,10 +164,12 @@ function buildCommand(
 /** `gbc library entry.gb` — validate the closure, seal it into a `.gbm`
  * bundle (checked graphs + closure hashes) for dependency-free distribution. */
 function libraryCommand(files: string[], outdir: string | undefined): number {
-	for (const srcFile of files) {
+	const { inputs, sys } = trackInputs(files);
+	const entries = prepareEntries(files, srcFile => {
 		const resolved = resolve(srcFile);
-		const { inputs, sys } = trackInputs(files);
-		const out = Program({ sys }).buildLibrary(resolved);
+		return { srcFile, resolved, out: Program({ sys }).buildLibrary(resolved) };
+	});
+	for (const { srcFile, resolved, out } of entries) {
 		if (out.errors.length || !out.bundle) {
 			for (const e of out.errors) console.error(e.message);
 			return 1;
@@ -252,19 +269,20 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 	const program = Program({ sys, debug });
 	let hasErrors = false;
 
-	const sources = files.map(file => resolve(file));
 	const outdir = dir && resolve(dir);
-	for (const resolvedFile of sources) {
-		const out = program.compileFile(resolvedFile, {
-			requireMain: false,
-		});
-
-		if (out.errors.length) {
+	const compile = (file: string) => {
+		const resolvedFile = resolve(file);
+		const { errors, bytes, ast } = program.compileFile(resolvedFile, { requireMain: false });
+		return { resolvedFile, errors: errors.slice(), bytes, root: emitTypes ? ast : undefined };
+	};
+	const entries = outdir ? prepareEntries(files, compile) : files.values().map(compile);
+	for (const { resolvedFile, errors, bytes, root } of entries) {
+		if (errors.length) {
 			hasErrors = true;
-			for (const e of out.errors) console.error(formatError(e));
+			for (const e of errors) console.error(formatError(e));
 		} else if (outdir) {
 			const stem = basename(resolvedFile, extname(resolvedFile));
-			const js = out.bytes && join(outdir, `${stem}.js`);
+			const js = bytes && join(outdir, `${stem}.js`);
 			const types = emitTypes && join(outdir, `${stem}.d.ts`);
 			try {
 				if (js) protectInputs(inputs, js);
@@ -274,10 +292,10 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 				return 1;
 			}
 			mkdirSync(outdir, { recursive: true });
-			if (js && out.bytes) writeFileSync(js, out.bytes);
-			if (types) {
-				const dts = program.compileTypes(out.ast);
-				console.log(ast(out.ast));
+			if (js) writeFileSync(js, bytes);
+			if (types && root) {
+				const dts = program.compileTypes(root);
+				console.log(ast(root));
 				console.log(dts);
 				writeFileSync(types, dts);
 			}
