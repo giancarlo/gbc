@@ -1,7 +1,7 @@
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -137,6 +137,109 @@ export default spec('gbc', s => {
 			}
 			return { file, run };
 		}
+
+		if (args[0] === 'build' || args[0] === 'library') s.test(`aliased outputs: ${args.join(' ')}`, a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-alias-'));
+			try {
+				const { file, run } = fixture(cwd, a);
+				const emit = (...entries: string[]) => run(...args, '--outdir', 'out', ...entries);
+				const output = (name: string) => file('out/' + name + suffix);
+				const direct = suffix === '.wasm' && args.length === 1;
+				for (const [name, value] of [['a', 1], ['b', 2]] as const)
+					writeFileSync(file(name + '.gb'), suffix === '.gbm'
+						? `export ${name} = (): Int32 { ${value} };` : `main { ${value} >> out }`);
+				if (direct) {
+					a.equal(emit('a.gb', 'b.gb').status, 0);
+					a.equal(run('run', output('a')).stdout, '1');
+					a.equal(run('run', output('b')).stdout, '2');
+					a.equal(emit('a.gb', 'a.gb').status, 0);
+					a.equal(run('run', output('a')).stdout, '1');
+				}
+				for (const [first, second] of [['a', 'b'], ['b', 'a']] as const) {
+					if (!direct && first === 'b') break;
+					const one = output(first), two = output(second);
+					const single = emit(first + '.gb');
+					a.equal(single.status, 0, single.stderr);
+					const expected = readFileSync(one);
+					for (const kind of ['hard', 'symbolic', 'missing']) {
+						rmSync(one, { force: true });
+						rmSync(two, { force: true });
+						if (kind === 'missing') {
+							symlinkSync('missing', one);
+							symlinkSync('missing', two);
+						} else {
+							writeFileSync(one, 'seed');
+							(kind === 'hard' ? linkSync : symlinkSync)(one, two);
+						}
+						writeFileSync(file('calls'), '');
+						const result = emit(first + '.gb', second + '.gb');
+						a.equal(result.status, 1, kind + result.stderr);
+						for (const path of [one, two, 'a.gb', 'b.gb'])
+							a.ok(result.stderr.includes(path), result.stderr);
+						a.equal(result.stdout, single.stdout);
+						a.ok(readFileSync(one).equals(expected));
+						if (direct) a.equal(run('run', one).stdout, first === 'a' ? '1' : '2');
+						if (args.length === 2) a.equal(readFileSync(file('calls'), 'utf8'), 'opt');
+						unlinkSync(one);
+						unlinkSync(two);
+						rmSync(file('out/missing'), { force: true });
+					}
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
+
+		if (suffix === '.d.ts') for (const [name, alternate] of [['a', 'A'], ['café', 'cafe\u0301']] as const) {
+			s.test(`missing type siblings respect filesystem spelling: ${name}`, a => {
+				const cwd = mkdtempSync(join(process.cwd(), '.gbc-case-'));
+				try {
+					const { file, run } = fixture(cwd, a);
+					writeFileSync(file(name + '.gb'), 'main { 1 >> out }');
+					symlinkSync(alternate + '.js', file(name + '.d.ts'));
+					const aliases = existsSync(file(alternate + '.gb'));
+					const result = run('--types', '--outdir', '.', name + '.gb');
+					a.equal(result.status, aliases ? 1 : 0, result.stderr);
+					if (aliases) {
+						for (const ext of ['.js', '.d.ts', '.gb']) a.ok(result.stderr.includes(name + ext), result.stderr);
+						a.ok(!existsSync(file(name + '.js')));
+					} else {
+						a.ok(readFileSync(file(name + '.js')).length);
+						a.ok(existsSync(file(alternate + '.js')));
+					}
+				} finally {
+					rmSync(cwd, { recursive: true, force: true });
+				}
+			});
+		}
+
+		if (suffix === '.d.ts') s.test('aliased type siblings', a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-types-'));
+			try {
+				const { file, run } = fixture(cwd, a);
+				const js = file('a.js'), types = file('a.d.ts');
+				writeFileSync(file('a.gb'), 'main { 1 >> out }');
+				for (const kind of ['hard', 'symbolic', 'sibling', 'missing']) {
+					const seeded = kind === 'hard' || kind === 'symbolic';
+					if (seeded) writeFileSync(js, 'seed');
+					if (kind === 'missing') {
+						symlinkSync('missing', js);
+						symlinkSync('missing', types);
+					} else (kind === 'hard' ? linkSync : symlinkSync)(js, types);
+					const result = run('--types', '--outdir', '.', 'a.gb');
+					a.equal(result.status, 1, kind + result.stderr);
+					for (const path of [js, types, 'a.gb']) a.ok(result.stderr.includes(path), result.stderr);
+					a.equal(result.stdout, '');
+					for (const path of [types, js]) {
+						if (seeded) a.equal(readFileSync(path, 'utf8'), 'seed');
+						else a.ok(!existsSync(path));
+						if (path !== js || kind !== 'sibling') unlinkSync(path);
+					}
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
 
 		s.test(`same-stem outputs: ${args.join(' ')} ${suffix}`, a => {
 			const cwd = mkdtempSync(join(process.cwd(), '.gbc-outputs-'));

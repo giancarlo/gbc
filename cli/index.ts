@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { randomFillSync } from 'node:crypto';
-import { openSync, closeSync, readSync, writeSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'fs';
+import { openSync, closeSync, readSync, writeSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmdirSync, lstatSync, readlinkSync, realpathSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
-import { basename, extname, join, resolve } from 'path';
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'path';
 
 import { parseParameters, program } from '@cxl/program';
 import { loadCompiler, type CompileOptions } from '../compiler/program.js';
@@ -86,12 +86,31 @@ function trackArtifacts(files: string[]) {
 	};
 	const sys = { readFile: track(fileSys.readFile), readBytes: track(fileSys.readBytes) };
 	const owners = new Map<string, string>();
+	const identities = new Map<string, string>();
+	const spellings = new Map<string, string[]>();
+	const pending = new Set<string>();
+	let pendingEntry: string | undefined;
 	function claim(entry: string, output: string, label?: string) {
-		protectInputs(inputs, output, label);
+		const destination = outputStat(output);
+		protectInputs(inputs, output, destination, label);
 		const owner = owners.get(output);
 		if (owner !== undefined && owner !== entry)
 			throw new Error(`${output} already claimed by ${owner}`);
+		if (pendingEntry !== entry) {
+			for (const path of pending) {
+				const published = outputStat(path);
+				if (published) identities.set(fileId(published), path);
+			}
+			pending.clear();
+			pendingEntry = entry;
+		}
+		const identity = destination ? fileId(destination) : prospectiveId(missingTarget(output), spellings);
+		const prior = identities.get(identity);
+		if (prior !== undefined && prior !== output)
+			throw new Error(`${output} for ${entry} aliases ${prior} already claimed by ${owners.get(prior)}`);
 		owners.set(output, entry);
+		identities.set(identity, output);
+		pending.add(output);
 	}
 	return { claim, sys };
 }
@@ -114,18 +133,59 @@ function outputStat(output: string) {
 	return statSync(output, { bigint: true, throwIfNoEntry: false });
 }
 
-function sameFile(source: string, destination: ReturnType<typeof outputStat>): boolean {
-	if (!destination) return false;
-	const input = statSync(source, { bigint: true });
-	return input.dev === destination.dev && input.ino === destination.ino;
+function missingTarget(path: string): string {
+	const parent = dirname(path);
+	if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+		const target = readlinkSync(path);
+		return missingTarget(isAbsolute(target) ? target : parent + sep + target);
+	}
+	const directory = outputStat(parent) ? realpathSync.native(parent) : missingTarget(parent);
+	return join(directory, basename(path));
 }
 
-function protectInputs(inputs: Set<string>, output: string, label = output) {
-	const destination = outputStat(output);
+function prospectiveId(target: string, spellings: Map<string, string[]>) {
+	const directory = dirname(target);
+	const folded = join(directory, basename(target).normalize().toUpperCase());
+	const candidates = spellings.get(folded);
+	if (!candidates) {
+		spellings.set(folded, [target]);
+		return target;
+	}
+	if (candidates.includes(target)) return target;
+	const probe = mkdtempSync(join(directory, '.gbc-case-'));
+	const sample = join(probe, basename(target));
+	try {
+		mkdirSync(sample);
+		try {
+			for (const prior of candidates)
+				if (outputStat(join(probe, basename(prior)))) return prior;
+			candidates.push(target);
+			return target;
+		} finally {
+			rmdirSync(sample);
+		}
+	} finally {
+		rmdirSync(probe);
+	}
+}
+
+type Destination = ReturnType<typeof outputStat>;
+
+function fileId(file: NonNullable<Destination>) {
+	return `${file.dev}:${file.ino}`;
+}
+
+function protectInputs(inputs: Set<string>, output: string, destination: Destination, label = output) {
 	if (!destination && !inputs.has(output)) return;
 	for (const source of inputs)
 		if (output === source || sameFile(source, destination))
 			throw new Error(`${label} would overwrite source ${source}; choose a different --outdir`);
+}
+
+function sameFile(source: string, destination: Destination): boolean {
+	if (!destination) return false;
+	const input = statSync(source, { bigint: true });
+	return input.dev === destination.dev && input.ino === destination.ino;
 }
 
 /** `gbc build entry.gb` — fuse the entry and its imports into one wasm.
