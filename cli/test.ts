@@ -1,7 +1,7 @@
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, readlinkSync, statSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -938,6 +938,127 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 			const valid = run('run', entry);
 			a.equal(valid.status, 0, valid.stderr);
 			a.equal(valid.stdout, 'café\uFFFD');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('fmt stages complete files and recovers from replacement failures', a => {
+		const cwd = mkdtempSync(join(tmpdir(), 'gbc-fmt-'));
+		const path = join(cwd, 'input.gb'), alias = join(cwd, 'alias.gb'), next = join(cwd, 'next.gb');
+		const input = 'a = true?1:false?2:3;\n', output = 'a = true ? 1\n: false ? 2\n: 3;\n';
+		const preload = join(cwd, 'fault.cjs');
+		const run = (fault: string, ...files: string[]) => spawnSync(process.execPath,
+			['--require', preload, executable, 'fmt', ...files],
+			{ cwd, encoding: 'utf8', env: { ...process.env, FAULT: fault } });
+		const stages = () => readdirSync(cwd).filter(name => name.startsWith('.gbc-fmt-'));
+		try {
+			writeFileSync(preload, `
+const fs = require('node:fs');
+const fault = process.env.FAULT;
+const stage = path => String(path).includes('.gbc-fmt-');
+const fail = reason => { throw Error(reason); };
+const { writeFileSync, statSync } = fs;
+if (fault.startsWith('ENOSPC')) {
+	let first = true;
+	fs.writeFileSync = (path, data, options) => {
+		if (!first) return writeFileSync(path, data, options);
+		first = false;
+		writeFileSync(path, data.slice(0, 8), options);
+		fail('ENOSPC');
+	};
+}
+if (fault.endsWith('cleanup')) fs.rmSync = () => fail('cleanup denied');
+if (['accessSync', 'mkdtempSync', 'chmodSync', 'renameSync'].includes(fault))
+	fs[fault] = () => fail(fault + ' denied');
+let restored = false;
+fs.statSync = (path, ...args) => {
+	const info = statSync(path, ...args);
+	if (fault === 'special' && String(path).endsWith('input.gb')) info.isFile = () => false;
+	if (stage(path)) {
+		if (fault.startsWith('owner') && !restored) info.uid++;
+		if (fault === 'mode') info.mode ^= 1;
+	}
+	return info;
+};
+if (fault.startsWith('owner')) fs.chownSync = (path, uid, gid) => {
+	if (fault === 'owner denied') fail(fault);
+	const info = statSync('input.gb');
+	restored = uid === info.uid && gid === info.gid;
+};
+require('node:module').syncBuiltinESMExports();
+`);
+			writeFileSync(path, input);
+			chmodSync(path, 0o640);
+			const metadata = (file = path) => {
+				const { uid, gid, mode } = statSync(file);
+				return [uid, gid, mode].join();
+			};
+			const original = metadata();
+			const unchanged = (status: number, reason: string, fault: string, ...args: string[]) => {
+				const before = statSync(path), bytes = readFileSync(path);
+				const result = run(fault, ...args);
+				a.equal(result.status, status);
+				if (reason) a.ok(result.stderr.includes(path) && result.stderr.includes(reason));
+				else a.equal(result.stderr, '');
+				a.ok(readFileSync(path).equals(bytes));
+				a.equal(statSync(path).ino, before.ino);
+				a.equal(statSync(path).mtimeMs, before.mtimeMs);
+				a.equal(metadata(), [before.uid, before.gid, before.mode].join());
+				a.equal(stages().length, fault.endsWith('cleanup') ? 1 : 0);
+				return result.stderr;
+			};
+			writeFileSync(next, input);
+			unchanged(1, 'ENOSPC', 'ENOSPC', path, next);
+			a.equal(readFileSync(next, 'utf8'), output);
+			for (const name of ['accessSync', 'mkdtempSync', 'chmodSync', 'renameSync'])
+				unchanged(1, name + ' denied', name, path);
+			unchanged(1, 'regular file', 'special', path);
+			unchanged(1, 'owner denied', 'owner denied', path);
+			unchanged(1, 'metadata', 'mode', path);
+			chmodSync(path, 0o4640);
+			unchanged(1, 'setuid', '', path);
+			chmodSync(path, 0o640);
+			linkSync(path, alias);
+			unchanged(1, 'hard link', '', path);
+			a.equal(statSync(alias).ino, statSync(path).ino);
+			a.equal(readFileSync(alias, 'utf8'), input);
+			unlinkSync(alias);
+			unchanged(1, 'formatting differs', 'ENOSPC', '--check', path);
+			const errors = unchanged(1, 'ENOSPC', 'ENOSPC cleanup', path);
+			a.ok(errors.includes('cleanup denied'));
+			const partial = join(cwd, stages().join());
+			a.equal(readFileSync(join(partial, 'source'), 'utf8'), input.slice(0, 8));
+			rmSync(partial, { recursive: true });
+
+			const nested = join(cwd, 'nested');
+			mkdirSync(join(nested, 'dir'), { recursive: true });
+			const target = join(nested, 'input.gb');
+			writeFileSync(target, input);
+			chmodSync(target, 0o640);
+			symlinkSync('nested/dir', join(cwd, 'sub'));
+			symlinkSync('sub/../input.gb', alias);
+			const success = run('owner', alias);
+			a.equal(success.status, 0);
+			a.equal(success.stderr, '');
+			a.equal(readlinkSync(alias), 'sub/../input.gb');
+			a.equal(readFileSync(target, 'utf8'), output);
+			a.equal(readFileSync(path, 'utf8'), input);
+			a.equal(metadata(target), original);
+			a.equal(readdirSync(nested).sort().join(), 'dir,input.gb');
+			a.equal(run('', path).status, 0);
+			a.equal(readFileSync(path, 'utf8'), output);
+			a.equal(metadata(), original);
+			a.equal(stages().length, 0);
+			unchanged(0, '', 'ENOSPC', '--check', path);
+			unchanged(0, '', 'ENOSPC', path);
+			writeFileSync(path, input);
+			const cleanup = run('cleanup', path);
+			a.equal(cleanup.status, 1);
+			a.ok(cleanup.stderr.includes(path) && cleanup.stderr.includes('cleanup denied'));
+			a.equal(readFileSync(path, 'utf8'), output);
+			a.equal(stages().length, 1);
+			a.equal(readdirSync(join(cwd, stages().join())).length, 0);
 		} finally {
 			rmSync(cwd, { recursive: true, force: true });
 		}

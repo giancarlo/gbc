@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomFillSync } from 'node:crypto';
-import { openSync, closeSync, readSync, writeSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmdirSync, lstatSync, readlinkSync, realpathSync, statSync } from 'fs';
+import { accessSync, chmodSync, chownSync, constants, renameSync, rmSync, openSync, closeSync, readSync, writeSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmdirSync, lstatSync, readlinkSync, realpathSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'path';
 
@@ -308,6 +308,38 @@ function testCommand(files: string[], native: boolean): number {
 	return 0;
 }
 
+function replaceSource(path: string, source: string) {
+	const target = realpathSync.native(path);
+	const original = statSync(target);
+	if (!original.isFile()) throw new Error('expected a regular file');
+	if (original.nlink > 1) throw new Error('cannot atomically replace a file with hard links');
+	if (original.mode & 0o6000) throw new Error('cannot replace setuid or setgid files');
+	accessSync(target, constants.W_OK);
+
+	const directory = mkdtempSync(join(dirname(target), '.gbc-fmt-'));
+	let cleaned = true;
+	try {
+		const staged = join(directory, 'source');
+		writeFileSync(staged, source, { mode: 0o600 });
+		const { uid, gid } = statSync(staged);
+		if (uid !== original.uid || gid !== original.gid)
+			chownSync(staged, original.uid, original.gid);
+		chmodSync(staged, original.mode & 0o1777);
+		const verified = statSync(staged);
+		if (verified.uid !== original.uid || verified.gid !== original.gid || verified.mode !== original.mode)
+			throw new Error('cannot preserve source metadata');
+		renameSync(staged, target);
+	} finally {
+		try {
+			rmSync(directory, { recursive: true, force: true });
+		} catch (error) {
+			cleaned = false;
+			console.error(`${path}: cleanup failed: ${error}`);
+		}
+	}
+	return cleaned;
+}
+
 function formatCommand(files: string[], check: boolean): number {
 	const program = Program({ sys: fileSys });
 	let failed = false;
@@ -331,7 +363,14 @@ function formatCommand(files: string[], check: boolean): number {
 		if (check) {
 			console.error(`${srcFile}: formatting differs`);
 			failed = true;
-		} else writeFileSync(resolved, formatted.source);
+			continue;
+		}
+		try {
+			if (!replaceSource(resolved, formatted.source)) failed = true;
+		} catch (error) {
+			console.error(`${srcFile}: ${error}`);
+			failed = true;
+		}
 	}
 	return failed ? 1 : 0;
 }
