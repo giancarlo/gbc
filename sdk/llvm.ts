@@ -2505,14 +2505,26 @@ const emptyFlush = 'define internal void @gb.flush() { ret void }';
 
 const nativeOutput = `declare i32 @isatty(i32)
 declare i32 @atexit(ptr)
+declare void @_Exit(i32) noreturn
 @gb.output = internal global [4096 x i8] zeroinitializer
 @gb.used = internal global i32 0
 @gb.limit = internal global i32 -1
 
+define internal void @gb.writeOutput(ptr %data, i32 %size) {
+  %written = call i32 @gb.write(i32 1, ptr %data, i32 %size)
+  %complete = icmp eq i32 %written, %size
+  br i1 %complete, label %done, label %failure
+failure:
+  call void @_Exit(i32 1)
+  unreachable
+done:
+  ret void
+}
+
 define internal void @gb.flush() {
   %size = load i32, ptr @gb.used
   store i32 0, ptr @gb.used
-  call i32 @gb.write(i32 1, ptr @gb.output, i32 %size)
+  call void @gb.writeOutput(ptr @gb.output, i32 %size)
   ret void
 }
 
@@ -2540,7 +2552,7 @@ flush:
   %large = icmp uge i32 %size, %max
   br i1 %large, label %direct, label %append
 direct:
-  call i32 @gb.write(i32 1, ptr %data, i32 %size)
+  call void @gb.writeOutput(ptr %data, i32 %size)
   ret void
 append:
   %offset = phi i32 [ %used, %check ], [ 0, %flush ]

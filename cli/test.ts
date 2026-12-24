@@ -1,7 +1,7 @@
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -908,6 +908,48 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 			rmSync(directory, { recursive: true, force: true });
 		}
 	});
+
+	if (process.platform === 'linux') {
+		s.test('formatted stdout failures terminate programs but explicit writes can recover', (a: TestApi) => {
+			const directory = mkdtempSync(join(process.cwd(), '.gbc-stdout-'));
+			const path = join(directory, 'output.gb');
+			const full = openSync('/dev/full', 'w');
+			function* programs(source: string, llvmWasm: boolean) {
+				writeFileSync(path, source);
+				yield [process.execPath, [executable, 'run', path]] as const;
+				for (const target of ['', '--native', '--llvm-wasm']) {
+					if (target === '--llvm-wasm' && (!llvmWasm || !hasLinker)) continue;
+					const flags = target ? [target] : [];
+					execFileSync(process.execPath, [executable, 'build', ...flags, '--outdir', directory, path]);
+					if (target === '--native') yield [join(directory, 'output'), []] as const;
+					else yield [process.execPath, [executable, 'run', join(directory, 'output.wasm')]] as const;
+				}
+			}
+			const failWrite = (command: string, args: readonly string[]) =>
+				spawnSync(command, args, { stdio: ['ignore', full, 'pipe'], timeout: 10000 });
+			try {
+				for (const expected of ['42', 'x'.repeat(4097)]) {
+					for (const [command, args] of programs(`main { '${expected}' >> out }`, true)) {
+						const good = spawnSync(command, args);
+						a.equal(good.status, 0, good.stderr.toString());
+						a.ok(good.stdout.equals(Buffer.from(expected)));
+						const bad = failWrite(command, args);
+						a.ok(bad.status !== null && bad.status !== 0, command);
+						if (command === process.execPath) a.ok(bad.stderr.toString().includes('Failed to write to stdout'));
+					}
+				}
+				const recover = `main {
+					stdout(Buffer<Uint8>(1)) >> Int32 { runtime.exit(1) } | IoError { runtime.exit(0) }
+						| Unsupported { runtime.exit(2) } | InvalidRange { runtime.exit(3) }
+				}`;
+				for (const [command, args] of programs(recover, false))
+					a.equal(failWrite(command, args).status, 0);
+			} finally {
+				closeSync(full);
+				rmSync(directory, { recursive: true, force: true });
+			}
+		});
+	}
 
 	nativeLifecycleTests(s);
 	nativeFailureTests(s);

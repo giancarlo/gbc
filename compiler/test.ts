@@ -1592,6 +1592,32 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		}
 	});
 
+	s.test('formatted output requires complete writes', (a: TestApi) => {
+		const { bytes } = Program().compile("main { 'abcd' >> out }");
+		a.assert(bytes);
+		let calls = 0;
+		for (const stdout of [
+			() => { throw new Error('write failed'); },
+			() => 0,
+			() => ++calls === 1 ? 2 : 0,
+		]) {
+			a.throws(() => runWasm(bytes, undefined, { stdout }), { message: 'Failed to write to stdout' });
+		}
+		a.equal(calls, 2);
+		const output: number[] = [];
+		const result = runWasm(bytes, undefined, {
+			stdout(chunk) {
+				output.push(...chunk.subarray(0, 1));
+				return 1;
+			},
+		});
+		a.ok(result.completed);
+		a.equalValues(output, [97, 98, 99, 100]);
+		let text = '';
+		a.ok(runWasm(bytes, chunk => text += chunk).completed);
+		a.equal(text, 'abcd');
+	});
+
 	s.test('streams isolated binary chunks, completes short writes and stops on break', (a: TestApi) => {
 		const result = Program().compile(`consume = (chunk: own Buffer<Uint8>): Void {
 			stdout(chunk) >> Int32 { $ != 3 ? 'bad' >> out } | Error { 'failed' >> out }

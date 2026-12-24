@@ -198,8 +198,10 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 			if (!bound.memory) throw new Error('memory not bound');
 			const buf = new Uint8Array(bound.memory.buffer);
 			if (ptr < 0 || len < 0 || len > buf.length - ptr) throw new RangeError('Invalid output range');
-			if (streams.stdout) transferAll(streams.stdout, buf.slice(ptr, ptr + len));
-			else write(new TextDecoder().decode(buf.subarray(ptr, ptr + len)));
+			if (streams.stdout) {
+				if (transferAll(streams.stdout, buf.slice(ptr, ptr + len)) === ioError)
+					throw new Error('Failed to write to stdout');
+			} else write(new TextDecoder().decode(buf.subarray(ptr, ptr + len)));
 		},
 		exitHost(code: number) {
 			throw new ExitSignal(code | 0);
