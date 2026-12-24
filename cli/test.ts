@@ -1177,14 +1177,32 @@ export second = (): Int32 { 6 };`);
 			a.equal(nativeTests.status, wasmTests.status, nativeTests.stderr);
 			a.equal(nativeTests.stdout, wasmTests.stdout);
 			a.equal(nativeTests.stderr, wasmTests.stderr);
+			const sentinel = join(directory, 'sentinel');
+			writeFileSync(sentinel, 'keep');
 			for (const assertion of ['', '; equal(1, 2)']) {
-				writeFileSync(path, `#test {
+				writeFileSync(path, `export filePath = (calls: var Buffer<Int32>): String {
+	get(calls, 0) >> Int32 { set(calls, 0, $ + 1) >> Error { 'bad' >> out } } | Error { 'bad' >> out };
+	next '${sentinel}'
+};
+#test {
+	calls = Buffer<Int32>(1);
+	@fs.write(filePath(calls), Buffer<Uint8>(0)) >> Int32 { ok(false) } | Unsupported { ok(true) }
+		| InvalidRange { ok(false) } | IoError { ok(false) };
+	get(calls, 0) >> Int32 { equal($, 1) } | Error { ok(false) };
+	@fs.write('${sentinel}', Buffer<Uint8>(1)) >> Int32 { ok(false) } | Unsupported { ok(true) }
+		| InvalidRange { ok(false) } | IoError { ok(false) };
+	@fs.read('${sentinel}', 4) >> Buffer<Uint8> { ok(false) } | Unsupported { ok(true) }
+		| InvalidRange { ok(false) } | IoError { ok(false) };
+	@fs.read('bad\0path', 4) >> Buffer<Uint8> { ok(false) } | InvalidRange { ok(true) }
+		| Unsupported { ok(false) } | IoError { ok(false) };
 	stdout(Buffer<Uint8>(0)) >> Int32 { equal($, 0) } | Error { ok(false) };
 	stdout(Buffer<Uint8>(1)) >> Int32 { ok(false) } | Unsupported { ok(true) }
 		| InvalidRange { ok(false) } | IoError { ok(false) }${assertion}
 }
 export target = (): Int32 { 5 }`);
-				for (const result of [run('test', path), run('test', '--native', path)]) {
+				for (const flags of [[], ['--native']]) {
+					const result = run('test', ...flags, path);
+					a.equal(readFileSync(sentinel, 'utf8'), 'keep');
 					a.equal(result.stderr, '');
 					a.equal(result.status, assertion ? 1 : 0);
 					a.equal(result.stdout, assertion ? `${path}: 1 != 2\n1 failed\n` : 'ok\n');

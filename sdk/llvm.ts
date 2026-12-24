@@ -1448,6 +1448,13 @@ ${members.join('\n')}
 
 		function emitFileHost(name: NonNullable<CheckedCall<Node>['file']>, path: Value, bytes: Value): Value {
 			const source = payload(path.operand);
+			if (target === 'native' && entry?.testMode) {
+				runtime.add(memchr);
+				const size = register(`zext i32 ${length(path)} to i64`);
+				const nul = register(`call ptr @memchr(ptr ${source}, i32 0, i64 ${size})`);
+				const valid = register(`icmp eq ptr ${nul}, null`);
+				return value('i32', `select i1 ${valid}, i32 -1, i32 -2`);
+			}
 			const data = payload(bytes.operand);
 			const pointer = header(bytes.operand);
 			if (target === 'wasm32') {
@@ -2358,7 +2365,9 @@ failure:
   ret double -3.0
 }`;
 
-const nativeFile = `declare ptr @memchr(ptr, i32, i64)
+const memchr = 'declare ptr @memchr(ptr, i32, i64)';
+
+const nativeFile = `${memchr}
 declare ptr @malloc(i64)
 declare ptr @fopen(ptr, ptr)
 declare i64 @fread(ptr, i64, i64, ptr)
