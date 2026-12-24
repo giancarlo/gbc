@@ -1,7 +1,7 @@
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -109,6 +109,49 @@ long testwrite(int fd, const char *bytes, size_t size) {
 export default spec('gbc', s => {
 	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
 	const hasLinker = !(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT');
+
+	for (const flags of [[], ['--wasm']]) {
+		s.test(`build ${flags[0] ?? '(default)'} protects all source files`, a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-wasm-test-'));
+			const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
+			const source = join(cwd, 'demo.gb');
+			const later = join(cwd, 'later.gb');
+			const output = join(cwd, 'demo.wasm');
+			const reject = (...files: string[]) => {
+				const before = files.map(file => [file, readFileSync(file)] as const);
+				const result = run('build', ...flags, ...files);
+				a.equal(result.status, 1);
+				a.ok(result.stderr.includes('overwrite source'), result.stderr);
+				a.equal(result.stdout, '');
+				for (const [file, bytes] of before) a.ok(readFileSync(file).equals(bytes));
+			};
+			try {
+				writeFileSync(output, 'main { 42 >> out }');
+				reject(output);
+				const dir = join(cwd, 'out');
+				const separate = run('build', ...flags, '--outdir', dir, output);
+				a.equal(separate.status, 0, separate.stderr);
+				a.equal(run('run', join(dir, 'demo.wasm')).stdout.trim(), '42');
+				rmSync(output);
+
+				writeFileSync(source, 'main { 42 >> out }');
+				writeFileSync(later, 'main { 7 >> out }');
+				symlinkSync(source, output);
+				reject(source);
+				rmSync(output);
+				linkSync(later, output);
+				reject(source, later);
+				rmSync(output);
+
+				writeFileSync(output, 'previous artifact');
+				const replace = run('build', ...flags, source);
+				a.equal(replace.status, 0, replace.stderr);
+				a.equal(run('run', output).stdout.trim(), '42');
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
+	}
 
 	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
 	if (hasLinker)

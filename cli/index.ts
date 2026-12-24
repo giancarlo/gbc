@@ -101,26 +101,27 @@ function buildCommand(
 			return 1;
 		}
 		const dir = outdir ? resolve(outdir) : process.cwd();
-		if (out.ir !== undefined) {
-			const native = target === 'llvm';
-			const output = join(dir, basename(resolved, extname(resolved)) + (native ? '' : '.wasm'));
-			try {
+		const native = target === 'llvm';
+		const output = join(dir, basename(resolved, extname(resolved)) + (native ? '' : '.wasm'));
+		try {
+			if (out.ir !== undefined) {
 				if (output === resolved || (!native && sameFile(resolved, output)))
 					throw new Error(`${native ? 'Native' : 'LLVM Wasm'} output would overwrite source; choose a different --outdir`);
 				(native ? buildNative : buildLlvmWasm)(out.ir, output);
-				process.stdout.write(`${output}\n`);
-			} catch (error) {
-				console.error(`${srcFile}: ${error instanceof Error ? error.message : error}`);
-				return 1;
+			} else if (out.bytes) {
+				mkdirSync(dir, { recursive: true });
+				for (const file of files) {
+					const source = resolve(file);
+					if (output === source || sameFile(source, output))
+						throw new Error('Wasm output would overwrite source; choose a different --outdir');
+				}
+				writeFileSync(output, out.bytes);
 			}
-			continue;
+			process.stdout.write(`${output}${out.hasMain ? '' : ' (library exports, no main)'}\n`);
+		} catch (error) {
+			console.error(`${srcFile}: ${error instanceof Error ? error.message : error}`);
+			return 1;
 		}
-		mkdirSync(dir, { recursive: true });
-		const outFile = join(dir, `${basename(resolved, extname(resolved))}.wasm`);
-		if (out.bytes) writeFileSync(outFile, out.bytes);
-		process.stdout.write(
-			`${outFile}${out.hasMain ? '' : ' (library exports, no main)'}\n`,
-		);
 	}
 	return 0;
 }
