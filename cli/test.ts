@@ -110,6 +110,63 @@ export default spec('gbc', s => {
 	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
 	const hasLinker = !(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT');
 
+	s.test('library protects all source files and replaces unrelated bundles', a => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-library-test-'));
+		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
+		const source = join(cwd, 'lib.gb');
+		const later = join(cwd, 'later.gb');
+		const output = join(cwd, 'lib.gbm');
+		const reject = (...files: string[]) => {
+			const before = files.map(file => [file, readFileSync(file)] as const);
+			const result = run('library', ...files);
+			a.equal(result.status, 1);
+			a.ok(result.stderr.includes('overwrite source'), result.stderr);
+			a.ok(result.stderr.includes('--outdir'), result.stderr);
+			a.equal(result.stdout, '');
+			for (const [file, bytes] of before) a.ok(readFileSync(file).equals(bytes));
+		};
+		const consume = (bundle: string, expected: string) => {
+			writeFileSync(join(cwd, 'main.gb'), `#importmap { @lib = './${bundle}'; }
+lib = @lib;
+main { lib.value() >> out }`);
+			const result = run('run', 'main.gb');
+			a.equal(result.status, 0, result.stderr);
+			a.equal(result.stdout.trim(), expected);
+		};
+		try {
+			const original = 'export value = (): Int32 { 42 };';
+			writeFileSync(output, original);
+			reject(output);
+			const separate = run('library', '--outdir', 'out', output);
+			a.equal(separate.status, 0, separate.stderr);
+			a.equal(readFileSync(output, 'utf8'), original);
+			consume('out/lib.gbm', '42');
+			rmSync(output);
+
+			writeFileSync(source, 'export value = (): Int32 { 7 };');
+			writeFileSync(later, original);
+			symlinkSync(source, output);
+			reject(source);
+			rmSync(output);
+			linkSync(later, output);
+			reject(source, later);
+			rmSync(output);
+
+			symlinkSync(output, output);
+			const loop = run('library', source);
+			a.equal(loop.status, 1);
+			a.ok(loop.stderr.includes('ELOOP'), loop.stderr);
+			a.equal(loop.stdout, '');
+			rmSync(output);
+
+			const replace = run('library', '--outdir', 'out', source);
+			a.equal(replace.status, 0, replace.stderr);
+			consume('out/lib.gbm', '7');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	for (const flags of [[], ['--wasm']]) {
 		s.test(`build ${flags[0] ?? '(default)'} protects all source files`, a => {
 			const cwd = mkdtempSync(join(process.cwd(), '.gbc-wasm-test-'));

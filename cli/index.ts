@@ -137,9 +137,19 @@ function libraryCommand(files: string[], outdir: string | undefined): number {
 			return 1;
 		}
 		const dir = outdir ? resolve(outdir) : process.cwd();
-		mkdirSync(dir, { recursive: true });
 		const outFile = join(dir, `${basename(resolved, extname(resolved))}.gbm`);
-		writeFileSync(outFile, out.bundle);
+		try {
+			mkdirSync(dir, { recursive: true });
+			for (const file of files) {
+				const source = resolve(file);
+				if (outFile === source || sameFile(source, outFile))
+					throw new Error('Library output would overwrite source; choose a different --outdir');
+			}
+			writeFileSync(outFile, out.bundle);
+		} catch (error) {
+			console.error(`${srcFile}: ${error instanceof Error ? error.message : error}`);
+			return 1;
+		}
 		process.stdout.write(`${outFile}\n`);
 	}
 	return 0;
