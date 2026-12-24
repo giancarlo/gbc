@@ -77,11 +77,33 @@ function runCommand(files: string[], debug = false): number {
 	return 0;
 }
 
-function sameFile(source: string, output: string): boolean {
-	const destination = statSync(output, { bigint: true, throwIfNoEntry: false });
+function trackInputs(files: string[]) {
+	const inputs = new Set(files.map(file => resolve(file)));
+	const track = <T>(read: (path: string) => T) => (path: string) => {
+		const data = read(path);
+		inputs.add(resolve(path));
+		return data;
+	};
+	const sys = { readFile: track(fileSys.readFile), readBytes: track(fileSys.readBytes) };
+	return { inputs, sys };
+}
+
+function outputStat(output: string) {
+	return statSync(output, { bigint: true, throwIfNoEntry: false });
+}
+
+function sameFile(source: string, destination: ReturnType<typeof outputStat>): boolean {
 	if (!destination) return false;
 	const input = statSync(source, { bigint: true });
 	return input.dev === destination.dev && input.ino === destination.ino;
+}
+
+function protectInputs(inputs: Set<string>, output: string, label = output) {
+	const destination = outputStat(output);
+	if (!destination && !inputs.has(output)) return;
+	for (const source of inputs)
+		if (output === source || sameFile(source, destination))
+			throw new Error(`${label} would overwrite source ${source}; choose a different --outdir`);
 }
 
 /** `gbc build entry.gb` — fuse the entry and its imports into one wasm.
@@ -92,7 +114,8 @@ function buildCommand(
 ): number {
 	for (const srcFile of files) {
 		const resolved = resolve(srcFile);
-		const out = Program({ debug, sys: fileSys }).compileFile(resolved, {
+		const tracked = target === 'wasm' ? trackInputs(files) : undefined;
+		const out = Program({ debug, sys: tracked?.sys ?? fileSys }).compileFile(resolved, {
 			requireMain: target !== 'wasm',
 			target, nativeOS,
 		});
@@ -105,16 +128,12 @@ function buildCommand(
 		const output = join(dir, basename(resolved, extname(resolved)) + (native ? '' : '.wasm'));
 		try {
 			if (out.ir !== undefined) {
-				if (output === resolved || (!native && sameFile(resolved, output)))
+				if (output === resolved || (!native && sameFile(resolved, outputStat(output))))
 					throw new Error(`${native ? 'Native' : 'LLVM Wasm'} output would overwrite source; choose a different --outdir`);
 				(native ? buildNative : buildLlvmWasm)(out.ir, output);
-			} else if (out.bytes) {
+			} else if (out.bytes && tracked) {
 				mkdirSync(dir, { recursive: true });
-				for (const file of files) {
-					const source = resolve(file);
-					if (output === source || sameFile(source, output))
-						throw new Error('Wasm output would overwrite source; choose a different --outdir');
-				}
+				protectInputs(tracked.inputs, output, 'Wasm output');
 				writeFileSync(output, out.bytes);
 			}
 			process.stdout.write(`${output}${out.hasMain ? '' : ' (library exports, no main)'}\n`);
@@ -131,13 +150,7 @@ function buildCommand(
 function libraryCommand(files: string[], outdir: string | undefined): number {
 	for (const srcFile of files) {
 		const resolved = resolve(srcFile);
-		const inputs = new Set(files.map(file => resolve(file)));
-		const track = <T>(read: (path: string) => T) => (path: string) => {
-			const data = read(path);
-			inputs.add(resolve(path));
-			return data;
-		};
-		const sys = { readFile: track(fileSys.readFile), readBytes: track(fileSys.readBytes) };
+		const { inputs, sys } = trackInputs(files);
 		const out = Program({ sys }).buildLibrary(resolved);
 		if (out.errors.length || !out.bundle) {
 			for (const e of out.errors) console.error(e.message);
@@ -147,10 +160,7 @@ function libraryCommand(files: string[], outdir: string | undefined): number {
 		const outFile = join(dir, `${basename(resolved, extname(resolved))}.gbm`);
 		try {
 			mkdirSync(dir, { recursive: true });
-			for (const source of inputs) {
-				if (outFile === source || sameFile(source, outFile))
-					throw new Error('Library output would overwrite source; choose a different --outdir');
-			}
+			protectInputs(inputs, outFile, 'Library output');
 			writeFileSync(outFile, out.bundle);
 		} catch (error) {
 			console.error(`${srcFile}: ${error instanceof Error ? error.message : error}`);
@@ -237,7 +247,8 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 	// Bare `gbc x.gb` — module-aware check: a main-less file validates as
 	// a library module; with `main` it compiles as a program. Artifacts
 	// only with --outdir.
-	const program = Program({ sys: fileSys, debug });
+	const { inputs, sys } = trackInputs(files);
+	const program = Program({ sys, debug });
 	let hasErrors = false;
 
 	const sources = files.map(file => resolve(file));
@@ -255,12 +266,8 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 			const js = out.bytes && join(outdir, `${stem}.js`);
 			const types = emitTypes && join(outdir, `${stem}.d.ts`);
 			try {
-				for (const output of [js, types]) {
-					if (!output) continue;
-					for (const source of sources)
-						if (output === source || sameFile(source, output))
-							throw new Error(`${output} would overwrite source ${source}; choose a different --outdir`);
-				}
+				if (js) protectInputs(inputs, js);
+				if (types) protectInputs(inputs, types);
 			} catch (error) {
 				console.error(`${resolvedFile}: ${error instanceof Error ? error.message : error}`);
 				return 1;

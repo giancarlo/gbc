@@ -222,6 +222,77 @@ main { lib.value() >> out }`);
 		}
 	});
 
+	for (const scenario of ['wasm', 'bare', 'transitive', 'bundle', 'types', 'shared']) {
+		s.test(`artifact protects imported inputs: ${scenario}`, a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-import-'));
+			const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
+			const leaf = join(cwd, 'dep.gb');
+			const inputs = [leaf];
+			const js = join(cwd, 'out/app.js');
+			try {
+				mkdirSync(join(cwd, 'out'));
+				writeFileSync(leaf, 'export value = (): Int32 { 42 };');
+				let dependency = 'dep.gb';
+				if (scenario === 'transitive') {
+					dependency = 'middle.gb';
+					const middle = join(cwd, dependency);
+					writeFileSync(middle, `#importmap { @lib = './dep.gb'; }
+lib = @lib;
+export value = (): Int32 { lib.value() };`);
+					inputs.push(middle);
+				} else if (scenario === 'bundle') {
+					const build = run('library', 'dep.gb');
+					a.equal(build.status, 0, build.stderr);
+					dependency = 'dep.gbm';
+					inputs.push(join(cwd, dependency));
+				}
+				const source = `#importmap { @lib = './${dependency}'; }
+lib = @lib;
+main { lib.value() >> out }`;
+				writeFileSync(join(cwd, 'app.gb'), source);
+				const args: string[] = [];
+				if (scenario === 'shared') {
+					writeFileSync(join(cwd, 'first.gb'), source);
+					args.push('first.gb');
+				}
+				if (scenario === 'types') {
+					args.push('--types');
+					writeFileSync(js, 'untouched');
+					linkSync(leaf, join(cwd, 'out/app.d.ts'));
+				} else if (scenario === 'bare' || scenario === 'shared') linkSync(leaf, js);
+				else {
+					args.push('build');
+					if (scenario === 'transitive') args.push('--wasm');
+					const wasm = join(cwd, 'out/app.wasm');
+					if (scenario === 'bundle') symlinkSync(join(cwd, dependency), wasm);
+					else linkSync(leaf, wasm);
+				}
+				const before = inputs.map(file => [file, readFileSync(file)] as const);
+				const result = run(...args, '--outdir', 'out', 'app.gb');
+				a.equal(result.status, 1, result.stderr);
+				a.ok(result.stderr.includes('overwrite source'), result.stderr);
+				a.ok(result.stderr.includes('--outdir'), result.stderr);
+				a.equal(result.stdout, '');
+				for (const [file, bytes] of before) a.ok(readFileSync(file).equals(bytes));
+				if (scenario === 'types') a.equal(readFileSync(js, 'utf8'), 'untouched');
+
+				if (scenario === 'wasm') {
+					mkdirSync(join(cwd, 'safe'));
+					for (let i = 0; i < 2; i++) {
+						writeFileSync(join(cwd, 'safe/app.wasm'), 'replace me');
+						const build = run('build', '--outdir', 'safe', 'app.gb');
+						a.equal(build.status, 0, build.stderr);
+						const output = run('run', 'safe/app.wasm');
+						a.equal(output.status, 0, output.stderr);
+						a.equal(output.stdout.trim(), '42');
+					}
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
+	}
+
 	for (const collision of ['direct', 'symlink', 'hard link']) {
 		s.test(`library protects imported inputs: ${collision}`, a => {
 			const cwd = mkdtempSync(join(process.cwd(), '.gbc-library-import-'));
