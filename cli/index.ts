@@ -268,6 +268,15 @@ function libraryCommand(files: string[], outdir: string | undefined): number {
 	return 0;
 }
 
+function compileEntry<T>(compile: () => T): T | InvalidUtf8Error {
+	try {
+		return compile();
+	} catch (error) {
+		if (!(error instanceof InvalidUtf8Error)) throw error;
+		return error;
+	}
+}
+
 function testCommand(files: string[], native: boolean): number {
 	let failures = 0;
 	for (const srcFile of files) {
@@ -278,10 +287,15 @@ function testCommand(files: string[], native: boolean): number {
 			return 1;
 		}
 		// Tests run as debug builds: error values carry full call chains.
-		const out = Program({ debug: true, sys: fileSys }).compileFile(
+		const out = compileEntry(() => Program({ debug: true, sys: fileSys }).compileFile(
 			resolve(srcFile),
 			{ testMode: true, nativeOS, target: native ? 'llvm' : 'wasm' },
-		);
+		));
+		if (out instanceof InvalidUtf8Error) {
+			console.error(out.message);
+			failures++;
+			continue;
+		}
 		if (out.errors.length || (native ? out.ir === undefined : !out.bytes)) {
 			for (const e of out.errors) console.error(formatError(e));
 			failures++;
@@ -397,13 +411,19 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 	let hasErrors = false;
 
 	const outdir = dir && resolve(dir);
-	const compile = (file: string) => {
+	const compile = (file: string) => compileEntry(() => {
 		const resolvedFile = resolve(file);
 		const { errors, bytes, ast } = program.compileFile(resolvedFile, { requireMain: false });
 		return { resolvedFile, errors: errors.slice(), bytes, root: emitTypes ? ast : undefined };
-	};
+	});
 	const entries = outdir ? prepareEntries(files, compile) : files.values().map(compile);
-	for (const { resolvedFile, errors, bytes, root } of entries) {
+	for (const entry of entries) {
+		if (entry instanceof InvalidUtf8Error) {
+			console.error(entry.message);
+			hasErrors = true;
+			continue;
+		}
+		const { resolvedFile, errors, bytes, root } = entry;
 		if (errors.length) {
 			hasErrors = true;
 			for (const e of errors) console.error(formatError(e));

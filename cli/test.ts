@@ -897,6 +897,34 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		}
 	});
 
+	s.test('test and bare checks continue after an invalid UTF-8 entry', a => {
+		const cwd = mkdtempSync(join(tmpdir(), 'gbc-utf8-batch-'));
+		const diagnostic = join(cwd, 'bad.gb') + ': invalid UTF-8\n';
+		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
+		try {
+			writeFileSync(join(cwd, 'bad.gb'), Buffer.from([0xff]));
+			writeFileSync(join(cwd, 'fail.gb'), '#test { equal(1, 2) } export target = (): Int32 { 5 }');
+			for (const flags of [[], ['--native']]) {
+				const result = run('test', ...flags, 'bad.gb', 'fail.gb');
+				a.equal(result.status, 1);
+				a.equal(result.stderr, diagnostic);
+				a.equal(result.stdout, 'fail.gb: 1 != 2\n2 failed\n');
+			}
+			writeFileSync(join(cwd, 'later.gb'), 'export value = ;');
+			writeFileSync(join(cwd, 'good.gb'), "main { 'hello' >> out }");
+			for (const flags of [[], ['--outdir', 'out']]) {
+				const result = run(...flags, 'bad.gb', 'later.gb', 'good.gb');
+				a.equal(result.status, 1);
+				a.ok(result.stderr.startsWith(diagnostic + 'Expected value\n'), result.stderr);
+				a.equal(result.stderr.lastIndexOf(diagnostic), 0);
+				if (!flags.length) a.equal(readdirSync(cwd).length, 4);
+				else a.equal(readdirSync(join(cwd, 'out')).join(), 'good.js');
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('compilation rejects malformed UTF-8 in entries and imports before execution or output', a => {
 		const cwd = mkdtempSync(join(tmpdir(), 'gbc-utf8-'));
 		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
