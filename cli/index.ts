@@ -89,7 +89,7 @@ function runCommand(files: string[], debug = false): number {
 	return 0;
 }
 
-function trackArtifacts(files: string[]) {
+function trackArtifacts(files: string[], allowMissing = false) {
 	const inputs = new Set(files.map(file => resolve(file)));
 	const sys = sourceSystem(path => {
 		const data = fileSys.readBytes(path);
@@ -103,7 +103,7 @@ function trackArtifacts(files: string[]) {
 	let pendingEntry: string | undefined;
 	function claim(entry: string, output: string, label?: string) {
 		const destination = outputStat(output);
-		protectInputs(inputs, output, destination, label);
+		protectInputs(inputs, output, destination, allowMissing, label);
 		const owner = owners.get(output);
 		if (owner !== undefined && owner !== entry)
 			throw new Error(`${output} already claimed by ${owner}`);
@@ -186,17 +186,17 @@ function fileId(file: NonNullable<Destination>) {
 	return `${file.dev}:${file.ino}`;
 }
 
-function protectInputs(inputs: Set<string>, output: string, destination: Destination, label = output) {
+function protectInputs(inputs: Set<string>, output: string, destination: Destination, allowMissing: boolean, label = output) {
 	if (!destination && !inputs.has(output)) return;
 	for (const source of inputs)
-		if (output === source || sameFile(source, destination))
+		if (output === source || sameFile(source, destination, allowMissing))
 			throw new Error(`${label} would overwrite source ${source}; choose a different --outdir`);
 }
 
-function sameFile(source: string, destination: Destination): boolean {
+function sameFile(source: string, destination: Destination, allowMissing: boolean): boolean {
 	if (!destination) return false;
-	const input = statSync(source, { bigint: true });
-	return input.dev === destination.dev && input.ino === destination.ino;
+	const input = allowMissing ? outputStat(source) : statSync(source, { bigint: true });
+	return input?.dev === destination.dev && input.ino === destination.ino;
 }
 
 /** `gbc build entry.gb` — fuse the entry and its imports into one wasm.
@@ -268,12 +268,16 @@ function libraryCommand(files: string[], outdir: string | undefined): number {
 	return 0;
 }
 
-function compileEntry<T>(compile: () => T): T | InvalidUtf8Error {
+function compileEntry<T>(file: string, compile: (path: string) => T): T | Error {
+	const path = resolve(file);
 	try {
-		return compile();
+		return compile(path);
 	} catch (error) {
-		if (!(error instanceof InvalidUtf8Error)) throw error;
-		return error;
+		if (error instanceof InvalidUtf8Error) return error;
+		if (error instanceof Error && 'code' in error && error.code === 'ENOENT' &&
+			'syscall' in error && error.syscall === 'open' && 'path' in error && error.path === path)
+			return new Error(`${path}: ENOENT`);
+		throw error;
 	}
 }
 
@@ -287,11 +291,11 @@ function testCommand(files: string[], native: boolean): number {
 			return 1;
 		}
 		// Tests run as debug builds: error values carry full call chains.
-		const out = compileEntry(() => Program({ debug: true, sys: fileSys }).compileFile(
-			resolve(srcFile),
+		const out = compileEntry(srcFile, path => Program({ debug: true, sys: fileSys }).compileFile(
+			path,
 			{ testMode: true, nativeOS, target: native ? 'llvm' : 'wasm' },
 		));
-		if (out instanceof InvalidUtf8Error) {
+		if (out instanceof Error) {
 			console.error(out.message);
 			failures++;
 			continue;
@@ -406,19 +410,18 @@ function checkCommand(files: string[], dir: string | undefined, emitTypes: boole
 	// Bare `gbc x.gb` — module-aware check: a main-less file validates as
 	// a library module; with `main` it compiles as a program. Artifacts
 	// only with --outdir.
-	const { claim, sys } = trackArtifacts(files);
+	const { claim, sys } = trackArtifacts(files, true);
 	const program = Program({ sys, debug });
 	let hasErrors = false;
 
 	const outdir = dir && resolve(dir);
-	const compile = (file: string) => compileEntry(() => {
-		const resolvedFile = resolve(file);
+	const compile = (file: string) => compileEntry(file, resolvedFile => {
 		const { errors, bytes, ast } = program.compileFile(resolvedFile, { requireMain: false });
 		return { resolvedFile, errors: errors.slice(), bytes, root: emitTypes ? ast : undefined };
 	});
 	const entries = outdir ? prepareEntries(files, compile) : files.values().map(compile);
 	for (const entry of entries) {
-		if (entry instanceof InvalidUtf8Error) {
+		if (entry instanceof Error) {
 			console.error(entry.message);
 			hasErrors = true;
 			continue;

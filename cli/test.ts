@@ -897,6 +897,44 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		}
 	});
 
+	s.test('test and bare checks continue after a missing entry', a => {
+		const cwd = mkdtempSync(join(tmpdir(), 'gbc-missing-batch-'));
+		const diagnostic = join(cwd, 'absent.gb') + ': ENOENT\n';
+		const run = (...args: string[]) => spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8' });
+		try {
+			writeFileSync(join(cwd, 'fail.gb'), '#test { ok(false) } export target = (): Int32 { 5 }');
+			for (const flags of [[], ['--native']]) {
+				const result = run('test', ...flags, 'absent.gb', 'fail.gb');
+				a.equal(result.status, 1);
+				a.equal(result.stderr, diagnostic);
+				a.equal(result.stdout, 'fail.gb: assertion failed\n2 failed\n');
+			}
+			writeFileSync(join(cwd, 'invalid.gb'), 'export value = ;');
+			writeFileSync(join(cwd, 'good.gb'), "main { 'hello' >> out }");
+			for (const flags of [[], ['--outdir', 'out']]) {
+				const result = run(...flags, 'absent.gb', 'invalid.gb', 'good.gb');
+				a.equal(result.status, 1);
+				a.ok(result.stderr.startsWith(diagnostic + 'Expected value\n'), result.stderr);
+				a.equal(result.stderr.lastIndexOf(diagnostic), 0);
+			}
+			const output = join(cwd, 'out', 'good.js');
+			const artifact = readFileSync(output, 'utf8');
+			a.ok(artifact.length > 0);
+			writeFileSync(output, 'stale');
+			const retry = run('--outdir', 'out', 'good.gb', 'absent.gb');
+			a.equal(retry.status, 1);
+			a.equal(retry.stderr, diagnostic);
+			a.equal(readFileSync(output, 'utf8'), artifact);
+			unlinkSync(output);
+			const collision = run('--outdir', 'out', 'out/good.js', 'good.gb');
+			a.equal(collision.status, 1);
+			a.ok(collision.stderr.includes('overwrite source ' + output), collision.stderr);
+			a.ok(!existsSync(output));
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('test and bare checks continue after an invalid UTF-8 entry', a => {
 		const cwd = mkdtempSync(join(tmpdir(), 'gbc-utf8-batch-'));
 		const diagnostic = join(cwd, 'bad.gb') + ': invalid UTF-8\n';
