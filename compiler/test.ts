@@ -1054,17 +1054,34 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
-	s.test('Vector load indices require Int32 before emission', (a: TestApi) => {
+	s.test('Vector constructor operands are checked before emission', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
-			for (const index of ['Int64(0)', '1.5', 'true', '0']) {
-				const load = `Vector<Float32>(b, ${index})`;
-				for (const source of [
-					`main { b = Buffer<Float32>(4); v = ${load}; simd.sum(v) >> out }`,
-					`main { b = Buffer<Float32>(4); simd.sum(${load}) >> out }`,
+			const indexError = 'Vector load index must be an Int32';
+			const loadError = 'Vector<Float32> load requires Buffer<Float32>';
+			const buffer = 'b = Buffer<Float32>(4); ';
+			const generic = 'f = <T>(b: Buffer<T>)';
+			for (const [setup, args, operand, message, input] of [
+				[buffer, 'b, Int64(0)', 'Int64(0)', indexError],
+				[buffer, 'b, 1.5', '1.5', indexError],
+				[buffer, 'b, true', 'true', indexError],
+				['b = Buffer<Int32>(4); ', 'b, 0', 'b', loadError],
+				[buffer, 'b, 0'],
+				['', 'true', 'true', 'Vector<Float32> splat requires a numeric scalar'],
+				['', '1'],
+				[generic, 'b, 0', 'b', loadError, 'Int32'],
+				[generic, 'b, 0', undefined, undefined, 'Float32'],
+			] as const) {
+				const vector = `Vector<Float32>(${args})`;
+				for (const body of [
+					`v = ${vector}; ${input ? 'next ' : ''}simd.sum(v)`,
+					`simd.sum(${vector})`,
 				]) {
+					const source = input
+						? `${setup} { ${body} }; main { f(Buffer<${input}>(4)) >> out }`
+						: `main { ${setup}${body} >> out }`;
 					const result = program.compile(source, { target });
-					if (index === '0') {
+					if (!operand) {
 						a.equalValues(result.errors, []);
 						if (target === 'wasm') {
 							a.assert(result.bytes);
@@ -1073,8 +1090,8 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 					} else {
 						a.equal(result.errors.length, 1);
 						const error = result.errors[0];
-						a.equal(error?.message, 'Vector load index must be an Int32');
-						a.equal(error?.position.start, source.indexOf(index));
+						a.equal(error?.message, message);
+						a.equal(error?.position.start, source.lastIndexOf(operand));
 						a.equal(result.bytes, undefined);
 						a.equal(result.ir, undefined);
 					}

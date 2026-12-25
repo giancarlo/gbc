@@ -365,7 +365,7 @@ export function checker({
 			);
 	}
 
-	function checkInt32CtorArgs(node: Node, resolve = resolver) {
+	function checkCtorOperands(node: Node, resolve = resolver) {
 		if (node.kind !== 'call') return;
 		const [callee, args] = node.children;
 		if (callee.kind !== 'typeident' || callee.symbol === BufferSymbol) return;
@@ -377,10 +377,7 @@ export function checker({
 				return;
 			}
 			requireInt32(resolve(args), 'Buffer capacity', node);
-		} else if (type.family === 'vector' && args?.kind === ',' && args.children.length === 2) {
-			const index = args.children[1];
-			if (index) requireInt32(resolve(index), 'Vector load index', index);
-		}
+		} else if (type.family === 'vector') checkVectorCtorArg(type, node, resolve);
 	}
 
 	function requireInt32(type: Type, label: string, node: Node) {
@@ -420,15 +417,14 @@ export function checker({
 	function checkVectorCtorArg(
 		target: Extract<ResolvedType, { family: 'vector' }>,
 		node: NodeMap['call'],
+		resolve: typeof resolver,
 	): void {
 		validateVectorType(target, node.children[0]);
-		const raw = node.children[1];
-		const args = raw?.kind === ',' ? raw.children : raw ? [raw] : [];
-		for (const arg of args) check(arg);
+		const args = argumentNodes(node.children[1]);
 		if (args.length === 1) {
 			const argument = args[0];
-			const actual = argument ? resolver(argument) : BT.Unknown;
-			if (!isNumericType(actual))
+			const actual = argument ? resolve(argument) : BT.Unknown;
+			if (!isTypeParam(actual) && !isNumericType(actual))
 				error(
 					`Vector<${typeToStr(target.elem)}> splat requires a numeric scalar`,
 					argument ?? node,
@@ -436,12 +432,14 @@ export function checker({
 			return;
 		}
 		if (args.length === 2) {
-			const buffer = args[0];
-			const bufferType = buffer ? resolver(buffer) : BT.Unknown;
+			const [buffer, index] = args;
+			if (index) requireInt32(resolve(index), 'Vector load index', index);
+			const bufferType = buffer ? resolve(buffer) : BT.Unknown;
+			if (isTypeParam(bufferType)) return;
 			if (
 				bufferType.kind !== 'type' ||
 				bufferType.family !== 'buffer' ||
-				!sameType(bufferType.elem, target.elem)
+				(!isTypeParam(bufferType.elem) && !sameType(bufferType.elem, target.elem))
 			)
 				error(
 					`Vector<${typeToStr(target.elem)}> load requires Buffer<${typeToStr(target.elem)}>`,
@@ -521,7 +519,7 @@ export function checker({
 			if (node.kind === 'fn' && node.typeParameters?.length) return;
 			for (const child of childNodes(node))
 				if (child) visit(child, isThreadStage(node, child));
-			checkInt32CtorArgs(node, resolve);
+			checkCtorOperands(node, resolve);
 			if (!stage) checkSpecializedCalls(node, concrete);
 			switch (node.kind) {
 				case '?':
@@ -639,7 +637,7 @@ export function checker({
 						node,
 					);
 				} else if (fn.family === 'buffer') return;
-				else if (fn.family === 'vector') checkVectorCtorArg(fn, node);
+				else if (fn.family === 'vector') checkEach(argumentNodes(node.children[1]));
 				else if (fn.family === 'data') checkDataCtorArg(fn, node);
 				else checkScalarCtorArg(fn, node);
 				return;
@@ -2391,7 +2389,7 @@ export function checker({
 		if (seen.has(node)) return;
 		seen.add(node);
 		if (node.kind === 'fn' && node.typeParameters?.length) template = true;
-		checkInt32CtorArgs(node);
+		checkCtorOperands(node);
 		if (!template && !stage && isCallSite(node))
 			callSites.push(node);
 		for (const child of childNodes(node))
