@@ -351,20 +351,28 @@ export function checker({
 			);
 	}
 
-	function checkBufferCtorArg(node: Node, resolve = resolver) {
+	function checkInt32CtorArgs(node: Node, resolve = resolver) {
 		if (node.kind !== 'call') return;
 		const [callee, args] = node.children;
 		if (callee.kind !== 'typeident' || callee.symbol === BufferSymbol) return;
 		const type = callee.symbol.type;
-		if (type.kind !== 'type' || type.family !== 'buffer') return;
-		if (!args || args.kind === ',') {
-			error(`Buffer<T>(capacity) takes a single Int32 capacity`, node);
-			return;
+		if (type.kind !== 'type') return;
+		if (type.family === 'buffer') {
+			if (!args || args.kind === ',') {
+				error(`Buffer<T>(capacity) takes a single Int32 capacity`, node);
+				return;
+			}
+			requireInt32(resolve(args), 'Buffer capacity', node);
+		} else if (type.family === 'vector' && args?.kind === ',' && args.children.length === 2) {
+			const index = args.children[1];
+			if (index) requireInt32(resolve(index), 'Vector load index', index);
 		}
-		const at = resolve(args);
-		if (at.kind === 'type' && at.family === 'unknown') return;
-		if (at.kind !== 'type' || at.family !== 'int' || at.size !== 4)
-			error(`Buffer capacity must be an Int32`, node);
+	}
+
+	function requireInt32(type: Type, label: string, node: Node) {
+		if (type.kind === 'type' && type.family === 'unknown') return;
+		if (type.kind !== 'type' || type.family !== 'int' || type.size !== 4)
+			error(`${label} must be an Int32`, node);
 	}
 
 	function validateVectorType(type: Type, node: Node): void {
@@ -415,9 +423,7 @@ export function checker({
 		}
 		if (args.length === 2) {
 			const buffer = args[0];
-			const index = args[1];
 			const bufferType = buffer ? resolver(buffer) : BT.Unknown;
-			const indexType = index ? resolver(index) : BT.Unknown;
 			if (
 				bufferType.kind !== 'type' ||
 				bufferType.family !== 'buffer' ||
@@ -427,8 +433,6 @@ export function checker({
 					`Vector<${typeToStr(target.elem)}> load requires Buffer<${typeToStr(target.elem)}>`,
 					buffer ?? node,
 				);
-			if (!isIntType(indexType))
-				error('Vector load index must be an Int32', index ?? node);
 			return;
 		}
 		error(
@@ -502,7 +506,7 @@ export function checker({
 			if (node.kind === 'fn' && node.typeParameters?.length) return;
 			for (const child of childNodes(node))
 				if (child) visit(child, isThreadStage(node, child));
-			checkBufferCtorArg(node, resolve);
+			checkInt32CtorArgs(node, resolve);
 			if (!stage) checkSpecializedCalls(node, resolve);
 			switch (node.kind) {
 				case '?':
@@ -2360,7 +2364,7 @@ export function checker({
 		if (seen.has(node)) return;
 		seen.add(node);
 		if (node.kind === 'fn' && node.typeParameters?.length) template = true;
-		checkBufferCtorArg(node);
+		checkInt32CtorArgs(node);
 		if (!template && !stage && isCallSite(node))
 			callSites.push(node);
 		for (const child of childNodes(node))

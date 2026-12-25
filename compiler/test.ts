@@ -977,6 +977,34 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('Vector load indices require Int32 before emission', (a: TestApi) => {
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const index of ['Int64(0)', '1.5', 'true', '0']) {
+				const load = `Vector<Float32>(b, ${index})`;
+				for (const source of [
+					`main { b = Buffer<Float32>(4); v = ${load}; simd.sum(v) >> out }`,
+					`main { b = Buffer<Float32>(4); simd.sum(${load}) >> out }`,
+				]) {
+					const result = program.compile(source, { target });
+					if (index === '0') {
+						a.equalValues(result.errors, []);
+						if (target === 'wasm') {
+							a.assert(result.bytes);
+							a.ok(WebAssembly.validate(result.bytes));
+						} else a.assert(result.ir);
+					} else {
+						a.equal(result.errors.length, 1);
+						const error = result.errors[0];
+						a.equal(error?.message, 'Vector load index must be an Int32');
+						a.equal(error?.position.start, source.indexOf(index));
+						a.equal(result.bytes, undefined);
+						a.equal(result.ir, undefined);
+					}
+				}
+			}
+		}
+	});
 	s.test('generic return annotations are checked per specialization before emission', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = <T>(x: T): Bool { x }; ';
