@@ -249,6 +249,19 @@ main { ${pipeline} }`);
 		});
 	}
 
+	s.test('String | Void ternary runs the Void branch before fallback', (a: TestApi) => {
+		const result = Program().compile(`emit = (n: Int32): Void { n >> out };
+maybe = (n: Int32, s: String): String | Void { n % 2 == 0 ? s : emit(n) };
+main { (maybe(1, 'x') ?? 'z') >> out; (maybe(2, 'x') ?? 'z') >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['1', 'z', 'x']);
+	});
+
 	s.test('named sequence stages consume the entire union input', (a: TestApi) => {
 		const result = Program().compile(`type Pair<T> = { T, T };
 pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
