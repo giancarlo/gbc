@@ -210,6 +210,7 @@ export function checker({
 		argTypes: Type[],
 		node: NodeMap['call'],
 		argNodes: readonly (Node | undefined)[],
+		specialized = false,
 	) {
 		const params = chosen.parameters;
 		if (!params?.length) return;
@@ -228,7 +229,7 @@ export function checker({
 					)}" is not assignable to parameter of type "${typeToStr(
 						typeB,
 					)}".`,
-					node,
+					specialized ? argNodes[i] ?? node : node,
 				);
 		}
 	}
@@ -547,7 +548,15 @@ export function checker({
 		const fn = resolveType(callee);
 		if (fn?.kind !== 'function') return;
 		const chosen = selectCallFunction(fn, actual, resolve);
-		if (!chosen || (!thread && !genericFunction(chosen))) return;
+		if (!chosen) return;
+		if (!thread && !genericFunction(chosen)) {
+			if (resolve === resolver || chosen.definition?.kind !== 'fn') return;
+			const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(actual));
+			if (bound.errors.length) return;
+			const types = bound.arguments.map(arg => arg ? resolve(arg) : BT.Unknown);
+			if (!types.some(isTypeParam)) checkCallArgs(chosen, types, node, bound.arguments, true);
+			return;
+		}
 		const argTypes = callArgumentTypes(chosen, actual, resolve);
 		specialize(chosen, argTypes);
 		return { chosen, argTypes };

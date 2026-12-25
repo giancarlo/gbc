@@ -1182,10 +1182,12 @@ main {
 			} else a.assert(result.ir);
 		}
 	});
-	s.test('generic operators check each concrete specialization', (a: TestApi) => {
+	s.test('generic operators and calls check each concrete specialization', (a: TestApi) => {
 		const program = Program();
 		const generic = (expr: string, calls: string) =>
 			`f = <T>(x: T) { (${expr}) >> out }; main { ${calls} }`;
+		const direct = (calls: string) =>
+			`g = (y: Bool): Bool { !y }; ${calls ? '' : 'export '}f = <T>(x: T) { g(x) >> out }; main { ${calls} }`;
 		const nested = (arg: string) =>
 			`f = <T>(x: T) { !x >> out }; g = <U>(y: U) { f(y) }; main { g(${arg}) }`;
 		const thread = (bool: boolean) =>
@@ -1206,6 +1208,10 @@ main {
 				a.equal(result.bytes, undefined);
 				a.equal(result.ir, undefined);
 			}
+			for (const [call, type] of [['f(Int64(1))', 'Int64'], ['f(1)', 'Int32']] as const)
+				for (const calls of [call, `f(true); ${call}`, `${call}; f(true)`])
+					reject(direct(calls), 'x)', `Argument of type "${type}" is not assignable to parameter of type "Bool".`);
+			a.equalValues(program.compile(direct(''), { target }).errors, []);
 			const ternary = 'x ? 1 : 2';
 			for (const call of ['f(Int64(1))', 'f(1)'])
 				for (const calls of [call, `f(true); ${call}`, `${call}; f(true)`])
@@ -1251,6 +1257,7 @@ main {
 			reject(generic('x % x', 'f(Vector<Float32>(1))'), 'x', 'Operator "%" cannot be applied to types "Vector<Float32>" and "Vector<Float32>".');
 			a.equalValues(program.compile(`export ${generic('x % 1', '')}`, { target }).errors, []);
 			for (const [source, expected] of [
+				[direct('f(true)'), 'false'],
 				[generic(ternary, 'f(true)'), '1'],
 				[generic(ternary, 'f(false)'), '2'],
 				[generic('x % 2', 'f(3)'), '1'],
