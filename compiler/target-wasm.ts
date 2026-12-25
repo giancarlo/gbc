@@ -7340,6 +7340,22 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function tryTailCall(node: NodeMap['call'], fn: FuncBuilder): boolean {
 		const callee = node.children[0];
 		if (callee.kind !== 'ident') return false;
+		const template = fnTemplates.get(callee.symbol);
+		if (template) {
+			const sym = template.symbol;
+			const params = sym.parameters ?? [];
+			if (
+				!params.some(p => p.type && isUnionType(p.type)) ||
+				!params.every(p => fn.paramMap.has(p) && p.type &&
+					(isUnionType(p.type) || scalarOrVoidReturn(p.type) && sameWasmShape(p.type, typeOf(p)))) ||
+				!tailCallOwnedOk(fn, sym) ||
+				hasNonScalarEmission(sym)
+			) return false;
+			const types = collectArgTypes(node.children[1], fn, sym);
+			const idx = specCache.get(specKey(template, types, new Map()));
+			if (idx === undefined || funcBuilders[idx] !== fn) return false;
+			return trySelfLoopArgs(argListFromCall(node.children[1]), params, sym, fn);
+		}
 		const target = tailFnTarget(callee.symbol);
 		if (!target) return false;
 		const { builderIdx, fnSym } = target;
@@ -7384,43 +7400,35 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const depth = fn.selfLoopDepth;
 		if (depth === undefined) return false;
 		const facts = bindCallArguments(params, args);
-		const slots = params.map((p, i) => {
+		const ownedIn = ownership.ownedParameters(fnSym, environment);
+		const slots: { arg: Node; param: number; type: number; target: Type; owned: boolean }[] = [];
+		for (const [i, p] of params.entries()) {
 			const target = p.type;
-			if (!target) return undefined;
-			const wasm = wasmTypesOf(target);
 			const param = fn.paramMap.get(p);
 			const arg = facts.arguments[i];
-			return wasm.length === 1 && param !== undefined && arg
-				? { arg, param, type: wasm[0] ?? I32, target }
-				: undefined;
-		});
-		if (slots.some(s => !s)) return false;
+			if (!target || param === undefined || !arg) return false;
+			const owned = p.ownership === 'own' || !!ownedIn?.[i];
+			if (isUnionType(target)) {
+				if (owned || arg.kind !== 'ident' || arg.symbol !== p) return false;
+				continue;
+			}
+			const wasm = wasmTypesOf(target);
+			if (wasm.length !== 1) return false;
+			slots.push({ arg, param, type: wasm[0] ?? I32, target, owned });
+		}
 		return withBoundArguments(params, facts, fn, () => {
-			const temps = slots.map(s => allocLocal(fn, s?.type ?? I32));
-			const ownedIn = ownership.ownedParameters(fnSym, environment);
-			for (let i = 0; i < slots.length; i++) {
-				const slot = slots[i];
-				const p = params[i];
-				if (!slot || !p) return false;
+			const temps = slots.map(s => allocLocal(fn, s.type));
+			for (const [i, slot] of slots.entries()) {
 				stampErrorData(slot.arg, slot.target);
 				const at = compileExpr(slot.arg, fn);
-				trackCallArgOwned(
-					slot.arg,
-					at,
-					p.ownership === 'own' || ownedIn?.[i],
-					false,
-					true,
-					fn,
-				);
+				trackCallArgOwned(slot.arg, at, slot.owned, false, true, fn);
 				coerceIntWidth(at, slot.target, fn);
 				maybeUpcastAdjust(at, slot.target, fn);
 				fn.body.push(OP_LOCAL_SET);
 				uleb128(temps[i] ?? 0, fn.body);
 			}
 			if (fn.owned?.length) emitOwnedFrees(fn);
-			for (let i = 0; i < slots.length; i++) {
-				const slot = slots[i];
-				if (!slot) return false;
+			for (const [i, slot] of slots.entries()) {
 				fn.body.push(OP_LOCAL_GET);
 				uleb128(temps[i] ?? 0, fn.body);
 				fn.body.push(OP_LOCAL_SET);

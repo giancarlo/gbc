@@ -425,6 +425,28 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`, ['0', '4
 });
 
 const borrowingUnionInputs = spec('Borrowing union arguments', s => {
+	s.test('self-tail calls forward borrowed String and tagged union inputs', (a: TestApi) => {
+		checkBorrowedCall(a, `spin = (b: Int32 | String, i: Int32): Int32 {
+	i == 0 ? (b >> Int32 { $ } | String { length($) }) : spin(b, i - 1)
+};
+make = (n: Int32): own Int32 | String { n == 42 ? 'v\${n}' : n };
+check = (n: Int32) {
+	b = make(n);
+	spin(b, 100000) >> out;
+	b >> Int32 { $ >> out } | String { $ >> out }
+};
+main {
+	spin('abc', 100000) >> out;
+	check(42);
+	check(7)
+}`, ['3', '3', 'v42', '7', '7']);
+	});
+	s.test('self-tail calls forward both Int32 and Bool inputs', (a: TestApi) => {
+		checkBorrowedCall(a, `spin = (b: Int32 | Bool, i: Int32): Int32 {
+	i == 0 ? (b >> Int32 { $ } | Bool { 0 }) : spin(b, i - 1)
+};
+main { spin(3, 100000) >> out; spin(true, 100000) >> out }`, ['3', '0']);
+	});
 	const unionSize = `size = (x: Int32 | String): Int32 { x >> Int32 { $ } | String { length($) } };`;
 	const printSize = `size = (x: Int32 | String): Void { x >> Int32 { $ >> out } | String { length($) >> out } };`;
 	for (const [condition, total] of [['i < 0', '588890'], ['i % 2 != 0', '294445']] as const) {
