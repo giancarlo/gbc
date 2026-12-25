@@ -7038,6 +7038,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const ownArgs = !noArgFrees && calleeCannotRetain(calleeSym);
 		const scalarOrVoid = scalarOrVoidReturn(ret);
 		const ownedResult = ownArgs && ret && (
+			isScalarRecord(ret) ||
 			isStringType(ret) ||
 			(ret.kind === 'type' && ret.family === 'buffer' && isNumericType(ret.elem))
 		);
@@ -7045,8 +7046,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (!emitCall || calleeSym.flags & Flags.External) return;
 			const type = params[i]?.type;
 			if (!type || takesOwnership(i)) return;
-			if (type.kind === 'type' && type.family === 'buffer' && ownArgs && isScalarRecord(ret))
-				return drops;
 			if (
 				isInlineData(type) ||
 				isStringType(type) ||

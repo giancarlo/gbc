@@ -197,30 +197,66 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
 });
 
 const borrowingRecordResults = spec('Borrowing calls returning owned scalar records', s => {
-	const size = `type Size = [ n: Int32 ];
-wrap = (x: Buffer<Int32>): own Size { [ n = capacity(x) ] };`;
-	for (const arg of ['b', 'make(i)', 'i % 2 == 0 ? b : make(i)', 'i % 2 == 0 ? make(i) : b']) {
-		s.test(`owned scalar record call bounds Buffer memory: ${arg}`, (a: TestApi) => {
-			const result = Program().compile(`${size}
-make = (i: Int32): own Buffer<Int32> { Buffer<Int32>(256) };
+	const size = 'type Size = [ n: Int32 ];';
+	function check(a: TestApi, src: string, expected: string[]) {
+		const result = Program().compile(src);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, expected);
+		a.ok(runtime.pages <= 3);
+	}
+
+	for (const [type, make, measure, borrowed, fresh, mixed] of [
+		['Buffer<Int32>', 'Buffer<Int32>(256)', 'capacity(x)', '25600000', '25600000', '25600000'],
+		['String', "'v${i}'", 'length(x)', '200000', '588890', '394445'],
+		['Point', '[ x = 5 ]', 'x.x', '500000', '500000', '500000'],
+	] as const) {
+		const wrap = `${size}
+type Point = [ x: Int32 ];
+wrap = (x: ${type}): own Size { [ n = ${measure} ] };`;
+		for (const [arg, expected] of [
+			['b', borrowed],
+			['make(i)', fresh],
+			['i % 2 == 0 ? b : make(i)', mixed],
+			['i % 2 == 0 ? make(i) : b', mixed],
+		] as const) {
+			s.test(`owned scalar record call bounds ${type} memory: ${arg}`, (a: TestApi) => {
+				check(a, `${wrap}
+make = (i: Int32): own ${type} { ${make} };
 read = (r: Size): Int32 { r.n };
-spin = (i: Int32, total: Int32, b: Buffer<Int32>): Int32 {
+spin = (i: Int32, total: Int32, b: ${type}): Int32 {
 	i >= 100000 ? total : spin(i + 1, total + read(wrap(${arg})), b)
 };
-main { spin(0, 0, make(1)) >> out }`);
-			a.equalValues(result.errors, []);
-			a.assert(result.bytes);
-			a.ok(WebAssembly.validate(result.bytes));
-			const output: string[] = [];
-			const runtime = runWasm(result.bytes, text => output.push(text));
-			a.equal(runtime.exitCode, 0);
-			a.equalValues(output, ['25600000']);
-			a.ok(runtime.pages <= 3);
+main { spin(0, 0, make(1)) >> out }`, [expected]);
+			});
+		}
+
+		if (type === 'Buffer<Int32>') continue;
+		const string = type === 'String';
+		s.test(`owned scalar record call evaluates once and preserves the record and borrowed ${type}`, (a: TestApi) => {
+			check(a, `${wrap}
+make = (i: Int32): own ${type} { ${string ? make : '[ x = i ]'} };
+mark = (i: Int32): Int32 { i >> out; next i };
+check = (b: ${type}, i: Int32) {
+	r = wrap(mark(i) == 0 ? b : make(mark(55)));
+	other = make(9);
+	r.n >> out;
+	${string ? 'b' : 'b.x'} >> out;
+	${string ? 'other' : 'other.x'} >> out
+};
+main { b = make(4); check(b, 0); check(b, 1) }`, string
+				? ['0', '2', 'v4', 'v9', '1', '55', '3', 'v4', 'v9']
+				: ['0', '4', '4', '9', '1', '55', '55', '4', '9']);
 		});
 	}
 
 	s.test('owned scalar record call evaluates once and preserves the record and borrowed Buffer', (a: TestApi) => {
-		const result = Program().compile(`${size}
+		check(a, `${size}
+wrap = (x: Buffer<Int32>): own Size { [ n = capacity(x) ] };
 mark = (i: Int32): Int32 { i >> out; next i };
 check = (b: Buffer<Int32>, i: Int32) {
 	r = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(5)));
@@ -229,14 +265,7 @@ check = (b: Buffer<Int32>, i: Int32) {
 	r.n >> out;
 	get(b, 0) >> out
 };
-main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
-		a.equalValues(result.errors, []);
-		a.assert(result.bytes);
-		a.ok(WebAssembly.validate(result.bytes));
-		const output: string[] = [];
-		const runtime = runWasm(result.bytes, text => output.push(text));
-		a.equal(runtime.exitCode, 0);
-		a.equalValues(output, ['0', '4', '7', '1', '5', '5', '7']);
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`, ['0', '4', '7', '1', '5', '5', '7']);
 	});
 });
 
