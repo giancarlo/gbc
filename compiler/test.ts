@@ -1186,8 +1186,8 @@ main {
 		const program = Program();
 		const generic = (expr: string, calls: string) =>
 			`f = <T>(x: T) { (${expr}) >> out }; main { ${calls} }`;
-		const direct = (calls: string) =>
-			`g = (y: Bool): Bool { !y }; ${calls ? '' : 'export '}f = <T>(x: T) { g(x) >> out }; main { ${calls} }`;
+		const named = (calls: string, expr: string) =>
+			`g = (y: Bool): Bool { !y }; ${calls ? '' : 'export '}f = <T>(x: T) { ${expr} >> out }; main { ${calls} }`;
 		const nested = (arg: string) =>
 			`f = <T>(x: T) { !x >> out }; g = <U>(y: U) { f(y) }; main { g(${arg}) }`;
 		const thread = (bool: boolean) =>
@@ -1209,9 +1209,12 @@ main {
 				a.equal(result.ir, undefined);
 			}
 			for (const [call, type] of [['f(Int64(1))', 'Int64'], ['f(1)', 'Int32']] as const)
-				for (const calls of [call, `f(true); ${call}`, `${call}; f(true)`])
-					reject(direct(calls), 'x)', `Argument of type "${type}" is not assignable to parameter of type "Bool".`);
-			a.equalValues(program.compile(direct(''), { target }).errors, []);
+				for (const calls of [call, `f(true); ${call}`, `${call}; f(true)`]) {
+					reject(named(calls, 'x >> g'), 'g >>', `pipe stage does not consume "${type}" of "${type}"`);
+					reject(named(calls, 'g(x)'), 'x)', `Argument of type "${type}" is not assignable to parameter of type "Bool".`);
+				}
+			for (const expr of ['g(x)', 'x >> g'])
+				a.equalValues(program.compile(named('', expr), { target }).errors, []);
 			const ternary = 'x ? 1 : 2';
 			for (const call of ['f(Int64(1))', 'f(1)'])
 				for (const calls of [call, `f(true); ${call}`, `${call}; f(true)`])
@@ -1257,7 +1260,8 @@ main {
 			reject(generic('x % x', 'f(Vector<Float32>(1))'), 'x', 'Operator "%" cannot be applied to types "Vector<Float32>" and "Vector<Float32>".');
 			a.equalValues(program.compile(`export ${generic('x % 1', '')}`, { target }).errors, []);
 			for (const [source, expected] of [
-				[direct('f(true)'), 'false'],
+				[named('f(true)', 'g(x)'), 'false'],
+				[named('f(true)', 'x >> g'), 'false'],
 				[generic(ternary, 'f(true)'), '1'],
 				[generic(ternary, 'f(false)'), '2'],
 				[generic('x % 2', 'f(3)'), '1'],

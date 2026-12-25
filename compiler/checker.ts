@@ -573,8 +573,10 @@ export function checker({
 			let input = resolve(source);
 			for (const stage of stages) {
 				const chosen = pipeStageFn(stage);
-				if (chosen?.definition?.kind === 'fn' && chosen.definition.typeParameters?.length)
+				if (chosen && genericFunction(chosen))
 					specialize(chosen, semantic.pipeArgumentTypes(input, chosen));
+				else if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.'))
+					checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input);
 				input = stageEmitType(stage, input);
 			}
 		}
@@ -1764,82 +1766,77 @@ export function checker({
 				checkArms(c);
 			} else check(c);
 		}
-		const litType = (v: string | number | boolean | bigint): Type => ({
-			kind: 'type',
-			flags: 0,
-			family: 'literal',
-			name: typeof v === 'string' ? `'${v}'` : String(v),
-			size:
-				typeof v === 'string'
-					? 0
-					: typeof v === 'boolean'
-						? 1
-						: typeof v === 'bigint'
-							? 8
-							: Number.isInteger(v)
-								? 4
-								: 8,
-			value: v,
-		});
-		// A literal value (`5`, `'x'`, `true`) carries its literal type here, so a
-		// single matching arm exhausts it; a base-typed value (`Int32`, `Bool`)
-		// needs arms covering its domain.
-		const emitTypeOf = (n: Node): Type => {
-			if (n.kind === 'number') return litType(n.value);
-			if (n.kind === 'string')
-				return litType((n.value ?? text(n)).slice(1, -1));
-			if (n.kind === 'ident' && n.symbol.kind === 'literal') {
-				const v = n.symbol.value;
-				if (
-					typeof v === 'string' ||
-					typeof v === 'number' ||
-					typeof v === 'boolean'
-				)
-					return litType(v);
-			}
-			return resolver(n);
-		};
-		const covers = (accept: Type, m: Type): boolean => {
-			if (canAssign(accept, m)) return true;
-			if (m.kind === 'type' && m.family === 'bool')
-				return (
-					canAssign(accept, litType(true)) &&
-					canAssign(accept, litType(false))
-				);
-			return false;
-		};
-		let emit = kids[0] ? emitTypeOf(kids[0]) : undefined;
+		let emit = kids[0] ? pipeSourceType(kids[0], resolver(kids[0])) : undefined;
 		for (let i = 1; i < kids.length; i++) {
 			const stage = kids[i];
 			if (!stage) continue;
-			if (
-				emit?.kind === 'type' &&
-				emit.family !== 'unknown' &&
-				emit.family !== 'void'
-			) {
-				const accept = stageAcceptType(stage);
-				if (accept !== undefined && !isTypeParam(accept)) {
-					const members: Type[] = (
-						emit.family === 'union' ? emit.members : [emit]
-					).filter(
-						member =>
-							member.kind !== 'type' || member.family !== 'void',
-					);
-					const uncovered = members.find(m => !covers(accept, m));
-					if (uncovered)
-						error(
-							`pipe stage does not consume "${typeToStr(
-								uncovered,
-							)}" of "${typeToStr(emit)}"`,
-							stage,
-						);
-				}
-			}
+			checkPipeInput(stage, emit);
 			emit = stageEmitType(stage, emit);
 		}
 		const terminal = kids[kids.length - 1];
 		if (emit?.kind === 'function' && terminal)
 			error(unusedValueMessage(emit), terminal);
+	}
+
+	const litType = (v: string | number | boolean | bigint): Type => ({
+		kind: 'type',
+		flags: 0,
+		family: 'literal',
+		name: typeof v === 'string' ? `'${v}'` : String(v),
+		size:
+			typeof v === 'string'
+				? 0
+				: typeof v === 'boolean'
+					? 1
+					: typeof v === 'bigint'
+						? 8
+						: Number.isInteger(v)
+							? 4
+							: 8,
+		value: v,
+	});
+	// A literal value (`5`, `'x'`, `true`) carries its literal type here, so a
+	// single matching arm exhausts it; a base-typed value (`Int32`, `Bool`)
+	// needs arms covering its domain.
+	function pipeSourceType(n: Node, resolved: Type): Type {
+		if (n.kind === 'number') return litType(n.value);
+		if (n.kind === 'string')
+			return litType((n.value ?? text(n)).slice(1, -1));
+		if (n.kind === 'ident' && n.symbol.kind === 'literal') {
+			const v = n.symbol.value;
+			if (
+				typeof v === 'string' ||
+				typeof v === 'number' ||
+				typeof v === 'boolean'
+			)
+				return litType(v);
+		}
+		return resolved;
+	}
+
+	const covers = (accept: Type, m: Type): boolean => {
+		if (canAssign(accept, m)) return true;
+		if (m.kind === 'type' && m.family === 'bool')
+			return (
+				canAssign(accept, litType(true)) &&
+				canAssign(accept, litType(false))
+			);
+		return false;
+	};
+
+	function checkPipeInput(stage: Node, emit: Type | undefined) {
+		if (emit?.kind !== 'type' || emit.family === 'unknown' || emit.family === 'void') return;
+		const accept = stageAcceptType(stage);
+		if (!accept || isTypeParam(accept)) return;
+		const members = emit.family === 'union' ? emit.members : [emit];
+		const uncovered = members.find(m =>
+			(m.kind !== 'type' || m.family !== 'void') && !covers(accept, m),
+		);
+		if (uncovered)
+			error(
+				`pipe stage does not consume "${typeToStr(uncovered)}" of "${typeToStr(emit)}"`,
+				stage,
+			);
 	}
 
 	function pipeFunctionNode(stage: Node): NodeMap['fn'] | undefined {
