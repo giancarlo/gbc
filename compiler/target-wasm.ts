@@ -7380,7 +7380,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function canForwardUnchanged(t: Type): boolean {
-		return isUnionType(t) || isStringType(t) || (t.kind === 'type' && t.family === 'buffer');
+		return isUnionType(t) || isStringType(t) || isInlineData(t) || (t.kind === 'type' && t.family === 'buffer');
 	}
 
 	function trySelfLoopArgs(

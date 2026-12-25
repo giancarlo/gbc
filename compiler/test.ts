@@ -488,6 +488,13 @@ check = (n: Int32) {
 main { check(4) }`, [String(3 + size), 'ab4', String(size)]);
 		});
 	}
+	s.test('self-tail calls forward a union alongside a borrowed record', (a: TestApi) => {
+		checkBorrowedCall(a, `type Point = [ x: Int32 ];
+spin = (b: Int32 | String, i: Int32, s: Point): Int32 {
+	i == 0 ? (b >> Int32 { $ } | String { length($) + s.x }) : spin(b, i - 1, s)
+};
+main { s = [ x = 4 ]; spin('abc', 100000, s) >> out; s.x >> out }`, ['7', '4']);
+	});
 	s.test('self-tail calls forward both Int32 and Bool inputs', (a: TestApi) => {
 		checkBorrowedCall(a, `spin = (b: Int32 | Bool, i: Int32): Int32 {
 	i == 0 ? (b >> Int32 { $ } | Bool { 0 }) : spin(b, i - 1)
