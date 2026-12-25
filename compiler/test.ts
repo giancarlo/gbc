@@ -164,6 +164,25 @@ export default spec('Language Reference', s => {
 		a.equal(result.checkpoint.done, true);
 	});
 
+	for (const expression of [
+		'n > 1 ? Int64(5) : pick(n)',
+		'n <= 1 ? pick(n) : Int64(5)',
+		'n > 1 ? 5 : pick(n)',
+	]) {
+		s.test(`ternary preserves union values: ${expression}`, (a: TestApi) => {
+			const result = Program().compile(`pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
+f = (n: Int32) { ${expression} };
+main { f(2) >> out; f(1) >> out; f(0) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['5', '42', 'false']);
+		});
+	}
+
 	s.addSpec(lifecycle);
 	s.test('borrowed return contracts retain all input origins', (a: TestApi) => {
 		const source = `pick = (a: String, b: String, k: Int32): String { k > 0 ? a : b };

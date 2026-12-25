@@ -2143,7 +2143,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const emitBranch = (branch: Node) => {
 				const t = compileExpr(branch, fn);
 				if (isBottom(branch)) return;
-				if (!isUnionType(t)) coerceToUnion(t, effective, fn);
+				coerceFallbackValue(t, effective, fn);
 				fn.body.push(OP_LOCAL_SET);
 				uleb128(tagLocal, fn.body);
 				fn.body.push(OP_LOCAL_SET);
@@ -5392,6 +5392,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return aliases;
 	}
 
+	function pipeInputType(source: Type, original?: ResolvedType): Type {
+		if (!original) return source;
+		if (isUnionType(source) && unionPayloadWasm(source) !== unionPayloadWasm(original))
+			return source;
+		return original;
+	}
+
 	function drivePipeValue(
 		source: Node,
 		stages: Node[],
@@ -5418,7 +5425,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (inferred.kind === 'type' && inferred.family !== 'unknown')
 				sourceType = inferred;
 		}
-		const passType = originalUnion ?? sourceType;
+		const passType = pipeInputType(sourceType, originalUnion);
 		// A fresh heap source fully consumed by the chain (scalar/void
 		// result — no stage forwarded the pointer) dies with the drive.
 		let srcTmp: number | undefined;
