@@ -7032,7 +7032,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const ret = abiReturnType(calleeSym);
 		const ownArgs = !noArgFrees && calleeCannotRetain(calleeSym);
 		const scalarOrVoid = scalarOrVoidReturn(ret);
-		const ownedString = ownArgs && ret && isStringType(ret);
+		const ownedResult = ownArgs && ret && (
+			isStringType(ret) ||
+			(ret.kind === 'type' && ret.family === 'buffer' && ret.elem === BaseTypes.Int32)
+		);
 		const argumentDrops = (i: number) => {
 			if (!emitCall || calleeSym.flags & Flags.External) return;
 			const type = params[i]?.type;
@@ -7042,7 +7045,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				isStringType(type) ||
 				(type.kind === 'type' && type.family === 'buffer')
 			)
-				return scalarOrVoid || ownedString ? drops : undefined;
+				return scalarOrVoid || ownedResult ? drops : undefined;
 		};
 		withBoundArguments(params, bindCallArguments(params, argListFromCall(args)), fn, resolved => {
 			resolved.forEach((a, i) => {

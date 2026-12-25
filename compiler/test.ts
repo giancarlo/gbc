@@ -139,6 +139,54 @@ declare const WebAssembly: {
 	};
 };
 
+const borrowingBufferResults = spec('Borrowing calls returning own Buffer<Int32>', s => {
+	for (const type of ['Buffer<Int32>', 'String']) {
+		const buffer = type === 'Buffer<Int32>';
+		for (const choice of ['b : make(i)', 'make(i) : b']) {
+			s.test(`borrowing own Buffer<Int32> call releases the fresh ${type} branch: ${choice}`, (a: TestApi) => {
+				const result = Program().compile(`make = (i: Int32): own ${type} { ${buffer ? 'Buffer<Int32>(256)' : "'v${i}'"} };
+wrap = (x: ${type}): own Buffer<Int32> { Buffer<Int32>(${buffer ? 'capacity' : 'length'}(x)) };
+spin = (i: Int32, total: Int32, b: ${type}): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + capacity(wrap(i % 2 == 0 ? ${choice})), b)
+};
+main { spin(0, 0, make(1)) >> out }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [buffer ? '25600000' : '394445']);
+				a.ok(runtime.pages <= 3);
+			});
+		}
+	}
+
+	s.test('borrowing own Buffer<Int32> call evaluates the choice once and preserves both buffers', (a: TestApi) => {
+		const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
+wrap = (x: Buffer<Int32>): own Buffer<Int32> {
+	r = Buffer<Int32>(4);
+	set(r, 0, capacity(x));
+	next r
+};
+check = (b: Buffer<Int32>, i: Int32) {
+	r = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(5)));
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	get(r, 0) >> out;
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['0', '4', '7', '1', '5', '5', '7']);
+	});
+});
+
 const borrowingCalls = spec('Borrowing calls', s => {
 	const point = `type Point = [x: Int32];
 make = (n: Int32): own Point { [x = n] };`;
@@ -721,6 +769,7 @@ main { check(Buffer<Int32>(4)) }`);
 	});
 
 	s.addSpec(borrowingCalls);
+	s.addSpec(borrowingBufferResults);
 
 	['s : make(i)', 'make(i) : s'].forEach(choice => {
 		s.test(`interpolation releases the owned String branch: ${choice}`, (a: TestApi) => {
