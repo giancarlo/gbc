@@ -139,6 +139,49 @@ declare const WebAssembly: {
 	};
 };
 
+const borrowingUnionResults = spec('Borrowing buffers for owned union results', s => {
+	for (const choice of ['b', 'make(i)', 'i % 2 == 0 ? b : make(i)', 'i % 2 == 0 ? make(i) : b']) {
+		s.test(`owned union call bounds memory for ${choice}`, (a: TestApi) => {
+			const result = Program().compile(`make = (i: Int32): own Buffer<Int32> { Buffer<Int32>(256) };
+wrap = (x: Buffer<Int32>): own Int32 | String { capacity(x) > 0 ? capacity(x) : 'empty' };
+spin = (i: Int32, total: Int32, b: Buffer<Int32>): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + (wrap(${choice}) >> Int32 { $ } | String { 0 }), b)
+};
+main { spin(0, 0, make(1)) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['25600000']);
+			a.ok(runtime.pages <= 3);
+		});
+	}
+
+	s.test('owned union call evaluates once and preserves string and borrowed buffer', (a: TestApi) => {
+		const result = Program().compile(`wrap = (x: Buffer<Int32>): own Int32 | String {
+	capacity(x) == 0 ? 0 : 'size \${capacity(x)}'
+};
+mark = (i: Int32): Int32 { i >> out; next i };
+check = (b: Buffer<Int32>, i: Int32) {
+	r = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(5)));
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	r >> Int32 { $ >> out } | String { $ >> out };
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['0', 'size 4', '7', '1', '5', 'size 5', '7']);
+	});
+});
+
 const borrowingBufferResults = spec('Borrowing calls returning owned buffers', s => {
 	const bufferType = (elem: string) => elem.endsWith('>') ? `Buffer<${elem} >` : `Buffer<${elem}>`;
 	for (const [type, elem] of [
@@ -924,6 +967,7 @@ main { check(Buffer<Int32>(4)) }`);
 	});
 
 	s.addSpec(borrowingCalls);
+	s.addSpec(borrowingUnionResults);
 	s.addSpec(borrowingBufferResults);
 	s.addSpec(borrowingRecordResults(''));
 	s.addSpec(borrowingRecordResults('String', "'ok'", 'r.label', 'ok'));
