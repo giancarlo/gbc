@@ -188,7 +188,7 @@ export function checker({
 			return;
 		}
 		const bad = (t: Type) =>
-			t.kind === 'type' && t.family !== 'unknown' && !isIntType(t);
+			t.kind === 'function' || (t.family !== 'unknown' && !isIntType(t));
 		if (bad(lt) || bad(rt))
 			error(`Operator "${node.kind}" requires integer operands`, left);
 	}

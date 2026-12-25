@@ -1266,6 +1266,35 @@ main {
 			}
 		});
 	}
+	s.test('bitwise operators reject function values but accept integer calls', (a: TestApi) => {
+		const identity = '(x: Int32) { x }';
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const op of ['&', '^', '<:', ':>'])
+				for (const fn of [`(${identity})`, 'f']) {
+					const prelude = fn === 'f' ? `f = ${identity}; ` : '';
+					for (const expr of [`${fn} ${op} 1`, `1 ${op} ${fn}`]) {
+						const source = `${prelude}main { (${expr}) >> out }`;
+						const result = program.compile(source, { target });
+						a.equal(result.errors.length, 1);
+						a.equal(result.errors[0]?.message, `Operator "${op}" requires integer operands`);
+						a.equal(result.errors[0]?.position.source, source);
+						a.equal(result.bytes, undefined);
+						a.equal(result.ir, undefined);
+					}
+				}
+			const result = program.compile(`f = ${identity}; main { (f(10) & f(3)) >> out }`, { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				runWasm(result.bytes, text => output.push(text));
+				a.equalValues(output, ['2']);
+			} else a.ok(result.ir);
+		}
+	});
+
 	s.test('logical operators require Bool operands on every target', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;
