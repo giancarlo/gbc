@@ -1200,6 +1200,42 @@ main { spin(0, 0) >> out }`);
 		}
 	});
 
+	s.test('chained literal fields evaluate inner initializers once in order', (a: TestApi) => {
+		const field = (value: string) =>
+			`[outer = [a = mark(1), x = ${value}, y = mark(2)], z = mark(9)].outer.x`;
+		const result = Program().compile(`mark = (n: Int32): Int32 { n >> out; next n };
+make = (n: Int32): String { n >> out; next 'abc' };
+main {
+	length(${field('make(7)')}) >> out;
+	capacity(${field('Buffer<Int32>(mark(4))')}) >> out;
+	(${field('make(8)')} == 'abc' ? 1 : 0) >> out
+}`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['1', '7', '2', '3', '1', '4', '2', '4', '1', '8', '2', '1']);
+	});
+
+	s.test('chained projections release owned receivers of sibling fields', (a: TestApi) => {
+		const result = Program().compile(`type Point = [x: Int32];
+make = (n: Int32): own Point { [x = n] };
+spin = (i: Int32, total: Int32): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + length([outer = [x = 'abc', y = make(i).x], z = 2].outer.x))
+};
+main { spin(0, 0) >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['300000']);
+		a.ok(runtime.pages <= 3);
+	});
+
 	s.test('chained literal fields release temporary buffers after header reads and equality', (a: TestApi) => {
 		const field = '[outer = [x = Buffer<Int32>(4), y = 1], z = 2].outer.x';
 		for (const [expr, expected] of [

@@ -2722,6 +2722,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileComparisonValue(node: Node, fn: FuncBuilder, drops?: ComparisonDrops): Type {
 		if (!drops || evaluatedArguments.get(fn)?.has(node)) return compileExpr(node, fn);
 		node = literalFieldValue(node);
+		if (node.kind === '.') return compileMember(node, fn, drops);
 		if (node.kind === 'data') return compileData(node, fn, drops);
 		if (node.kind === '?') return compileTernary(node, fn, undefined, drops);
 		if (node.kind === '??') return compileFallbackValue(node, fn, drops);
@@ -2780,11 +2781,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function literalFieldValue(value: Node): Node {
-		while (value.kind === '.') {
-			const receiver = literalFieldValue(value.children[0]);
-			if (receiver.kind !== 'data') break;
-			value = memberDataTarget(receiver, value.children[1]);
-		}
+		while (value.kind === '.' && value.children[0].kind === 'data')
+			value = memberDataTarget(value.children[0], value.children[1]);
 		return value;
 	}
 
@@ -5071,7 +5069,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return ft;
 	}
 
-	function compileMember(node: NodeMap['.'], fn: FuncBuilder): Type {
+	function compileMember(node: NodeMap['.'], fn: FuncBuilder, drops?: ComparisonDrops): Type {
 		const recv = node.children[0];
 		const field = node.children[1];
 		if (recv.kind === 'data') return compileExpr(memberDataTarget(recv, field), fn);
@@ -5087,7 +5085,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (recv.kind === '$') return compileMemberDollar(field, fn);
 		const recvType = inferType(recv, fn);
 		if (recvType.kind === 'type' && recvType.family === 'data')
-			return compileMemberLoad(recv, recvType, field, fn);
+			return compileMemberLoad(recv, recvType, field, fn, drops);
 		fn.body.push(OP_I32_CONST);
 		sleb128(0, fn.body);
 		return BaseTypes.Int32;
@@ -5137,14 +5135,41 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		);
 	}
 
+	function compileLiteralProjection(
+		literal: NodeMap['data'],
+		field: Node,
+		fn: FuncBuilder,
+		drops: ComparisonDrops,
+	): Type {
+		const selected = memberDataTarget(literal, field);
+		let result: Type = BaseTypes.Unknown;
+		for (const item of dataItems(literal)) {
+			const value = itemValue(item);
+			const type = compileComparisonValue(value, fn, drops);
+			if (value === selected) result = type;
+			else if (hasRuntimeValue(type)) {
+				fn.body.push(OP_DROP);
+				if (isUnionType(type)) fn.body.push(OP_DROP);
+			}
+		}
+		return result;
+	}
+
 	function compileMemberLoad(
 		recv: Node,
 		recvType: Type,
 		field: Node,
 		fn: FuncBuilder,
+		drops?: ComparisonDrops,
 	): Type {
 		if (recvType.kind !== 'type' || recvType.family !== 'data')
 			throw new Error('compileMemberLoad: not a data type');
+		if (drops && !evaluatedArguments.get(fn)?.has(recv)) {
+			const literal = literalFieldValue(recv);
+			if (literal.kind === 'data' && !nominalOf(literal)) {
+				return compileLiteralProjection(literal, field, fn, drops);
+			}
+		}
 		const layout = fieldLayout(recvType.members);
 		let idx: number | undefined;
 		if (field.kind === 'number') idx = Number(field.value);
@@ -5158,7 +5183,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			recvType.members[layout.keys[idx] ?? '']?.type ?? BaseTypes.Int32;
 		const off = layout.offs[idx] ?? 0;
 		const baseLocal = allocLocal(fn, I32);
-		compileExpr(recv, fn);
+		compileComparisonValue(recv, fn, drops);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(baseLocal, fn.body);
 		return emitFieldRead(baseLocal, ft, off, fn);
