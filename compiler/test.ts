@@ -1700,6 +1700,20 @@ main { identity(7) -> add() >> out }`);
 			runWasm(result.bytes, text => output.push(text));
 			a.equalValues(output, ['false']);
 		});
+	for (const n of [1, 0])
+		for (const stage of ['true', '$'])
+			s.test(`inline union pipeline pick(${n}) >> { ${stage} }`, (a: TestApi) => {
+				const result = Program().compile(
+					`pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
+main { pick(${n}) >> { ${stage} } >> out }`,
+				);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				runWasm(result.bytes, text => output.push(text));
+				a.equalValues(output, [stage === 'true' ? 'true' : n ? '42' : 'false']);
+			});
 	s.test('prepared inputs support target alternation and independent interleaved emission', (a: TestApi) => {
 		const program = Program();
 		const independent = Program();

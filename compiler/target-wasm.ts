@@ -6022,44 +6022,28 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 	): void {
 		const p = params[0];
-		if (!p) {
-			const localIdx = allocLocal(fn, gbcToWasm(inputType));
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(localIdx, fn.body);
-			fn.dollarLocal = localIdx;
-			fn.dollarTagLocal = undefined;
-			fn.dollarType = inputType;
-			return;
-		}
-		const pSym = p.symbol;
-		if (isUnknownType(typeOf(pSym))) {
+		if (p && isUnknownType(typeOf(p.symbol))) {
 			const declared = p.type?.kind === 'typeident' ? typeOf(p.type.symbol) : inputType;
-			environment.types.set(pSym, isUnknownType(declared) ? inputType : declared);
+			environment.types.set(p.symbol, isUnknownType(declared) ? inputType : declared);
 		}
-		const pType = typeOf(pSym);
+		const pType = p ? typeOf(p.symbol) : inputType;
+		let tagIdx: number | undefined;
 		if (isUnionType(pType)) {
-			const tagIdx = allocLocal(fn, I32);
-			const payIdx = allocLocal(fn, unionPayloadWasm(pType));
+			tagIdx = allocLocal(fn, I32);
 			fn.body.push(OP_LOCAL_SET);
 			uleb128(tagIdx, fn.body);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(payIdx, fn.body);
-			fn.paramMap.set(pSym, payIdx);
-			(fn.tagMap ??= new Map()).set(pSym, tagIdx);
-			if (!p.label) {
-				fn.dollarLocal = payIdx;
-				fn.dollarTagLocal = tagIdx;
-				fn.dollarType = pType;
-			}
-			return;
+			if (p) (fn.tagMap ??= new Map()).set(p.symbol, tagIdx);
 		}
-		const localIdx = allocLocal(fn, gbcToWasm(pType));
+		const localIdx = allocLocal(
+			fn,
+			isUnionType(pType) ? unionPayloadWasm(pType) : gbcToWasm(pType),
+		);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(localIdx, fn.body);
-		fn.paramMap.set(pSym, localIdx);
-		if (!p.label) {
+		if (p) fn.paramMap.set(p.symbol, localIdx);
+		if (!p?.label) {
 			fn.dollarLocal = localIdx;
-			fn.dollarTagLocal = undefined;
+			fn.dollarTagLocal = tagIdx;
 			fn.dollarType = pType;
 		}
 	}
