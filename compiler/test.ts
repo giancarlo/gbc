@@ -183,6 +183,23 @@ main { f(2) >> out; f(1) >> out; f(0) >> out }`);
 		});
 	}
 
+	['out', 'identity >> out'].forEach(pipeline => {
+		const prelude = pipeline === 'out' ? '' : 'identity = <T>(value: T): T { value };';
+		for (const values of [['1', '1.5'], ['1.5', '1']]) {
+			const source = `{ ${values.join(', ')} } >> ${pipeline}`;
+			s.test(`mixed numeric source: ${source}`, (a: TestApi) => {
+				const result = Program().compile(`${prelude}main { ${source} }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, values);
+			});
+		}
+	});
+
 	for (const type of ['Int32 | Bool | Int64', 'Int32 | Bool | Float64', 'Int32 | Bool']) {
 		[
 			['call', 'pass(pick(1)) >> out; pass(pick(0)) >> out'],

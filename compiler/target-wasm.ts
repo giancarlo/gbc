@@ -5418,11 +5418,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			stampErrorData(s, abiReturnType(source.symbol), originFn);
 		const savedFusion = fn.fusion;
 		const declaredReturn = abiReturnType(source.symbol);
-		const broadenForDispatch = (t: Type): Type =>
-			declaredReturn?.kind === 'type' &&
-			declaredReturn.family === 'union'
-				? declaredReturn
-				: t;
 		fn.fusion = {
 			emit: (t: Type) => {
 				if (stages.length === 0) {
@@ -5433,7 +5428,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				const cur = fn.fusion;
 				fn.fusion = savedFusion;
 				try {
-					return driveStages(stages, broadenForDispatch(t), fn);
+					if (declaredReturn && isUnionType(declaredReturn)) {
+						coerceFallbackValue(t, declaredReturn, fn);
+						t = declaredReturn;
+					}
+					return driveStages(stages, t, fn);
 				} finally {
 					fn.fusion = cur;
 				}
