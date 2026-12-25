@@ -1303,6 +1303,8 @@ main {
 		const program = Program();
 		const generic = (expr: string, calls: string) =>
 			`f = <T>(x: T) { (${expr}) >> out }; main { ${calls} }`;
+		const inline = (calls: string) =>
+			`f = <T>(x: T) { x >> Bool { !$ } >> out }; main { ${calls} }`;
 		const named = (calls: string, expr: string) =>
 			`g = (y: Bool): Bool { !y }; ${calls ? '' : 'export '}f = <T>(x: T) { ${expr} >> out }; main { ${calls} }`;
 		const nested = (arg: string) =>
@@ -1327,6 +1329,7 @@ main {
 			}
 			for (const [call, type] of [['f(Int64(1))', 'Int64'], ['f(1)', 'Int32']] as const)
 				for (const calls of [call, `f(true); ${call}`, `${call}; f(true)`]) {
+					reject(inline(calls), 'Bool', `pipe stage does not consume "${type}" of "${type}"`);
 					reject(named(calls, 'x >> g'), 'g >>', `pipe stage does not consume "${type}" of "${type}"`);
 					reject(named(calls, 'g(x)'), 'x)', `Argument of type "${type}" is not assignable to parameter of type "Bool".`);
 				}
@@ -1378,6 +1381,7 @@ main {
 			a.equalValues(program.compile(`export ${generic('x % 1', '')}`, { target }).errors, []);
 			for (const [source, expected] of [
 				[named('f(true)', 'g(x)'), 'false'],
+				[inline('f(true)'), 'false'],
 				[named('f(true)', 'x >> g'), 'false'],
 				[generic(ternary, 'f(true)'), '1'],
 				[generic(ternary, 'f(false)'), '2'],

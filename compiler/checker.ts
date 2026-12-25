@@ -591,7 +591,7 @@ export function checker({
 				const chosen = pipeStageFn(stage);
 				if (chosen && genericFunction(chosen))
 					specialize(chosen, semantic.pipeArgumentTypes(input, chosen));
-				else if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.'))
+				else if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
 					checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input);
 				input = stageEmitType(stage, input);
 			}
