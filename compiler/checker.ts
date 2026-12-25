@@ -50,6 +50,7 @@ export function checker({
 		borrowOrigins,
 		setNodeType,
 		isInvalidType,
+		hasUnresolvedType,
 		literalFits,
 		branchesFit,
 		typeToStr,
@@ -181,8 +182,9 @@ export function checker({
 		const rt = resolve(right);
 		if (isTypeParam(lt) || isTypeParam(rt)) return;
 		if (node.kind === '|' && !(isNumericType(lt) && isNumericType(rt))) {
-			if (!dispatchArms(node) && (isIntType(lt) || isIntType(rt)))
-				error('Operator "|" requires integer operands', node);
+			if (hasUnresolvedType(lt) || hasUnresolvedType(rt)) return;
+			if (isInvalidType(lt) || isInvalidType(rt) || dispatchArms(node)) return;
+			error('Operator "|" requires integer operands', node);
 			return;
 		}
 		const bad = (t: Type) =>

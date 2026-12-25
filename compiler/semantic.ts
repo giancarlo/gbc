@@ -2066,6 +2066,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 	return {
 		setNodeType,
 		isInvalidType,
+		hasUnresolvedType,
 		literalFits,
 		branchesFit,
 		typeToStr,

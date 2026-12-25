@@ -1362,6 +1362,7 @@ main {
 			}
 			for (const op of ['&', '|', '^', '<:', ':>'])
 				reject(generic(`x ${op} 1`, 'f(1.5)'), 'x', `Operator "${op}" requires integer operands`);
+			reject(generic('x | true', 'f(1.5)'), 'x', 'Operator "|" requires integer operands');
 			for (const op of ['<', '<=', '>', '>=']) {
 				const expr = `x ${op} 1`;
 				const message = `Operator "${op}" cannot be applied to types "Bool" and "Int32".`;
@@ -1386,6 +1387,7 @@ main {
 				[generic(ternary, 'f(true)'), '1'],
 				[generic(ternary, 'f(false)'), '2'],
 				[generic('x % 2', 'f(3)'), '1'],
+				[generic('(x & 1) | (x & 2)', 'f(3)'), '3'],
 				[generic('x < 1', 'f(2)'), 'false'],
 				[generic('x <= 1', 'f(2)'), 'false'],
 				[generic('x > 1', 'f(2)'), 'true'],
