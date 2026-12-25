@@ -1066,9 +1066,11 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
-	s.test('equality rejects Vector operands and unsupported numeric comparisons before emission', (a: TestApi) => {
+	s.test('equality rejects function and Vector operands and unsupported numeric comparisons before emission', (a: TestApi) => {
 		const program = Program();
 		const fn = '(x: Int32) { x }';
+		const increment = '(x: Int32) { x+1 }';
+		const functions = `f = ${fn}; g = ${increment}; `;
 		const main = (expr: string, prefix = '') => `${prefix}main { (${expr}) >> out }`;
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
 			const reject = (source: string, expr: string, message: string) => {
@@ -1082,6 +1084,18 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 				a.equal(result.ir, undefined);
 			};
 			for (const op of ['==', '!=']) {
+				const inline = `(${fn}) ${op} (${increment})`;
+				const named = `f ${op} g`;
+				const fnMessage = `Operator "${op}" cannot be applied to types "function" and "function".`;
+				reject(main(inline), inline.slice(1), fnMessage);
+				reject(main(named, functions), named, fnMessage);
+				const leftFn = `f ${op} 'hi'`;
+				const rightFn = `'hi' ${op} f`;
+				const rightMessage = `Operator "${op}" cannot be applied to types "String" and "function".`;
+				reject(main(leftFn, `f = ${fn}; `), leftFn, `Operator "${op}" cannot be applied to types "function" and "String".`);
+				reject(main(rightFn, `f = ${fn}; `), rightFn, rightMessage);
+				const specialized = `x ${op} (${fn})`;
+				reject(main("same('hi')", `same = <T>(x: T): Bool { ${specialized} }; `), specialized, rightMessage);
 				const vector = 'Vector<Float32>(1)';
 				const pair = `${vector} ${op} ${vector}`;
 				const message = `Operator "${op}" cannot be applied to types "Vector<Float32>" and "Vector<Float32>".`;
@@ -1105,15 +1119,20 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 					}
 				}
 			}
-			const called = program.compile(`f = ${fn}; main { (f(1) == 1) >> out; (f(1) != 1) >> out }`, { target });
-			a.equalValues(called.errors, []);
-			if (target === 'wasm') {
-				a.assert(called.bytes);
-				a.ok(WebAssembly.validate(called.bytes));
-				let output = '';
-				runWasm(called.bytes, value => output += value);
-				a.equal(output, 'truefalse');
-			} else a.assert(called.ir);
+			for (const [prefix, rhs, expected] of [
+				[functions, 'g(1)', 'falsetrue'],
+				[`f = ${fn}; `, '1', 'truefalse'],
+			]) {
+				const called = program.compile(`${prefix}main { (f(1) == ${rhs}) >> out; (f(1) != ${rhs}) >> out }`, { target });
+				a.equalValues(called.errors, []);
+				if (target === 'wasm') {
+					a.assert(called.bytes);
+					a.ok(WebAssembly.validate(called.bytes));
+					let output = '';
+					runWasm(called.bytes, value => output += value);
+					a.equal(output, expected);
+				} else a.assert(called.ir);
+			}
 			reject('same = <T>(x: T): Bool { x == 1 }; main { same([1,2]) >> out }',
 				'x == 1', 'Operator "==" cannot be applied to types "__data" and "Int32".');
 			for (const expr of ['Float32(1) == 1', 'Float32(1) != 1', '1 == 1', '[1,2] == [1,2]']) {

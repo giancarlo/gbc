@@ -114,7 +114,7 @@ export function checker({
 	}
 
 	function rejectsNumericEquality(t: Type) {
-		return t.kind === 'function' || t.family === 'string' || t.family === 'data' || t.family === 'buffer';
+		return t.kind === 'type' && (t.family === 'string' || t.family === 'data' || t.family === 'buffer');
 	}
 
 	function equalityTypeName(t: Type) {
@@ -134,6 +134,8 @@ export function checker({
 		if (isTypeParam(lt) || isTypeParam(rt)) return;
 		if (
 			isVectorType(lt) || isVectorType(rt) ||
+			(lt.kind === 'function' && rf !== 'bool' && rf !== 'void') ||
+			(rt.kind === 'function' && lf !== 'bool' && lf !== 'void') ||
 			(rejectsNumericEquality(lt) && isNumericType(rt)) ||
 			(rejectsNumericEquality(rt) && isNumericType(lt))
 		)
