@@ -6536,20 +6536,26 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return false;
 	}
 
-	function driveUnionStages(
-		stages: Node[],
+	function driveNamedOrUnionStage(
+		stage: Node,
+		rest: Node[],
 		inputType: Type,
 		fn: FuncBuilder,
 	): Type {
-		const stage = stages[0];
-		if (stage?.kind === 'ident') {
+		if (stage.kind === 'ident') {
 			const params = functionTypeOf(stage.symbol)?.parameters;
 			const target = params?.length === 1 ? params[0]?.type : undefined;
 			if (target && isUnionType(target)) {
 				coerceFallbackValue(inputType, target, fn);
-				return driveIdentStage(stage, target, stages.slice(1), fn);
+				return driveIdentStage(stage, target, rest, fn);
 			}
 		}
+
+		if (!isUnionType(inputType)) {
+			if (stage.kind === 'ident') return driveIdentStage(stage, inputType, rest, fn);
+			throw new Error(`Unsupported pipe stage: ${stage.kind}`);
+		}
+		const stages = [stage, ...rest];
 		const members =
 			inputType.kind === 'type' && inputType.family === 'union'
 				? inputType.members
@@ -6643,11 +6649,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return driveDispatch(arms, rest, inputType, fn, ownedUnion);
 		}
 
-		if (isUnionType(inputType))
-			return driveUnionStages(stages, inputType, fn);
-		if (stage.kind === 'ident') return driveIdentStage(stage, inputType, rest, fn);
-
-		throw new Error(`Unsupported pipe stage: ${stage.kind}`);
+		return driveNamedOrUnionStage(stage, rest, inputType, fn);
 	}
 
 	function dispatchValueType(

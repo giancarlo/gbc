@@ -227,12 +227,15 @@ main { f(2) >> out; f(1) >> out; f(0) >> out }`);
 	});
 
 	for (const type of ['Int32 | Bool | Int64', 'Int32 | Bool | Float64', 'Int32 | Bool']) {
+		const pick = 'pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };';
 		[
-			['call', 'pass(pick(1)) >> out; pass(pick(0)) >> out'],
-			['named stage', 'pick(1) >> pass >> out; pick(0) >> pass >> out'],
-		].forEach(([kind, pipeline]) => {
-			s.test(`${kind} preserves union arguments returned as ${type}`, (a: TestApi) => {
-				const result = Program().compile(`pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
+			['call', pick, 'pass(pick(1)) >> out; pass(pick(0)) >> out', ['42', 'false']],
+			['named stage', pick, 'pick(1) >> pass >> out; pick(0) >> pass >> out', ['42', 'false']],
+			['scalar stage', '', '1 >> pass >> out; true >> pass >> out', ['1', 'true']],
+			['comma stage', '', '(1,true) >> pass >> out', ['1', 'true']],
+		].forEach(([kind, setup, pipeline, expected]) => {
+			s.test(`${kind} preserves arguments returned as ${type}`, (a: TestApi) => {
+				const result = Program().compile(`${setup}
 pass = (x: ${type}): ${type} { x };
 main { ${pipeline} }`);
 				a.equalValues(result.errors, []);
@@ -241,7 +244,7 @@ main { ${pipeline} }`);
 				const output: string[] = [];
 				const runtime = runWasm(result.bytes, text => output.push(text));
 				a.equal(runtime.exitCode, 0);
-				a.equalValues(output, ['42', 'false']);
+				a.equalValues(output, expected);
 			});
 		});
 	}
