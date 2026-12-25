@@ -2716,8 +2716,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function emitHeaderLength(args: Node, fn: FuncBuilder): Type {
 		// Runtime-length collection: the count is the header word.
-		compileExpr(args, fn);
-		if (ownableExpr(args, fn)) {
+		let value = args;
+		while (value.kind === '.' && value.children[0].kind === 'data')
+			value = memberDataTarget(value.children[0], value.children[1]);
+		compileExpr(value, fn);
+		if (ownableExpr(value, fn)) {
 			const scratch = allocLocal(fn, I32);
 			fn.body.push(OP_LOCAL_TEE);
 			uleb128(scratch, fn.body);
@@ -4891,14 +4894,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		};
 	}
 
-	function compileMemberData(
-		recv: NodeMap['data'],
-		field: Node,
-		fn: FuncBuilder,
-	): Type {
+	function memberDataTarget(recv: NodeMap['data'], field: Node): Node {
 		const target = dataMemberValue(recv, field);
 		if (!target) throw new Error('Member access target not found');
-		return compileExpr(target, fn);
+		return target;
 	}
 
 	function emitElemLoad(size: number, off: number, fn: FuncBuilder) {
@@ -5020,7 +5019,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileMember(node: NodeMap['.'], fn: FuncBuilder): Type {
 		const recv = node.children[0];
 		const field = node.children[1];
-		if (recv.kind === 'data') return compileMemberData(recv, field, fn);
+		if (recv.kind === 'data') return compileExpr(memberDataTarget(recv, field), fn);
 		if (
 			recv.kind === 'ident' &&
 			recv.symbol.kind === 'variable' &&

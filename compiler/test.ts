@@ -522,6 +522,44 @@ main { left = 'first\${1}'; right = 'other\${2}'; result = library.pick(b = righ
 		}
 	});
 
+	s.test('length releases temporary String and Buffer fields of data literals', (a: TestApi) => {
+		for (const value of [
+			"'v${i}'",
+			'Buffer<Int32>(4)',
+			"[s = 'v${i}', y = 1].s",
+			'[s = Buffer<Int32>(4), y = 1].s',
+		]) {
+			const result = Program().compile(`spin = (i: Int32, total: Int32): Int32 {
+	i >= 200000 ? total : spin(i + 1, total + ((length([x = ${value}, y = 1].x) > 0) ? 1 : 0))
+};
+main { spin(0, 0) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['200000']);
+			a.ok(runtime.pages <= 3);
+		}
+	});
+
+	s.test('length preserves borrowed literal fields and evaluates the selected initializer once', (a: TestApi) => {
+		const result = Program().compile(`make = (i: Int32): String { i >> out; next 'b\${i}' };
+main {
+	text = 'a\${1}';
+	length([x = text, y = 1].x) >> out;
+	length([x = make(7), y = 1].x) >> out;
+	text >> out
+}`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['2', '7', '2', 'a1']);
+	});
+
 	s.test('bound borrowed temporaries release at the final derived use', (a: TestApi) => {
 		const source = `id = (b: Buffer<Int32>): Buffer<Int32> { b };
 main {
