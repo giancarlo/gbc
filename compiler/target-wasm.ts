@@ -7336,15 +7336,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const params = sym.parameters ?? [];
 			if (
 				!params.some(p => p.type && isUnionType(p.type)) ||
-				!params.every(p => fn.paramMap.has(p) && p.type &&
-					(isUnionType(p.type) || scalarOrVoidReturn(p.type) && sameWasmShape(p.type, typeOf(p)))) ||
 				!tailCallOwnedOk(fn, sym) ||
 				hasNonScalarEmission(sym)
 			) return false;
 			const types = collectArgTypes(node.children[1], fn, sym);
 			const idx = specCache.get(specKey(template, types, new Map()));
 			if (idx === undefined || funcBuilders[idx] !== fn) return false;
-			return trySelfLoopArgs(argListFromCall(node.children[1]), params, sym, fn);
+			return trySelfLoopArgs(argListFromCall(node.children[1]), params, sym, fn, true);
 		}
 		const target = tailFnTarget(callee.symbol);
 		if (!target) return false;
@@ -7381,11 +7379,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return true;
 	}
 
+	function canForwardUnchanged(t: Type): boolean {
+		return isUnionType(t) || isStringType(t) || (t.kind === 'type' && t.family === 'buffer');
+	}
+
 	function trySelfLoopArgs(
 		args: readonly Node[],
 		params: GbcSymbol[],
 		fnSym: SymbolMap['function'],
 		fn: FuncBuilder,
+		unionTemplate = false,
 	): boolean {
 		const depth = fn.selfLoopDepth;
 		if (depth === undefined) return false;
@@ -7398,7 +7401,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const arg = facts.arguments[i];
 			if (!target || param === undefined || !arg) return false;
 			const owned = p.ownership === 'own' || !!ownedIn?.[i];
-			if (isUnionType(target)) {
+			const union = isUnionType(target);
+			if (unionTemplate && !union && !sameWasmShape(target, typeOf(p))) return false;
+			if (union || (unionTemplate && !scalarOrVoidReturn(target))) {
+				if (!canForwardUnchanged(target)) return false;
 				if (owned || arg.kind !== 'ident' || arg.symbol !== p) return false;
 				continue;
 			}

@@ -470,6 +470,24 @@ main {
 	check(7)
 }`, ['3', '3', 'v42', '7', '7']);
 	});
+	for (const [type, value, measure, size] of [
+		['String', "'${n}'", 'length(s)', 1],
+		['Buffer<Int32>', 'Buffer<Int32>(n)', 'capacity(s)', 4],
+	] as const) {
+		s.test(`self-tail calls forward a union alongside borrowed ${type}`, (a: TestApi) => {
+			checkBorrowedCall(a, `spin = (b: Int32 | String, i: Int32, s: ${type}): Int32 {
+	i == 0 ? (b >> Int32 { $ } | String { length($) + ${measure} }) : spin(b, i - 1, s)
+};
+check = (n: Int32) {
+	b = 'ab\${n}';
+	s = ${value};
+	spin(b, 100000, s) >> out;
+	b >> out;
+	${measure} >> out
+};
+main { check(4) }`, [String(3 + size), 'ab4', String(size)]);
+		});
+	}
 	s.test('self-tail calls forward both Int32 and Bool inputs', (a: TestApi) => {
 		checkBorrowedCall(a, `spin = (b: Int32 | Bool, i: Int32): Int32 {
 	i == 0 ? (b >> Int32 { $ } | Bool { 0 }) : spin(b, i - 1)
