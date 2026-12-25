@@ -1069,6 +1069,37 @@ main {
 			a.ok(result.ir.includes('ashr i64 %arg0'));
 		}
 	});
+	for (const [expr, op] of [['x & x', 'and'], ['x ^ 0', 'xor'], ['x <: 0', 'shl']]) {
+		s.test(`${expr} piped directly to out retains signedness`, (a: TestApi) => {
+			const program = Program();
+			for (const [type, input, expected] of [
+				['Uint32', 'Uint32(4000000000)', '4000000000'],
+				['Uint64', 'Uint64(18446744073709551615)', '18446744073709551615'],
+				['Int32', '0 - 4', '-4'],
+				['Int64', 'Int64(0 - 4)', '-4'],
+			] as const) {
+				const source = `f = (x: ${type}) { (${expr}) >> out }; main { f(${input}) }`;
+				const wasm = program.compile(source);
+				a.equalValues(wasm.errors, []);
+				a.assert(wasm.bytes);
+				a.ok(WebAssembly.validate(wasm.bytes));
+				let output = '';
+				runWasm(wasm.bytes, value => output += value);
+				a.equal(output, expected);
+
+				const signed = type.startsWith('Int');
+				const result = type.endsWith('32')
+					? String.raw`(%\w+) = ${op} i32 %arg0, \S+\s+(%\w+) = ${signed ? 'sext' : 'zext'} i32 \1 to i64\s+call void @gb\.out\.integer\(i64 \2, i1 ${signed}\)`
+					: String.raw`(%\w+) = ${op} i64 %arg0, \S+\s+call void @gb\.out\.integer\(i64 \1, i1 ${signed}\)`;
+				for (const target of ['llvm', 'llvm-wasm'] as const) {
+					const compiled = program.compile(source, { target });
+					a.equalValues(compiled.errors, []);
+					a.assert(compiled.ir);
+					a.ok(new RegExp(result).test(compiled.ir));
+				}
+			}
+		});
+	}
 	s.test('logical operators require Bool operands on every target', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;
