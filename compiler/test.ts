@@ -3190,7 +3190,13 @@ main { sum([1, 2] >> length, 2) >> out }`,
 			ast: '(+ 10 (/ (* 10 2.4) 10))',
 		});
 
-		h('Bitwise', ({ expr }) => {
+		h('Bitwise', ({ expr, diagnostics }) => {
+			diagnostics({
+				src: 'main { ~1.5 >> out }',
+				expected: [
+					{ message: 'Operator "~" requires an integer operand', start: 8, end: 11 },
+				],
+			});
 			expr({
 				src: `[ ~0, 1 <: (32 - 1), 0xF0 | 0xCC ^ 0xAA & 0xFD ]`,
 				ast: `(data (, -1 (<: 1 (- 32 1)) (| 240 (^ 204 (& 170 253)))))`,
@@ -3233,6 +3239,16 @@ main { sum([1, 2] >> length, 2) >> out }`,
 				src: `(Int64(3) <: 40) ^ (Int64(1) <: 40)`,
 				ast: `(^ (<: (call typeident 3) 40) (<: (call typeident 1) 40))`,
 				out: ['2199023255552'],
+			});
+			expr({
+				src: `~4294967296`,
+				ast: '-4294967297',
+				out: ['-4294967297'],
+			});
+			expr({
+				src: `~1099511627776`,
+				ast: '-1099511627777',
+				out: ['-1099511627777'],
 			});
 			expr({
 				src: `~(Int64(1) <: 40)`,

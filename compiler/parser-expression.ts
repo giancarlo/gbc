@@ -518,11 +518,11 @@ export function parseExpression(
 		return { ...n, kind: 'number', value, float };
 	}
 
-	function prefixNumber(op: (n: number | bigint) => number | bigint) {
+	function prefixNumber(op: (n: NodeMap['number']) => number | bigint) {
 		return (n: UnaryNode<NodeMap>) => {
 			const right = n.children[0];
 			if (right.kind === 'number') {
-				right.value = op(right.value);
+				right.value = op(right);
 				return right;
 			}
 			return n;
@@ -843,14 +843,18 @@ export function parseExpression(
 						children: [right],
 						end: right.end,
 					};
-					return prefixNumber(n => -n)(result);
+					return prefixNumber(n => -n.value)(result);
 				},
 				infix: infix(11),
 			},
 			'~': {
 				prefix: prefix(
 					14,
-					prefixNumber(n => ~n),
+					prefixNumber(n => {
+						if (n.float)
+							throw error('Operator "~" requires an integer operand', n);
+						return typeof n.value === 'bigint' ? ~n.value : -n.value - 1;
+					}),
 				),
 			},
 			$: {
