@@ -705,17 +705,8 @@ function fnSignature(fn: SymbolMap['function']): {
 	return { params, results };
 }
 
-function isInt32Type(t: Type): boolean {
-	return t.kind === 'type' && t.family === 'int' && t.size === 4;
-}
-
-function isInt32Buffer(t: Type | undefined): boolean {
-	return t?.kind === 'type' && t.family === 'buffer' && isInt32Type(t.elem);
-}
-
-function isIntStringUnion(t: Type | undefined): boolean {
-	return t?.kind === 'type' && t.family === 'union' && t.members.length === 2 &&
-		t.members.some(isInt32Type) && t.members.some(isStringType);
+function isBufferType(t: Type | undefined): boolean {
+	return t?.kind === 'type' && t.family === 'buffer';
 }
 
 function isStringType(t: Type): boolean {
@@ -5902,10 +5893,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 		const params = fnNode.parameters ?? [];
 		const signature = fnNode.symbol;
-		if (isIntStringUnion(abiReturnType(signature)) && calleeCannotRetain(signature)) {
+		const ret = abiReturnType(signature);
+		if (ret && isUnionType(ret) && calleeCannotRetain(signature)) {
 			const owned = ownership.ownedParameters(signature, environment);
 			if (signature.parameters?.some((p, i) =>
-				p.ownership !== 'own' && !owned?.[i] && isInt32Buffer(p.type)
+				p.ownership !== 'own' && !owned?.[i] && isBufferType(p.type)
 			)) return;
 		}
 		const argList = argListFromCall(callNode.children[1]);
@@ -7062,12 +7054,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				isInlineData(ret.elem)
 			))
 		);
-		const ownedIntStringUnion = ownArgs && isIntStringUnion(ret);
+		const ownedUnion = ownArgs && ret && isUnionType(ret);
 		const argumentDrops = (i: number) => {
 			if (!emitCall || calleeSym.flags & Flags.External) return;
 			const type = params[i]?.type;
 			if (!type || takesOwnership(i)) return;
-			if (ownedIntStringUnion && isInt32Buffer(type)) return drops;
+			if (ownedUnion && isBufferType(type)) return drops;
 			if (
 				isInlineData(type) ||
 				isStringType(type) ||
