@@ -196,6 +196,50 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
 	}
 });
 
+const borrowingRecordResults = spec('Borrowing calls returning owned scalar records', s => {
+	const size = `type Size = [ n: Int32 ];
+wrap = (x: Buffer<Int32>): own Size { [ n = capacity(x) ] };`;
+	for (const arg of ['b', 'make(i)', 'i % 2 == 0 ? b : make(i)', 'i % 2 == 0 ? make(i) : b']) {
+		s.test(`owned scalar record call bounds Buffer memory: ${arg}`, (a: TestApi) => {
+			const result = Program().compile(`${size}
+make = (i: Int32): own Buffer<Int32> { Buffer<Int32>(256) };
+read = (r: Size): Int32 { r.n };
+spin = (i: Int32, total: Int32, b: Buffer<Int32>): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + read(wrap(${arg})), b)
+};
+main { spin(0, 0, make(1)) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['25600000']);
+			a.ok(runtime.pages <= 3);
+		});
+	}
+
+	s.test('owned scalar record call evaluates once and preserves the record and borrowed Buffer', (a: TestApi) => {
+		const result = Program().compile(`${size}
+mark = (i: Int32): Int32 { i >> out; next i };
+check = (b: Buffer<Int32>, i: Int32) {
+	r = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(5)));
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	r.n >> out;
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['0', '4', '7', '1', '5', '5', '7']);
+	});
+});
+
 const borrowingCalls = spec('Borrowing calls', s => {
 	const point = `type Point = [x: Int32];
 make = (n: Int32): own Point { [x = n] };`;
@@ -779,6 +823,7 @@ main { check(Buffer<Int32>(4)) }`);
 
 	s.addSpec(borrowingCalls);
 	s.addSpec(borrowingBufferResults);
+	s.addSpec(borrowingRecordResults);
 
 	['s : make(i)', 'make(i) : s'].forEach(choice => {
 		s.test(`interpolation releases the owned String branch: ${choice}`, (a: TestApi) => {
