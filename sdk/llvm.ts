@@ -463,7 +463,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			if (from === 'ptr' || to === 'ptr' || from === float32x4 || to === float32x4 ||
 			from === 'i128' || to === 'i128') return unsupported(node);
 			if (from === 'i32' && to === 'i64')
-				return cast(input, type, (explicit ? isUnsigned(type) : isUnsigned(input.type)) ? 'zext' : 'sext');
+				return cast(input, type, (isUnsigned(input.type) || (explicit && isUnsigned(type))) ? 'zext' : 'sext');
 			if (isFloat(type)) {
 				if (isFloat(input.type)) return cast(input, type, to === 'double' ? 'fpext' : 'fptrunc');
 				if (from !== 'i1') return cast(input, type, isUnsigned(input.type) ? 'uitofp' : 'sitofp');

@@ -756,6 +756,30 @@ main { divide(1, 0) >> out }`;
 			});
 		}
 	}
+	for (const [type, values, extension] of [
+		['Uint32', ['2147483647', '2147483648', '4000000000', '4294967295'], 'zext'],
+		['Int32', ['-1'], 'sext'],
+	] as const) {
+		for (const expr of ['Int64(x)', 'x + Int64(0)']) {
+			s.test(`Wasm and LLVM widen ${type} in ${expr}`, (a: TestApi) => {
+				const calls = values.map(value => `check(${type}(${value})) >> out`);
+				const source = `check = (x: ${type}): Int64 { ${expr} };
+main { ${calls.join('; ')} }`;
+				const wasm = Program().compile(source);
+				a.equalValues(wasm.errors, []);
+				a.assert(wasm.bytes);
+				a.ok(WebAssembly.validate(wasm.bytes));
+				const output: string[] = [];
+				runWasm(wasm.bytes, text => output.push(text));
+				a.equalValues(output, [...values]);
+
+				const native = Program().compile(source, { target: 'llvm' });
+				a.equalValues(native.errors, []);
+				a.assert(native.ir);
+				a.ok(native.ir.includes(`${extension} i32 %arg0 to i64`));
+			});
+		}
+	}
 	for (const [type, value, positive, conversion] of [
 		['Uint32', '4000000000', 'true', 'uitofp'],
 		['Int32', '-1', 'false', 'sitofp'],

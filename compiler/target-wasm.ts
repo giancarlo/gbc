@@ -3390,12 +3390,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		if (target.size === 8) {
 			if (isFloatType(t)) truncateFloatToInt(t, target, fn);
-			else if (gbcToWasm(t) === I32)
-				fn.body.push(
-					target.family === 'uint'
-						? OP_I64_EXTEND_I32_U
-						: OP_I64_EXTEND_I32_S,
-				);
+			else if (target.family === 'uint' && gbcToWasm(t) === I32)
+				fn.body.push(OP_I64_EXTEND_I32_U);
+			else coerceToInt64(t, fn);
 			return target;
 		}
 		if (isFloatType(t)) truncateFloatToInt(t, target, fn);
