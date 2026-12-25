@@ -1403,6 +1403,19 @@ export function checker({
 			state.moved = new Set(live.flatMap(path => [...path.moved]));
 		}
 
+		function armCarrierType(accepted: Type | undefined, source: Type): Type | undefined {
+			if (!accepted || isTypeParam(accepted)) return source;
+			const members = source.kind === 'type' && source.family === 'union' ? source.members : [source];
+			const alternatives = accepted.kind === 'type' && accepted.family === 'union' ? accepted.members : [accepted];
+			const matches: Type[] = [];
+			for (const member of members) {
+				if (member.kind !== 'type' || member.family === 'unknown') return accepted;
+				if (covers(accepted, member)) matches.push(member);
+				else for (const arm of alternatives) if (covers(member, arm)) matches.push(arm);
+			}
+			if (matches.length) return unionOf(matches);
+		}
+
 		function ownResult(target: SymbolMap['function']) {
 			return target.returnOwnership === 'own' || target.emissionType?.family === 'emission' &&
 				target.emissionType.ownerships[0] === 'own';
@@ -1415,7 +1428,7 @@ export function checker({
 			const bindings = fn && types.length ? callTypeBindings(fn.symbol, types) : new Map<string, Type>();
 			const concrete = (type: Type) => bindings.size ? reduceType(type, bindings) : type;
 			const typeOf = (node: Node): Type =>
-				(node.kind === 'ident' ? locals.get(node.symbol)?.type : undefined) ?? concrete(resolver(node));
+				forwardedType(node) ?? (node.kind === 'ident' ? locals.get(node.symbol)?.type : undefined) ?? concrete(resolver(node));
 			fn?.parameters?.forEach(({ symbol }, i) => {
 				const type = types[i] ?? symbol.type;
 				if (type && hasHandle(type))
@@ -1424,6 +1437,18 @@ export function checker({
 			let exits: State[] | undefined;
 			let continues: State[] | undefined;
 			let input: Value | undefined;
+			let inputType: Type | undefined;
+			const pathTypes = new Map<Symbol, Type>();
+
+			function forwardedType(node: Node) {
+				if (node.kind === '$') return inputType;
+				if (node.kind === 'ident') return pathTypes.get(node.symbol);
+			}
+
+			function carrierType(node: Node) {
+				return forwardedType(node) ?? pipeSourceType(node, concrete(resolver(node)));
+			}
+
 			type Continuation = (state: State, carrier: Node, value?: Value) => Value | undefined;
 			let forward: Continuation | undefined;
 
@@ -1522,7 +1547,8 @@ export function checker({
 				if (stage.kind !== 'fn') checkSpecialization(target, types);
 			}
 
-			function inlineStage(stage: NodeMap['fn'], value: Value | undefined, state: State, consume: Continuation) {
+			function inlineStage(stage: NodeMap['fn'], value: Value | undefined, state: State, consume: Continuation, type?: Type) {
+				const previousType = inputType;
 				const previous = input, outer = forward, outerContinues = continues;
 				const outputs: Value[] = [];
 				continues = [];
@@ -1531,14 +1557,20 @@ export function checker({
 					if (result) outputs.push(result);
 					return result;
 				};
-				if (value) bindStage(stage, stage.symbol, value, state);
 				const param = stage.parameters?.[0]?.symbol;
+				inputType = type;
+				if (param && stage.parameters?.length === 1 && type) {
+					pathTypes.set(param, type);
+					locals.delete(param);
+				}
+				if (value) bindStage(stage, stage.symbol, value, state);
 				input = param?.ownership === 'own' ? locals.get(param) : value;
 				for (const statement of stage.statements ?? []) visit(statement, state);
 				if (continues.length) join(state, [state, ...continues]);
 				continues = outerContinues;
 				forward = outer;
 				input = previous;
+				inputType = previousType;
 				const first = outputs[0];
 				if (!first) return;
 				if (outputs.every(output => output.fresh)) return first;
@@ -1560,9 +1592,26 @@ export function checker({
 						return repeat(stage, carrier, index, state, value);
 					return advance(stage, carrier, index, state, value);
 				}
-				function advance(stage: Node, carrier: Node, index: number, state: State, value?: Value): Value | undefined {
+				function advance(stage: Node, carrier: Node, index: number, state: State, value?: Value, acceptedType?: Type): Value | undefined {
+					const arms = dispatchArms(stage);
+					if (arms) {
+						const source = carrierType(carrier);
+						const paths: State[] = [];
+						let result: Value | undefined;
+						for (const arm of arms) {
+							const accepted = stageAcceptType(arm);
+							const type = armCarrierType(accepted && concrete(accepted), source);
+							if (!type) continue;
+							const path = fork(state);
+							paths.push(path);
+							const narrowed = value && !isCopyType(type) ? { ...value, type } : undefined;
+							result = mergeValues(result, advance(arm, carrier, index, path, narrowed, type));
+						}
+						join(state, paths);
+						return result;
+					}
 					if (stage.kind === 'fn')
-						return inlineStage(stage, value, state, stagesFrom.bind(null, index + 1));
+						return inlineStage(stage, value, state, stagesFrom.bind(null, index + 1), acceptedType ?? carrierType(carrier));
 					const target = pipeStageFn(stage);
 					if (value && target && (target.parameters?.length ?? 0) > 1) {
 						bindStage(stage, target, value, state);
@@ -1630,6 +1679,10 @@ export function checker({
 						return;
 					case 'def': {
 						const value = visit(node.value, state);
+						const type = forwardedType(node.value);
+						if (type) pathTypes.set(node.symbol, type);
+						else pathTypes.delete(node.symbol);
+						locals.delete(node.symbol);
 						state.moved.delete(node.symbol);
 						if (value) locals.set(node.symbol, value.fresh
 							? { roots: [node.symbol], type: value.type, own: true }
@@ -1692,6 +1745,10 @@ export function checker({
 				const a = evaluate(yes, left);
 				const b = no && evaluate(no, right);
 				join(state, [left, right]);
+				return mergeValues(a, b);
+			}
+
+			function mergeValues(a?: Value, b?: Value): Value | undefined {
 				if (!a) return b;
 				if (!b) return a;
 				return {
@@ -1841,8 +1898,13 @@ export function checker({
 		const collect = (node: Node): void => {
 			if (seen.has(node)) return;
 			seen.add(node);
-			if (node.kind === '>>')
-				for (const stage of node.children) if (stage.kind === 'fn') stages.add(stage);
+			if (node.kind === '>>') {
+				for (const [index, stage] of node.children.entries()) {
+					if (stage.kind === 'fn') stages.add(stage);
+					else if (index)
+						for (const arm of dispatchArms(stage) ?? []) if (arm.kind === 'fn') stages.add(arm);
+				}
+			}
 			if (!handles && (node.kind === 'ident' || node.kind === 'typeident' || node.kind === 'parameter')) {
 				const type = node.symbol.type;
 				handles = hasHandle(type) || (type?.kind === 'function' && hasHandle(type.returnType)) ||

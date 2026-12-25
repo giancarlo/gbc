@@ -3587,6 +3587,34 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		return out;
 	};
 
+	s.test('NativeHandle ownership follows union dispatch arms', (a: TestApi) => {
+		const program = Program();
+		const compile = (body: string) => program.compile(`type Named = [h: NativeHandle, name: String];
+export sink = (h: own NativeHandle): Int32 { 1 };
+export probe = (h: NativeHandle): Int32 { 1 };
+export f = (v: NativeHandle | Bool, h: own NativeHandle, p: own Named): Int32 { ${body} };
+main { }`).errors.map(error => error.message);
+		for (const [body, expected] of [
+			['v >> NativeHandle { sink($) } | Bool { 0 }', 'cannot move borrowed'],
+			['v >> NativeHandle { Int32($) } | Bool { 0 }', 'opaque'],
+			['v >> NativeHandle { sink(h) } | Bool { 0 } >> { probe(h) + $ }', 'used after move'],
+			['x = v >> NativeHandle { p.name } | Bool { false }; n = x >> String { 0 } | Bool { sink(h) }; next probe(h) + n', 'used after move'],
+			['v >> NativeHandle { sink(h) } | Bool { false } >> (x: Int32 | Bool) { x } >> Int32 { probe(h) } | Bool { 0 }', 'used after move'],
+			['n = v >> NativeHandle { sink(h) } | Bool { 0 }; next probe(h) + n', 'used after move'],
+		] as const) {
+			const errors = compile(body);
+			a.assert(errors.some(message => message.includes(expected)), body + ': ' + errors.join('; '));
+		}
+		a.equalValues(compile('1 >> { 2 >> { probe(h) } }'), []);
+		a.equalValues(compile('v >> NativeHandle { sink(h) } | Bool { false } >> (x: Int32 | Bool) { x } | String { false } >> Int32 { 0 } | Bool { probe(h) }'), []);
+		a.equalValues(compile('(probe(h) > 0 ? v : false) >> (x: NativeHandle | Bool) { x >> NativeHandle { probe($) } | Bool { 0 } } | String { 0 }'), []);
+		for (const stage of ['(x: Int32 | Bool) { x }', '{ $ }', '(x: Int32 | Bool) { y = x; next y }'])
+			a.equalValues(compile(`v >> NativeHandle { sink(h) } | Bool { false } >> ${stage} >> Int32 { 0 } | Bool { probe(h) }`), []);
+		a.equalValues(compile('v >> NativeHandle { sink(h) } | Bool { false } >> Int32 { 0 } | Bool { probe(h) }'), []);
+		a.equalValues(compile('v >> NativeHandle { sink(h) } | Bool { sink(h) }'), []);
+		a.equalValues(compile('v >> NativeHandle { probe($) } | Bool { $ ? 1 : 0 }'), []);
+	});
+
 	s.test('NativeHandle keeps whole owners distinct from field and call borrows', (a: TestApi) => {
 		const program = Program();
 		const prelude = `type Pair = [reader: NativeHandle, writer: NativeHandle];
