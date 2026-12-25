@@ -3524,7 +3524,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileInterp(node: NodeMap['interp'], fn: FuncBuilder): Type {
 		const { strings, children } = node;
 		const parts: number[] = [];
-		const holeFrees: number[] = [];
+		const drops: ComparisonDrops = [];
 		for (let i = 0; i < strings.length; i++) {
 			const chunk = strings[i];
 			if (chunk) {
@@ -3536,25 +3536,23 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const hole = children[i];
 			if (hole) {
 				const t = inferType(hole, fn);
-				let freeable: boolean;
+				const local = allocLocal(fn, I32);
 				if (t.kind === 'type' && t.family === 'string') {
-					compileExpr(hole, fn);
-					freeable = ownableExpr(hole, fn);
+					compileComparisonValue(hole, fn, drops);
 				} else {
 					compileStringCtor(hole, fn);
-					freeable = ownership.ctorAllocsFresh(t, expressionContext());
+					if (ownership.ctorAllocsFresh(t, expressionContext()))
+						drops.push(() => {
+							emitLoadLocal(local, fn);
+							emitFixedCall(fn, freeBuilderIdx);
+						});
 				}
-				const local = allocLocal(fn, I32);
 				emitStoreLocal(local, fn);
 				parts.push(local);
-				if (freeable) holeFrees.push(local);
 			}
 		}
 		const result = emitConcat(parts, fn);
-		for (const local of holeFrees) {
-			emitLoadLocal(local, fn);
-			emitFixedCall(fn, freeBuilderIdx);
-		}
+		for (const drop of drops) drop();
 		return result;
 	}
 
