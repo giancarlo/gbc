@@ -7525,9 +7525,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				fn.body.push(OP_DROP);
 				if (isUnionType(t)) fn.body.push(OP_DROP);
 			}
-		} else if (isUnionType(rt) && !isUnionType(t) && hasRuntimeValue(t)) {
-			coerceToUnion(t, rt, fn);
-		} else coerceIntWidth(t, rt, fn);
+		} else if (hasRuntimeValue(t)) coerceFallbackValue(t, rt, fn);
 		if (isUnionType(rt) && fn.owned?.some(o => o.tagIdx !== undefined)) {
 			const { value, tag } = allocDispatchResult(rt, fn);
 			emitStoreLocal(tag, fn);

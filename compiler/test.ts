@@ -183,6 +183,21 @@ main { f(2) >> out; f(1) >> out; f(0) >> out }`);
 		});
 	}
 
+	for (const type of ['Int32 | Bool | Int64', 'Int32 | Bool | Float64', 'Int32 | Bool']) {
+		s.test(`call preserves union arguments returned as ${type}`, (a: TestApi) => {
+			const result = Program().compile(`pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
+pass = (x: ${type}): ${type} { x };
+main { pass(pick(1)) >> out; pass(pick(0)) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['42', 'false']);
+		});
+	}
+
 	s.addSpec(lifecycle);
 	s.test('borrowed return contracts retain all input origins', (a: TestApi) => {
 		const source = `pick = (a: String, b: String, k: Int32): String { k > 0 ? a : b };
