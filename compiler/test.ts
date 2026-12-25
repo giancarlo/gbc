@@ -415,6 +415,122 @@ main { check(make(1)) }`);
 		]);
 
 	for (const op of ['==', '!=']) {
+		[false, true].forEach(reverse => {
+			const compare = (borrowed: string, fresh: string) =>
+				(reverse ? [fresh, borrowed] : [borrowed, fresh]).join(` ${op} `);
+			const strings = compare('[text = s]', "[text = 'z']");
+			const buffers = compare('[x = b]', '[x = Buffer<Int32>(4)]');
+			s.test(`Record comparison preserves borrowed fields: ${strings}, ${buffers}`, (a: TestApi) => {
+				const result = Program().compile(`inspect = (s: String, b: Buffer<Int32>) {
+	(${strings} ? 1 : 0) >> out;
+	t = 'w\${2}';
+	t >> out;
+	s >> out;
+	(${buffers} ? 1 : 0) >> out;
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); inspect('v\${1}', b) }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				const expected = op === '!=' ? '1' : '0';
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [expected, 'w2', 'v1', expected, '7']);
+			});
+		});
+
+		s.test(`Conditional record comparison preserves the selected borrow: ${op}`, (a: TestApi) => {
+			const result = Program().compile(`inspect = (flag: Bool, s: String, t: String) {
+	((flag ? [text = s] : [text = t]) ${op} [text = 'z'] ? 1 : 0) >> out;
+	a = 'w\${2}';
+	a >> out;
+	s >> out;
+	t >> out
+};
+main { inspect(true, 'v\${1}', 'x\${3}'); inspect(false, 'v\${1}', 'x\${3}') }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			const expected = [op === '!=' ? '1' : '0', 'w2', 'v1', 'x3'];
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, [...expected, ...expected]);
+		});
+
+		s.test(`Union comparison fields preserve borrows and reclaim temporaries: ${op}`, (a: TestApi) => {
+			const result = Program().compile(`spin = (i: Int32, total: Int32, s: String): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + (
+		([value = (i % 3 == 0 ? (i % 2 == 0 ? 'v\${i}' : s) : 0)] ${op}
+		 [value = (i % 3 == 0 ? 'z' : 0)]) ? 1 : 0
+	), s)
+};
+inspect = (flag: Bool, s: String) {
+	([value = (flag ? [text = s] : 0)] ${op} [value = (flag ? [text = 'z'] : 0)] ? 1 : 0) >> out;
+	t = 'w\${2}';
+	t >> out;
+	s >> out;
+	spin(0, 0, s) >> out;
+	s >> out
+};
+main { inspect(true, 'v\${1}') }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, [op === '!=' ? '1' : '0', 'w2', 'v1', op === '!=' ? '100000' : '0', 'v1']);
+			a.ok(runtime.pages <= 3);
+		});
+
+		s.test(`Nested comparison preserves borrowed and reclaims fresh fields: ${op}`, (a: TestApi) => {
+			const result = Program().compile(`spin = (i: Int32, total: Int32, s: String): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + (
+		([1, (i % 2 == 0 ? [s, 'v\${i}'] : ['z', s])] ${op}
+		 [2, [(i % 2 == 0 ? 'w\${i}' : 'fixed'), (i % 2 == 0 ? s : 'x\${i}')]]) ? 1 : 0
+	), s)
+};
+inspect = (s: String) { spin(0, 0, s) >> out; s >> out };
+main { inspect('x\${1}') }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, [op === '!=' ? '100000' : '0', 'x1']);
+			a.ok(runtime.pages <= 3);
+		});
+
+		s.test(`Fallback comparison fields drop only selected temporaries: ${op}`, (a: TestApi) => {
+			const result = Program().compile(`emit = (n: Int32): Void { n >> out };
+spin = (i: Int32, total: Int32, s: String): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + (
+		([text = ((i % 2 == 0 ? s : emit(i)) ?? 'v\${i}')] ${op}
+		 [text = (emit(i) ?? 'w\${i}')]) ? 1 : 0
+	), s)
+};
+inspect = (s: String) { spin(0, 0, s) >> out; s >> out };
+main { inspect('x\${1}') }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			let count = 0;
+			const runtime = runWasm(result.bytes, text => {
+				if (++count > 150000) output.push(text);
+			});
+			a.equal(runtime.exitCode, 0);
+			a.equal(count, 150002);
+			a.equalValues(output, [op === '!=' ? '100000' : '0', 'x1']);
+			a.ok(runtime.pages <= 3);
+		});
+
 		const records = [
 			['i', ''],
 			["'v${i}'", ''],
