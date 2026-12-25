@@ -196,8 +196,12 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
 	}
 });
 
-const borrowingRecordResults = spec('Borrowing calls returning owned scalar records', s => {
-	const size = 'type Size = [ n: Int32 ];';
+const borrowingRecordResults = (labeled: boolean) => spec(
+	`Borrowing calls returning owned ${labeled ? 'String-field' : 'scalar'} records`, s => {
+	const label = labeled ? ", label = 'ok'" : '';
+	const readLabel = labeled ? 'r.label >> out;' : '';
+	const labels = labeled ? ['ok'] : [];
+	const size = `type Size = [ n: Int32${labeled ? ', label: String' : ''} ];`;
 	function check(a: TestApi, src: string, expected: string[]) {
 		const result = Program().compile(src);
 		a.equalValues(result.errors, []);
@@ -217,14 +221,14 @@ const borrowingRecordResults = spec('Borrowing calls returning owned scalar reco
 	] as const) {
 		const wrap = `${size}
 type Point = [ x: Int32 ];
-wrap = (x: ${type}): own Size { [ n = ${measure} ] };`;
+wrap = (x: ${type}): own Size { [ n = ${measure}${label} ] };`;
 		for (const [arg, expected] of [
 			['b', borrowed],
 			['make(i)', fresh],
 			['i % 2 == 0 ? b : make(i)', mixed],
 			['i % 2 == 0 ? make(i) : b', mixed],
 		] as const) {
-			s.test(`owned scalar record call bounds ${type} memory: ${arg}`, (a: TestApi) => {
+			s.test(`owned record call bounds ${type} memory: ${arg}`, (a: TestApi) => {
 				check(a, `${wrap}
 make = (i: Int32): own ${type} { ${make} };
 read = (r: Size): Int32 { r.n };
@@ -237,7 +241,7 @@ main { spin(0, 0, make(1)) >> out }`, [expected]);
 
 		if (type === 'Buffer<Int32>') continue;
 		const string = type === 'String';
-		s.test(`owned scalar record call evaluates once and preserves the record and borrowed ${type}`, (a: TestApi) => {
+		s.test(`owned record call evaluates once and preserves the record and borrowed ${type}`, (a: TestApi) => {
 			check(a, `${wrap}
 make = (i: Int32): own ${type} { ${string ? make : '[ x = i ]'} };
 mark = (i: Int32): Int32 { i >> out; next i };
@@ -245,27 +249,29 @@ check = (b: ${type}, i: Int32) {
 	r = wrap(mark(i) == 0 ? b : make(mark(55)));
 	other = make(9);
 	r.n >> out;
+	${readLabel}
 	${string ? 'b' : 'b.x'} >> out;
 	${string ? 'other' : 'other.x'} >> out
 };
 main { b = make(4); check(b, 0); check(b, 1) }`, string
-				? ['0', '2', 'v4', 'v9', '1', '55', '3', 'v4', 'v9']
-				: ['0', '4', '4', '9', '1', '55', '55', '4', '9']);
+				? ['0', '2', ...labels, 'v4', 'v9', '1', '55', '3', ...labels, 'v4', 'v9']
+				: ['0', '4', ...labels, '4', '9', '1', '55', '55', ...labels, '4', '9']);
 		});
 	}
 
-	s.test('owned scalar record call evaluates once and preserves the record and borrowed Buffer', (a: TestApi) => {
+	s.test('owned record call evaluates once and preserves the record and borrowed Buffer', (a: TestApi) => {
 		check(a, `${size}
-wrap = (x: Buffer<Int32>): own Size { [ n = capacity(x) ] };
+wrap = (x: Buffer<Int32>): own Size { [ n = capacity(x)${label} ] };
 mark = (i: Int32): Int32 { i >> out; next i };
 check = (b: Buffer<Int32>, i: Int32) {
 	r = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(5)));
 	other = Buffer<Int32>(4);
 	set(other, 0, 9);
 	r.n >> out;
+	${readLabel}
 	get(b, 0) >> out
 };
-main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`, ['0', '4', '7', '1', '5', '5', '7']);
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`, ['0', '4', ...labels, '7', '1', '5', '5', ...labels, '7']);
 	});
 });
 
@@ -852,7 +858,8 @@ main { check(Buffer<Int32>(4)) }`);
 
 	s.addSpec(borrowingCalls);
 	s.addSpec(borrowingBufferResults);
-	s.addSpec(borrowingRecordResults);
+	s.addSpec(borrowingRecordResults(false));
+	s.addSpec(borrowingRecordResults(true));
 
 	['s : make(i)', 'make(i) : s'].forEach(choice => {
 		s.test(`interpolation releases the owned String branch: ${choice}`, (a: TestApi) => {

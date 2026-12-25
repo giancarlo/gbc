@@ -7017,9 +7017,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return node ? ownership.fnReturnsOwned(node, expressionContext()) : false;
 	}
 
-	function isScalarRecord(ret: Type | undefined): boolean {
+	function isScalarOrStringRecord(ret: Type | undefined): boolean {
 		return ret?.kind === 'type' && ret.family === 'data' &&
-			Object.values(ret.members).every(field => field.type && scalarOrVoidReturn(field.type));
+			Object.values(ret.members).every(field =>
+				field.type && (scalarOrVoidReturn(field.type) || isStringType(field.type)));
 	}
 
 	function compileCallArgs(
@@ -7038,7 +7039,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const ownArgs = !noArgFrees && calleeCannotRetain(calleeSym);
 		const scalarOrVoid = scalarOrVoidReturn(ret);
 		const ownedResult = ownArgs && ret && (
-			isScalarRecord(ret) ||
+			isScalarOrStringRecord(ret) ||
 			isStringType(ret) ||
 			(ret.kind === 'type' && ret.family === 'buffer' && isNumericType(ret.elem))
 		);
