@@ -140,22 +140,25 @@ declare const WebAssembly: {
 };
 
 const borrowingBufferResults = spec('Borrowing calls returning owned buffers', s => {
+	const bufferType = (elem: string) => elem.endsWith('>') ? `Buffer<${elem} >` : `Buffer<${elem}>`;
 	for (const [type, elem] of [
 		['Buffer<Int32>', 'Int32'],
 		['String', 'Int32'],
 		['Buffer<Int32>', 'Bool'],
+		['Buffer<Int32>', 'Buffer<Int32>'],
 		['Buffer<Int32>', 'Uint8'],
 		['Buffer<Int32>', 'Float32'],
 		['Buffer<Int32>', 'Int64'],
 		['Buffer<Int32>', 'Float64'],
-	]) {
+	] as const) {
 		const buffer = type === 'Buffer<Int32>';
 		const args = ['i % 2 == 0 ? b : make(i)', 'i % 2 == 0 ? make(i) : b'];
-		if (elem === 'Bool') args.push('b', 'make(i)');
+		const resultType = bufferType(elem);
+		if (elem === 'Bool' || elem === 'Buffer<Int32>') args.push('b', 'make(i)');
 		for (const choice of args) {
 			s.test(`borrowing own Buffer<${elem}> call bounds memory for ${type}: ${choice}`, (a: TestApi) => {
 				const result = Program().compile(`make = (i: Int32): own ${type} { ${buffer ? 'Buffer<Int32>(256)' : "'v${i}'"} };
-wrap = (x: ${type}): own Buffer<${elem}> { Buffer<${elem}>(${buffer ? 'capacity' : 'length'}(x)) };
+wrap = (x: ${type}): own ${resultType} { ${resultType}(${buffer ? 'capacity' : 'length'}(x)) };
 spin = (i: Int32, total: Int32, b: ${type}): Int32 {
 	i >= 100000 ? total : spin(i + 1, total + capacity(wrap(${choice})), b)
 };
@@ -226,13 +229,15 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
 		});
 	}
 
-	for (const elem of ['Int32', 'Float32', 'String', 'Bool']) {
-		const value = elem === 'Bool' ? 'capacity(x) == 4' :
+	for (const elem of ['Int32', 'Float32', 'String', 'Bool', 'Buffer<Int32>']) {
+		const nested = elem === 'Buffer<Int32>';
+		const resultType = bufferType(elem);
+		const value = nested ? 'Buffer<Int32>(capacity(x))' : elem === 'Bool' ? 'capacity(x) == 4' :
 			elem === 'String' ? "'${capacity(x)}'" : `${elem}(capacity(x))`;
 		s.test(`borrowing own Buffer<${elem}> call evaluates the choice once and preserves both buffers`, (a: TestApi) => {
 			const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
-wrap = (x: Buffer<Int32>): own Buffer<${elem}> {
-	r = Buffer<${elem}>(4);
+wrap = (x: Buffer<Int32>): own ${resultType} {
+	r = ${resultType}(4);
 	set(r, 0, ${value});
 	next r
 };
@@ -240,7 +245,7 @@ check = (b: Buffer<Int32>, i: Int32) {
 	r = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(5)));
 	other = Buffer<Int32>(4);
 	set(other, 0, 9);
-	get(r, 0) >> out;
+	${nested ? 'capacity(get(r, 0))' : 'get(r, 0)'} >> out;
 	get(b, 0) >> out
 };
 main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);

@@ -7037,7 +7037,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			isStringType(ret) ||
 			(ret.kind === 'type' && ret.family === 'buffer' && (
 				isNumericType(ret.elem) ||
-				(ret.elem.kind === 'type' && ret.elem.family === 'bool') ||
+				(ret.elem.kind === 'type' && (ret.elem.family === 'bool' || ret.elem.family === 'buffer')) ||
 				isStringType(ret.elem) ||
 				isInlineData(ret.elem)
 			))
