@@ -169,27 +169,57 @@ main { spin(0, 0, make(1)) >> out }`);
 		}
 	}
 
-	for (const arg of ['b', 'make(i)', 'i % 2 == 0 ? b : make(i)', 'i % 2 == 0 ? make(i) : b']) {
-		s.test(`borrowing own Buffer<String> call bounds memory for ${arg}`, (a: TestApi) => {
-			const result = Program().compile(`make = (i: Int32): own Buffer<Int32> { Buffer<Int32>(256) };
-wrap = (x: Buffer<Int32>): own Buffer<String> {
-	s = Buffer<String>(1);
-	set(s, 0, 'n\${capacity(x)}');
+	for (const field of [undefined, 'Int32', 'String']) {
+		const elem = field ? 'Item' : 'String';
+		const value = field === 'Int32' ? 'capacity(x)' : "'n${capacity(x)}'";
+		const wrap = `${field ? `type Item = [value: ${field}];` : ''}
+wrap = (x: Buffer<Int32>): own Buffer<${elem}> {
+	s = Buffer<${elem}>(1);
+	set(s, 0, ${field ? `[value = ${value}]` : value});
 	next s
-};
-read = (s: Buffer<String>): Int32 { length(get(s, 0)) };
+};`;
+		const access = field ? 'get(s, 0).value' : 'get(s, 0)';
+		const label = field ? `[value: ${field}]` : elem;
+		for (const arg of ['b', 'make(i)', 'i % 2 == 0 ? b : make(i)', 'i % 2 == 0 ? make(i) : b']) {
+			s.test(`borrowing own Buffer<${label}> call bounds memory for ${arg}`, (a: TestApi) => {
+				const result = Program().compile(`${wrap}
+make = (i: Int32): own Buffer<Int32> { Buffer<Int32>(256) };
+read = (s: Buffer<${elem}>): Int32 { ${field === 'Int32' ? access : `length(${access})`} };
 spin = (i: Int32, total: Int32, b: Buffer<Int32>): Int32 {
 	i >= 100000 ? total : spin(i + 1, total + read(wrap(${arg})), b)
 };
 main { spin(0, 0, make(1)) >> out }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [field === 'Int32' ? '25600000' : '400000']);
+				a.ok(runtime.pages <= 3);
+			});
+		}
+
+		if (!field) continue;
+		s.test(`borrowing own Buffer<${label}> call evaluates the choice once and preserves both buffers`, (a: TestApi) => {
+			const result = Program().compile(`${wrap}
+mark = (i: Int32): Int32 { i >> out; next i };
+check = (b: Buffer<Int32>, i: Int32) {
+	r = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(5)));
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	get(r, 0).value >> out;
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
 			a.equalValues(result.errors, []);
 			a.assert(result.bytes);
 			a.ok(WebAssembly.validate(result.bytes));
 			const output: string[] = [];
 			const runtime = runWasm(result.bytes, text => output.push(text));
 			a.equal(runtime.exitCode, 0);
-			a.equalValues(output, ['400000']);
-			a.ok(runtime.pages <= 3);
+			const prefix = field === 'String' ? 'n' : '';
+			a.equalValues(output, ['0', prefix + '4', '7', '1', '5', prefix + '5', '7']);
 		});
 	}
 
