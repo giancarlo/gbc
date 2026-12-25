@@ -139,13 +139,20 @@ declare const WebAssembly: {
 	};
 };
 
-const borrowingBufferResults = spec('Borrowing calls returning own Buffer<Int32>', s => {
-	for (const type of ['Buffer<Int32>', 'String']) {
+const borrowingBufferResults = spec('Borrowing calls returning owned numeric buffers', s => {
+	for (const [type, elem] of [
+		['Buffer<Int32>', 'Int32'],
+		['String', 'Int32'],
+		['Buffer<Int32>', 'Uint8'],
+		['Buffer<Int32>', 'Float32'],
+		['Buffer<Int32>', 'Int64'],
+		['Buffer<Int32>', 'Float64'],
+	]) {
 		const buffer = type === 'Buffer<Int32>';
 		for (const choice of ['b : make(i)', 'make(i) : b']) {
-			s.test(`borrowing own Buffer<Int32> call releases the fresh ${type} branch: ${choice}`, (a: TestApi) => {
+			s.test(`borrowing own Buffer<${elem}> call releases the fresh ${type} branch: ${choice}`, (a: TestApi) => {
 				const result = Program().compile(`make = (i: Int32): own ${type} { ${buffer ? 'Buffer<Int32>(256)' : "'v${i}'"} };
-wrap = (x: ${type}): own Buffer<Int32> { Buffer<Int32>(${buffer ? 'capacity' : 'length'}(x)) };
+wrap = (x: ${type}): own Buffer<${elem}> { Buffer<${elem}>(${buffer ? 'capacity' : 'length'}(x)) };
 spin = (i: Int32, total: Int32, b: ${type}): Int32 {
 	i >= 100000 ? total : spin(i + 1, total + capacity(wrap(i % 2 == 0 ? ${choice})), b)
 };
@@ -162,11 +169,12 @@ main { spin(0, 0, make(1)) >> out }`);
 		}
 	}
 
-	s.test('borrowing own Buffer<Int32> call evaluates the choice once and preserves both buffers', (a: TestApi) => {
-		const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
-wrap = (x: Buffer<Int32>): own Buffer<Int32> {
-	r = Buffer<Int32>(4);
-	set(r, 0, capacity(x));
+	for (const elem of ['Int32', 'Float32']) {
+		s.test(`borrowing own Buffer<${elem}> call evaluates the choice once and preserves both buffers`, (a: TestApi) => {
+			const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
+wrap = (x: Buffer<Int32>): own Buffer<${elem}> {
+	r = Buffer<${elem}>(4);
+	set(r, 0, ${elem}(capacity(x)));
 	next r
 };
 check = (b: Buffer<Int32>, i: Int32) {
@@ -177,14 +185,15 @@ check = (b: Buffer<Int32>, i: Int32) {
 	get(b, 0) >> out
 };
 main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
-		a.equalValues(result.errors, []);
-		a.assert(result.bytes);
-		a.ok(WebAssembly.validate(result.bytes));
-		const output: string[] = [];
-		const runtime = runWasm(result.bytes, text => output.push(text));
-		a.equal(runtime.exitCode, 0);
-		a.equalValues(output, ['0', '4', '7', '1', '5', '5', '7']);
-	});
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['0', '4', '7', '1', '5', '5', '7']);
+		});
+	}
 });
 
 const borrowingCalls = spec('Borrowing calls', s => {

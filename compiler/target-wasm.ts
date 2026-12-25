@@ -7034,7 +7034,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const scalarOrVoid = scalarOrVoidReturn(ret);
 		const ownedResult = ownArgs && ret && (
 			isStringType(ret) ||
-			(ret.kind === 'type' && ret.family === 'buffer' && ret.elem === BaseTypes.Int32)
+			(ret.kind === 'type' && ret.family === 'buffer' && isNumericType(ret.elem))
 		);
 		const argumentDrops = (i: number) => {
 			if (!emitCall || calleeSym.flags & Flags.External) return;
