@@ -5983,6 +5983,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			environment.types.set(p.symbol, isUnknownType(declared) ? inputType : declared);
 		}
 		const pType = p ? typeOf(p.symbol) : inputType;
+		const { localIdx, tagIdx } = bindStageLocal(p, pType, fn);
+		if (!p?.label) {
+			fn.dollarLocal = localIdx;
+			fn.dollarTagLocal = tagIdx;
+			fn.dollarType = pType;
+		}
+	}
+
+	function bindStageLocal(p: NodeMap['parameter'] | undefined, pType: Type, fn: FuncBuilder) {
 		let tagIdx: number | undefined;
 		if (isUnionType(pType)) {
 			tagIdx = allocLocal(fn, I32);
@@ -5997,11 +6006,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(localIdx, fn.body);
 		if (p) fn.paramMap.set(p.symbol, localIdx);
-		if (!p?.label) {
-			fn.dollarLocal = localIdx;
-			fn.dollarTagLocal = tagIdx;
-			fn.dollarType = pType;
-		}
+		return { localIdx, tagIdx };
 	}
 
 	function bindMultiData(
@@ -6236,10 +6241,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				throw new Error(
 					`stage "${template.symbol.name ?? '?'}" received an unresolved (unknown) input type — the upstream value's type could not be inferred (e.g. an unresolved generic return)`,
 				);
-			const localIdx = allocLocal(fn, gbcToWasm(inputType));
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(localIdx, fn.body);
-			fn.paramMap.set(p0.symbol, localIdx);
+			bindStageLocal(p0, inputType, fn);
 			inTemplateInline++;
 			try {
 				compileFnSource(template, rest, fn);
@@ -6519,11 +6521,20 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return false;
 	}
 
-	function autoDispatchUnion(
+	function driveUnionStages(
 		stages: Node[],
 		inputType: Type,
 		fn: FuncBuilder,
 	): Type {
+		const stage = stages[0];
+		if (stage?.kind === 'ident') {
+			const params = functionTypeOf(stage.symbol)?.parameters;
+			const target = params?.length === 1 ? params[0]?.type : undefined;
+			if (target && isUnionType(target)) {
+				coerceFallbackValue(inputType, target, fn);
+				return driveIdentStage(stage, target, stages.slice(1), fn);
+			}
+		}
 		const members =
 			inputType.kind === 'type' && inputType.family === 'union'
 				? inputType.members
@@ -6618,7 +6629,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 
 		if (isUnionType(inputType))
-			return autoDispatchUnion(stages, inputType, fn);
+			return driveUnionStages(stages, inputType, fn);
 		if (stage.kind === 'ident') return driveIdentStage(stage, inputType, rest, fn);
 
 		throw new Error(`Unsupported pipe stage: ${stage.kind}`);

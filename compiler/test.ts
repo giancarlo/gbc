@@ -184,19 +184,38 @@ main { f(2) >> out; f(1) >> out; f(0) >> out }`);
 	}
 
 	for (const type of ['Int32 | Bool | Int64', 'Int32 | Bool | Float64', 'Int32 | Bool']) {
-		s.test(`call preserves union arguments returned as ${type}`, (a: TestApi) => {
-			const result = Program().compile(`pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
+		[
+			['call', 'pass(pick(1)) >> out; pass(pick(0)) >> out'],
+			['named stage', 'pick(1) >> pass >> out; pick(0) >> pass >> out'],
+		].forEach(([kind, pipeline]) => {
+			s.test(`${kind} preserves union arguments returned as ${type}`, (a: TestApi) => {
+				const result = Program().compile(`pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
 pass = (x: ${type}): ${type} { x };
-main { pass(pick(1)) >> out; pass(pick(0)) >> out }`);
-			a.equalValues(result.errors, []);
-			a.assert(result.bytes);
-			a.ok(WebAssembly.validate(result.bytes));
-			const output: string[] = [];
-			const runtime = runWasm(result.bytes, text => output.push(text));
-			a.equal(runtime.exitCode, 0);
-			a.equalValues(output, ['42', 'false']);
+main { ${pipeline} }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, ['42', 'false']);
+			});
 		});
 	}
+
+	s.test('named sequence stages consume the entire union input', (a: TestApi) => {
+		const result = Program().compile(`type Pair<T> = { T, T };
+pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
+twice = (x: Int32 | Bool): Pair<Int32> { next 1; next 2 };
+main { pick(1) >> twice >> out; pick(0) >> twice >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['1', '2', '1', '2']);
+	});
 
 	s.addSpec(lifecycle);
 	s.test('borrowed return contracts retain all input origins', (a: TestApi) => {
