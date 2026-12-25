@@ -1133,7 +1133,7 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
-	s.test('equality rejects function and Vector operands and unsupported numeric comparisons before emission', (a: TestApi) => {
+	s.test('equality rejects union, function and Vector operands and unsupported numeric comparisons before emission', (a: TestApi) => {
 		const program = Program();
 		const fn = '(x: Int32) { x }';
 		const increment = '(x: Int32) { x+1 }';
@@ -1150,7 +1150,27 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 				a.equal(result.bytes, undefined);
 				a.equal(result.ir, undefined);
 			};
+			const divide = 'f = (n: Int32) { 4 / n }; ';
+			const narrowed = program.compile(`${divide}check = (n: Int32) {
+	f(n) >> Int32 { $ == 2 } | DivByZero { false } | NumericOverflow { false }
+};
+main { check(2) >> out; check(1) >> out }`, { target });
+			a.equalValues(narrowed.errors, []);
+			if (target === 'wasm') {
+				a.assert(narrowed.bytes);
+				a.ok(WebAssembly.validate(narrowed.bytes));
+				let output = '';
+				runWasm(narrowed.bytes, value => output += value);
+				a.equal(output, 'truefalse');
+			} else a.assert(narrowed.ir);
 			for (const op of ['==', '!=']) {
+				const unionMessage = `Operator "${op}" cannot compare union values. Dispatch on the alternatives first.`;
+				for (const expr of [`f(2) ${op} 2`, `2 ${op} f(2)`, `f(2) ${op} f(1)`])
+					reject(main(expr, divide), expr, unionMessage);
+				const nested = `f(2) ${op} 2`;
+				reject(main(`invert(${nested})`, `${divide}invert = (b: Bool) { !b }; `), nested, unionMessage);
+				const comparison = `x ${op} 2`;
+				reject(main('same(f(2))', `${divide}same = <T>(x: T): Bool { ${comparison} }; `), comparison, unionMessage);
 				const inline = `(${fn}) ${op} (${increment})`;
 				const named = `f ${op} g`;
 				const fnMessage = `Operator "${op}" cannot be applied to types "function" and "function".`;

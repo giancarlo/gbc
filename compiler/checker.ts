@@ -98,6 +98,13 @@ export function checker({
 		errors.push({ message, position });
 	}
 
+	function checkLogicalAndEqualityOperands(node: Node, resolve = resolver) {
+		if (node.kind === '!' || node.kind === '&&' || node.kind === '||')
+			checkLogicalOperands(node, resolve);
+		else if (node.kind === '==' || node.kind === '!=')
+			checkEquality(node, resolve);
+	}
+
 	function checkLogicalOperands(node: NodeMap['!' | '&&' | '||'], resolve = resolver) {
 		for (const operand of node.children) {
 			const type = resolve(operand);
@@ -135,6 +142,11 @@ export function checker({
 				node,
 			);
 		if (isTypeParam(lt) || isTypeParam(rt)) return;
+		if ([lf, rf].includes('union'))
+			return error(
+				`Operator "${node.kind}" cannot compare union values. Dispatch on the alternatives first.`,
+				node,
+			);
 		if (
 			isVectorType(lt) || isVectorType(rt) ||
 			(lt.kind === 'function' && rf !== 'bool' && rf !== 'void') ||
@@ -524,16 +536,10 @@ export function checker({
 				if (child) visit(child, isThreadStage(node, child));
 			checkCtorOperands(node, resolve);
 			if (!stage) checkSpecializedCalls(node, concrete);
+			checkLogicalAndEqualityOperands(node, resolve);
 			switch (node.kind) {
 				case '?':
 					return requireBoolCond(node.children[0], resolve);
-				case '!':
-				case '&&':
-				case '||':
-					return checkLogicalOperands(node, resolve);
-				case '==':
-				case '!=':
-					return checkEquality(node, resolve);
 				case '<':
 				case '<=':
 				case '>':
@@ -2499,11 +2505,9 @@ export function checker({
 			case '!':
 			case '&&':
 			case '||':
-				return checkEach(node.children);
 			case '==':
 			case '!=':
-				checkEach(node.children);
-				return checkEquality(node);
+				return checkEach(node.children);
 			case '>>':
 				return checkPipe(node);
 			case '->':
@@ -2775,8 +2779,7 @@ export function checker({
 			callSites.push(node);
 		for (const child of childNodes(node))
 			if (child) finalizeSemantics(child, seen, template, isThreadStage(node, child));
-		if (node.kind === '!' || node.kind === '&&' || node.kind === '||')
-			checkLogicalOperands(node);
+		checkLogicalAndEqualityOperands(node);
 		if (node.kind === 'fn' && node.statements) {
 			for (const statement of node.statements)
 				finalizeSemantics(statement, seen, template);
