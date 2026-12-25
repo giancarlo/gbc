@@ -7010,7 +7010,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const argumentDrops = (i: number) => {
 			if (!scalarCall) return;
 			const type = params[i]?.type;
-			if (type && isStringType(type) && !takesOwnership(i)) return drops;
+			if (!type || takesOwnership(i)) return;
+			if (isStringType(type) || (type.kind === 'type' && type.family === 'buffer')) return drops;
 		};
 		withBoundArguments(params, bindCallArguments(params, argListFromCall(args)), fn, resolved => {
 			const ownArgs = !noArgFrees && calleeCannotRetain(calleeSym);

@@ -470,6 +470,43 @@ main { check(Buffer<Int32>(4)) }`);
 		)));
 	});
 
+	['b : Buffer<Int32>(5)', 'Buffer<Int32>(5) : b'].forEach(choice => {
+		s.test(`borrowing call releases the owned Buffer branch: ${choice}`, (a: TestApi) => {
+			const result = Program().compile(`size = (x: Buffer<Int32>): Int32 { capacity(x) };
+spin = (i: Int32, total: Int32, b: Buffer<Int32>): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + size(i % 2 == 0 ? ${choice}), b)
+};
+main { spin(0, 0, Buffer<Int32>(4)) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['450000']);
+			a.ok(runtime.pages <= 3);
+		});
+	});
+
+	s.test('borrowing call evaluates the choice once and preserves the borrowed Buffer', (a: TestApi) => {
+		const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
+size = (x: Buffer<Int32>): Int32 { capacity(x) };
+check = (b: Buffer<Int32>, i: Int32) {
+	size(mark(i) == 0 ? b : Buffer<Int32>(mark(5))) >> out;
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['0', '4', '7', '1', '5', '5', '7']);
+	});
+
 	[
 		'i % 2 == 0 ? s : make(i)',
 		'i % 2 == 0 ? make(i) : s',
