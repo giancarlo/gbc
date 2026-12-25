@@ -93,6 +93,41 @@ export function checker({
 		errors.push({ message, position });
 	}
 
+	function checkLogicalOperands(node: NodeMap['!' | '&&' | '||']) {
+		for (const operand of node.children) {
+			const type = resolver(operand);
+			if (isInvalidType(type)) continue;
+			if (
+				type.kind !== 'type' ||
+				(type.family !== 'bool' && type.family !== 'unknown')
+			)
+				error(`Operator "${node.kind}" requires a Bool operand`, operand);
+		}
+	}
+
+	function checkEquality(node: NodeMap['==' | '!=']) {
+		check(node.children[0]);
+		check(node.children[1]);
+		const isVoid = (n: Node) => {
+			const t = resolver(n);
+			return t.kind === 'type' && t.family === 'void';
+		};
+		if (isVoid(node.children[0]) || isVoid(node.children[1]))
+			error(
+				`void is not comparable; use length(x) == 0 to test for the empty terminal`,
+				node,
+			);
+		const isBool = (n: Node) => {
+			const t = resolver(n);
+			return t.kind === 'type' && t.family === 'bool';
+		};
+		if (isBool(node.children[0]) !== isBool(node.children[1]))
+			error(
+				'`==`/`!=` cannot compare `Bool` with a non-`Bool` type',
+				node,
+			);
+	}
+
 	function numberBinaryOperator(node: InfixNode) {
 		const left = node.children[0];
 		const right = node.children[1];
@@ -1921,30 +1956,13 @@ export function checker({
 			case '<:':
 			case ':>':
 				return bitwiseOperator(node);
+			case '!':
+			case '&&':
+			case '||':
+				return checkEach(node.children);
 			case '==':
-			case '!=': {
-				check(node.children[0]);
-				check(node.children[1]);
-				const isVoid = (n: Node) => {
-					const t = resolver(n);
-					return t.kind === 'type' && t.family === 'void';
-				};
-				if (isVoid(node.children[0]) || isVoid(node.children[1]))
-					error(
-						`void is not comparable; use length(x) == 0 to test for the empty terminal`,
-						node,
-					);
-				const isBool = (n: Node) => {
-					const t = resolver(n);
-					return t.kind === 'type' && t.family === 'bool';
-				};
-				if (isBool(node.children[0]) !== isBool(node.children[1]))
-					error(
-						'`==`/`!=` cannot compare `Bool` with a non-`Bool` type',
-						node,
-					);
-				return;
-			}
+			case '!=':
+				return checkEquality(node);
 			case '>>':
 				return checkPipe(node);
 			case '->':
@@ -2218,27 +2236,29 @@ export function checker({
 		if (node.kind === 'fn') resolveFnType(node);
 	}
 
-	function finalizeFnSemantics(node: Node, seen = new Set<Node>()): void {
+	function finalizeSemantics(node: Node, seen = new Set<Node>()): void {
 		if (seen.has(node)) return;
 		seen.add(node);
 		for (const child of childNodes(node))
-			if (child) finalizeFnSemantics(child, seen);
+			if (child) finalizeSemantics(child, seen);
+		if (node.kind === '!' || node.kind === '&&' || node.kind === '||')
+			checkLogicalOperands(node);
 		if (node.kind === 'fn' && node.statements) {
 			for (const statement of node.statements)
-				finalizeFnSemantics(statement, seen);
+				finalizeSemantics(statement, seen);
 			inferFnElementReturn(node);
 			setFnForwarding(node);
 		}
 		if (node.kind === 'main' || node.kind === 'test')
 			for (const statement of node.statements)
-				finalizeFnSemantics(statement, seen);
+				finalizeSemantics(statement, seen);
 	}
 
 	return {
 		run: () => {
 			walkPipes(root);
 			check(root);
-			finalizeFnSemantics(root);
+			finalizeSemantics(root);
 			inferBorrowReturns();
 			for (const block of ownershipBlocks) checkMoves(block);
 		},

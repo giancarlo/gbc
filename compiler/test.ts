@@ -900,6 +900,39 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('logical operators require Bool operands on every target', (a: TestApi) => {
+		const program = Program();
+		const main = (expr: string) => `main { (${expr}) >> out }`;
+		const cases = [
+			[main('!Int64(1)'), '!', 'Int64'],
+			[main('!Int32(1)'), '!', 'Int32'],
+			[main('Int64(1) && true'), '&&', 'Int64'],
+			[main('true && Int64(1)'), '&&', 'Int64'],
+			[main('false && Int64(1)'), '&&', 'Int64'],
+			[main('Float32(2) || true'), '||', 'Float32'],
+			[main('false || Float32(2)'), '||', 'Float32'],
+			[main('true || Float32(2)'), '||', 'Float32'],
+			['negate = (value: Int64): Bool { !value }; main { negate(1) >> out }', '!', 'value'],
+			['accept = (x: Bool): Bool { x }; main { accept(!Int64(1)) >> out }', '!', 'Int64'],
+		] as const;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const [source, op, operand] of cases) {
+				const result = program.compile(source, { target });
+				const error = result.errors[0];
+				a.equal(error?.message, `Operator "${op}" requires a Bool operand`);
+				a.equal(error?.position.source, source);
+				a.equal(error?.position.start, source.lastIndexOf(operand));
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			}
+			const result = program.compile('main { (!false && true || false) >> out }', { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+			} else a.assert(result.ir);
+		}
+	});
 	s.test('integer literals respect the Int64 minimum and Uint64 maximum', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
