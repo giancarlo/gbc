@@ -604,9 +604,9 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			const type = integerType(lhs, rhs, node);
 			const first = coerce(lhs, type, left);
 			let second = coerce(rhs, type, right);
-			const result = type === 'i32' && scalar(facts?.types.get(node)) === 'u32' ? 'u32' : type;
-			const opcode = node.kind === ':>' && result === 'u32'
-				? 'lshr' : bitwise[node.kind];
+			const inferred = scalar(facts?.types.get(node));
+			const result = inferred === (type === 'i32' ? 'u32' : 'u64') ? inferred : type;
+			const opcode = node.kind === ':>' && isUnsigned(result) ? 'lshr' : bitwise[node.kind];
 			if (node.kind === '<:' || node.kind === ':>')
 				second = register(`and ${type} ${second}, ${type === 'i32' ? 31 : 63}`);
 			return value(result, `${opcode} ${type} ${first}, ${second}`);

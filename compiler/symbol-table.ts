@@ -238,9 +238,10 @@ export function isHeapType(t?: Type): boolean {
 }
 
 export function bitwiseResultType(kind: string, left: Type, right: Type): Type {
-	if (kind === ':>' && !isInt64Type(left) && !isInt64Type(right))
-		return isUintType(left) ? BaseTypes.Uint32 : BaseTypes.Int32;
-	return numericResultType(left, right) ?? BaseTypes.Int32;
+	if (kind !== ':>') return numericResultType(left, right) ?? BaseTypes.Int32;
+	if (isInt64Type(left) || isInt64Type(right))
+		return isUintType(left) ? BaseTypes.Uint64 : BaseTypes.Int64;
+	return isUintType(left) ? BaseTypes.Uint32 : BaseTypes.Int32;
 }
 
 export function numericResultType(lt: Type, rt: Type): Type | undefined {

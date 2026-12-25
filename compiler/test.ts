@@ -1008,6 +1008,37 @@ main {
 			a.ok(result.ir.includes('ashr i64'));
 		}
 	});
+	s.test('Uint64 right shifts zero-fill and preserve unsigned results', (a: TestApi) => {
+		const source = `half = (x: Uint64): Uint64 { x :> 1 };
+shift = (x: Uint64, n: Uint64): Uint64 { x :> n };
+chained = (x: Uint64): Uint64 { (x :> 0) :> 1 };
+masked = (x: Uint64): Uint64 { (x & x) :> 1 };
+signed = (x: Int64): Int64 { x :> Uint64(1) };
+main {
+	(half(Uint64(18446744073709551615)) == Uint64(9223372036854775807)) >> out;
+	(shift(Uint64(18446744073709551615), Uint64(63)) == Uint64(1)) >> out;
+	(shift(Uint64(18446744073709551615), Uint64(65)) == Uint64(9223372036854775807)) >> out;
+	(chained(Uint64(18446744073709551615)) == Uint64(9223372036854775807)) >> out;
+	(masked(Uint64(18446744073709551615)) == Uint64(9223372036854775807)) >> out;
+	signed(Int64(0 - 4)) >> out
+}`;
+		const program = Program();
+		const wasm = program.compile(source);
+		a.equalValues(wasm.errors, []);
+		a.assert(wasm.bytes);
+		a.ok(WebAssembly.validate(wasm.bytes));
+		let output = '';
+		runWasm(wasm.bytes, value => output += value);
+		a.equal(output, 'truetruetruetruetrue-2');
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			const result = program.compile(source, { target });
+			a.equalValues(result.errors, []);
+			a.assert(result.ir);
+			a.equal(result.ir.match(/lshr i64/g)?.length, 5);
+			a.ok(/(%\w+) = and i64 %arg1, 63\s+%\w+ = lshr i64 %arg0, \1\b/.test(result.ir));
+			a.equal(result.ir.match(/ashr i64/g)?.length, 1);
+		}
+	});
 	s.test('logical operators require Bool operands on every target', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;

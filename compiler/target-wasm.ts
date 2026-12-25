@@ -313,6 +313,7 @@ const OP_I64_OR = 0x84;
 const OP_I64_XOR = 0x85;
 const OP_I64_SHL = 0x86;
 const OP_I64_SHR_S = 0x87;
+const OP_I64_SHR_U = 0x88;
 
 function name(s: string, out: number[]) {
 	const bytes = new TextEncoder().encode(s);
@@ -1904,6 +1905,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		kind: '|' | '&' | '^' | '<:' | ':>',
 		type: Type,
 	): number {
+		if (kind === ':>' && isUintType(type))
+			return isInt64Type(type) ? OP_I64_SHR_U : OP_I32_SHR_U;
 		if (isInt64Type(type))
 			return kind === '|'
 				? OP_I64_OR
@@ -1914,7 +1917,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 						: kind === '<:'
 							? OP_I64_SHL
 							: OP_I64_SHR_S;
-		if (kind === ':>' && isUintType(type)) return OP_I32_SHR_U;
 		return kind === '|'
 			? OP_I32_OR
 			: kind === '&'

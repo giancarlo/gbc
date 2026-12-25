@@ -362,9 +362,7 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 			case ':>': {
 				const left = expressionType(node.children[0], context);
 				const right = expressionType(node.children[1], context);
-				return isInt64Type(left) || isInt64Type(right)
-					? BaseTypes.Int64
-					: bitwiseResultType(node.kind, left, right);
+				return bitwiseResultType(node.kind, left, right);
 			}
 			case '~':
 				return isInt64Type(expressionType(node.children[0], context)) ? BaseTypes.Int64 : BaseTypes.Int32;
