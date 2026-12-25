@@ -3405,6 +3405,132 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		return out;
 	};
 
+	s.test('NativeHandle keeps whole owners distinct from field and call borrows', (a: TestApi) => {
+		const program = Program();
+		const prelude = `type Pair = [reader: NativeHandle, writer: NativeHandle];
+export use = (h: NativeHandle) { done };
+export sink = (p: own Pair) { done };
+export pass = (p: own Pair): own Pair { p };
+export probe = (h: NativeHandle): Int32 { 1 };
+external pickh: (a: NativeHandle, b: NativeHandle): NativeHandle;
+external make: (): own Pair;
+`;
+		const compile = (source: string) => program.compile(prelude + source + '; main { }').errors.map(e => e.message);
+		const valid = [
+			'export f = (p: own Pair): own Pair { q = pass(p); use(q.reader); next pass(q) }',
+			'export f = (p: Pair) { h = p.reader; use(h); use(h); use(p.writer) }',
+			'export f = (p: Pair,q: Pair) { h = (p.reader,q.writer) -> pickh(); use(h) }',
+			'joiner = (x: Int32,q: own Pair): Int32 { x }; export f = (p: own Pair) { (probe(p.reader),pass(p)) -> joiner() }',
+			'export f = (p: Pair) { h = p.reader -> use() -> use(); use(h); p.writer >> { use($) } }',
+			'export f = (p: own Pair,q: Pair) { h = pickh(p.reader,q.writer); use(h); sink(p) }',
+			'export f = (p: own Pair,b: Bool) { b ? sink(p) : sink(p) }',
+			'export f = (b: Bool): own Pair { (b ? 1 : 2) >> (i: Int32): own Pair { make() } }',
+			'export f = (p: Pair,q: Pair,b: Bool): Int32 { (b ? p : q) >> (v: Pair): Int32 { 1 } }',
+			'export f = (p: own Pair,b: Bool) { 1 >> (i: Int32) { b ? 1 : 2 } >> (j: Int32) { sink(p) } }',
+			'export f = (p: own Pair,b: Bool) { 1 >> (i: Int32) { b ? (1,2) : (3,4) } >> (j: Int32) { sink(p); break } }',
+			'export f = (p: own Pair) { p >> (x: own Pair): own Pair { x } >> (y: own Pair) { sink(y) } }',
+			'export f = (p: own Pair) { loop >> (i: Int32) { sink(p); break } }',
+			'export f = () { loop >> (i: Int32) { p = make(); sink(p); i > 0 ? break } }',
+			'export f = () { { next 1; next 2 } >> (i: Int32) { p = make(); sink(p) } }',
+			'export f = () { { next 1; next 2 } >> (i: Int32): own Pair { make() } >> (p: own Pair) { sink(p) } }',
+			'joiner = (x: Int32, q: own Pair) { done }; export f = (p: own Pair) { joiner(probe(p.reader), p) }',
+			'rec = <T>(x: T,n: Int32): Void { n > 0 ? rec(x,n - 1) : done }; export f = (p: Pair) { rec(p.reader,2) }',
+			'rec = <T>(x: own T,n: Int32): own T { n > 0 ? rec(x,n - 1) : x }; export f = (p: own Pair) { sink(rec(p,2)) }',
+			'export f = (s: String): String { s }',
+			'readBoth = (first: NativeHandle, second: NativeHandle = first) { use(first); use(second) }; export f = (p: Pair) { readBoth(p.reader) }',
+			'export f = (p: Pair) { p >> (reader: NativeHandle,writer: NativeHandle) { use(reader); use(writer) } }',
+			'export f = (p: own Pair) { p >> pickh >> { use($); done }; sink(p) }',
+			'type Named = [h: NativeHandle,name: String]; consumeBoth = (s: Int32,p: own Named) { done }; export f = (p: own Named) { consumeBoth(length(p.name),p) }',
+		] as const;
+		for (const source of valid) {
+			const errors = compile(source);
+			a.assert(!errors.length, source + ': ' + errors.join('; '));
+		}
+		const invalid = [
+			['export f = () { use(NativeHandle()) }', 'opaque'],
+			['export f = (p: own Pair,q: own Pair) { h = (p.reader,q.writer) -> pickh(); sink(q); use(h) }', 'used after move'],
+			['joiner = (q: own Pair,x: Int32): Int32 { x }; export f = (p: own Pair) { (pass(p),probe(p.reader)) -> joiner() }', 'used after move'],
+			['export f = (b: Bool): Pair { (b ? 1 : 2) >> (i: Int32): own Pair { make() } }', 'explicit own result required'],
+			['export f = () { use([x=1]) }', 'not assignable'],
+			['export f = (p: Pair) { Int32(p.reader) }', 'opaque'],
+			['export f = (p: Pair) { p.reader.0 }', 'cannot inspect'],
+			['export f = (p: Pair) { p.reader == p.writer }', 'opaque'],
+			['export f = (p: Pair) { p.reader >> { use($); done }; sink(p) }', 'cannot move borrowed'],
+			['export f = (p: Pair) { sink(p) }', 'cannot move borrowed'],
+			['export f = (p: own Pair) { q = p; sink(q) }', 'cannot move borrowed'],
+			['export f = (p: own Pair): own NativeHandle { p.reader }', 'cannot move borrowed'],
+			['export f = (p: Pair) { p.reader }', 'cannot return a borrowed'],
+			['export f = (p: Pair) { p.reader -> use() }', 'cannot return a borrowed'],
+			['export f = (p: Pair) { a = { use(p.reader) }; a() }', 'cannot capture'],
+			['export f = (p: Pair) { q = p; q = p; use(q.reader) }', 'Cannot reassign'],
+			['export f = (p: own Pair) { pass(p); done }', 'not consumed'],
+			['export f = (p: own Pair) { h = p.reader; q = pass(p); use(h); sink(q) }', 'used after move'],
+			['export f = (p: own Pair,b: Bool) { b ? sink(p) : use(p.reader); use(p.writer) }', 'used after move'],
+			['export f = (p: own Pair,q: own Pair,b: Bool) { h = b ? p.reader : q.writer; sink(q); use(h) }', 'used after move'],
+			['export f = (p: own Pair,q: own Pair) { h = pickh(p.reader,q.reader); sink(p); use(h) }', 'used after move'],
+			['export f = (p: own Pair,q: own Pair) { h = pickh(p.reader,q.reader); sink(q); use(h) }', 'used after move'],
+			['export f = (p: own Pair) { loop >> (i: Int32) { sink(p); i > 1 ? break } }', 'used after move'],
+			['export f = (p: own Pair) { loop >> (i: Int32) { sink(p); break }; use(p.reader) }', 'used after move'],
+			['external unknown: (): NativeHandle; export f = () { use(unknown()) }', 'unknown NativeHandle borrow'],
+			['joiner = (h: NativeHandle, q: own Pair) { done }; export f = (p: own Pair) { joiner(p.reader,p) }', 'conflicting move'],
+			['joiner = (q: own Pair, x: Int32) { done }; export f = (p: own Pair) { joiner(pass(p),probe(p.reader)) }', 'used after move'],
+			['rec = <T>(x: T,n: Int32): T { n > 0 ? rec(x,n - 1) : x }; export f = (p: Pair) { use(rec(p.reader,2)) }', 'cannot return a borrowed'],
+			['stash = <T>(x: T) { [value = x] }; export f = (p: Pair) { h = stash(p.reader); use(h.value) }', 'cannot store'],
+			['export f = (p: own Pair) { p.reader >> { sink(p); use($); done } }', 'used after move'],
+			['export f = (p: own Pair,b: Bool) { 1 >> (i: Int32) { b ? (1,2) : (3,4) } >> (j: Int32) { sink(p) } }', 'used after move'],
+			['export f = (p: own Pair,b: Bool) { (b ? (1,2) : (3,4)) >> (j: Int32) { sink(p) } }', 'used after move'],
+			['export f = (p: own Pair) { { next 1; next 2 } >> (i: Int32) { sink(p) } }', 'used after move'],
+			['export f = (p: own Pair) { p >> (reader: NativeHandle, writer: own NativeHandle) { use(reader) } }', 'cannot move borrowed'],
+			['eat = (reader: NativeHandle, writer: own NativeHandle): Void { done }; export f = (p: own Pair) { p >> eat }', 'cannot move borrowed'],
+			['type Named = [h: NativeHandle, name: String]; drain = (p: own Named) { done }; export f = (p: own Named) { s = p.name; drain(p); length(s) >> out }', 'used after move'],
+			['twice = (): {Int32,Int32} { next 1; next 2 }; export f = (p: own Pair) { twice() >> (i: Int32) { sink(p) } }', 'used after move'],
+			['rec = <T>(x: T,n: Int32) { h = [value = x]; n > 0 ? rec(h.value,n - 1) : done }; export f = (p: Pair) { rec(p.reader,2) }', 'cannot store'],
+			['export f = (p: own Pair) { p >> pickh >> { sink(p); use($); done } }', 'used after move'],
+			['type Named = [h: NativeHandle,name: String]; consumeBoth = (s: String,p: own Named) { done }; export f = (p: own Named) { s = p.name; consumeBoth(s,p) }', 'conflicting move'],
+			['type Named = [h: NativeHandle,name: String]; consumeBoth = (s: String,p: own Named) { done }; export f = (p: own Named) { consumeBoth(p.name,p) }', 'conflicting move'],
+		] as const;
+		for (const [source, expected] of invalid) {
+			const errors = compile(source);
+			a.assert(errors.some(message => message.includes(expected)), source + ': ' + errors.join('; '));
+		}
+		a.equalValues(compile(valid[0]), []);
+	});
+
+	s.test('non-copy fields keep their owner across inline stages without becoming opaque', (a: TestApi) => {
+		const program = Program();
+		const compile = (body: string) => program.compile(`type Named = [h: NativeHandle, name: String];
+export drain = (p: own Named) { done };
+export consumeBoth = (s: String, p: own Named) { done };
+export f = (p: own Named, q: own Named, b: Bool) { ${body} };
+main { }`).errors.map(error => error.message);
+		for (const source of [
+			'1 >> (i: Int32) { next (b ? p.name); drain(p); length(p.name) >> out; done } >> { break }',
+			'1 >> (i: Int32): String { p.name } >> { drain(p); length($) >> out; done }',
+			'1 >> (i: Int32): String { next p.name; done } >> { drain(p); length($) >> out; done }',
+			'1 >> (i: Int32): String { next p.name; length(p.name) >> out; done } >> { drain(p); done }',
+			'q.name >> (s: String): String { p.name } >> { drain(p); length($) >> out; done }',
+			'1 >> (i: Int32): String { b ? p.name : q.name } >> { drain(q); length($) >> out; done }',
+			'p.name >> { drain(p); length($) >> out; done }',
+			'p.name >> (s: String) { drain(p); length(s) >> out }',
+			'p >> { s = $.name; drain(p); length(s) >> out; done }',
+			's = p.name; s >> { drain(p); length($) >> out; done }',
+		]) a.assert(compile(source).some(message => message.includes('used after move')), source);
+		for (const source of [
+			'1 >> (i: Int32): String { p.name } >> { consumeBoth($,p); done }',
+			'p >> { consumeBoth($.name,p); done }',
+			'p.name >> { consumeBoth($,p); done }',
+			'p.name >> { s = $; consumeBoth(s,p); done }',
+		]) a.assert(compile(source).some(message => message.includes('conflicting move')), source);
+		a.equalValues(compile('1 >> (i: Int32) { next (b ? p.name); drain(p); done } >> { drain(p); break }'), []);
+		a.equalValues(compile('1 >> (i: Int32): String { next p.name; drain(p); done } >> { length($) >> out }'), []);
+		a.equalValues(compile('1 >> (i: Int32): String { next p.name; length(p.name) >> out; done } >> { drain(p); break }'), []);
+		a.equalValues(compile('q.name >> (s: String): String { p.name } >> { drain(q); length($) >> out; done }'), []);
+		a.equalValues(compile('1 >> (i: Int32): String { p.name } >> { length($) >> out }; drain(p)'), []);
+		a.equalValues(compile('p.name >> { length($) >> out }; drain(p)'), []);
+		a.equalValues(compile("p.name >> { ($ == 'yes') >> out }; drain(p)"), []);
+		a.equalValues(compile('p >> { s = $.name; length(s) >> out; done }; drain(p)'), []);
+	});
+
 	s.test('call binding agrees across named mutable and intrinsic generic calls', (a: TestApi) => {
 		const sources = [
 			`main { a = Buffer<Int32>(1); b = Array<Int32>(1); transfer(destination = b, source = a) >> length >> out }`,

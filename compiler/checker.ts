@@ -10,6 +10,9 @@ import {
 	classifyEmission,
 	isFloatType,
 	isHeapType,
+	hasHandle,
+	isOpaqueSlot,
+	isNativeHandle,
 	isIntType,
 	isNumericType,
 	isVectorType,
@@ -22,7 +25,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, bindCallArguments, createSemanticContext, type BorrowOrigin } from './semantic.js';
+import { argumentNodes, bindCallArguments, createSemanticContext, mergeValueTypes, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
@@ -335,7 +338,7 @@ export function checker({
 		node: NodeMap['call'],
 	) {
 		const visible = Object.keys(target.members).filter(
-			k => k !== '__trace',
+			k => !isOpaqueSlot(k),
 		);
 		const args = node.children[1];
 		if (visible.length === 0) {
@@ -622,6 +625,10 @@ export function checker({
 			if (child) checkArgumentCalls(child);
 	}
 
+	function opaqueConstructor(type: Type) {
+		return type === BT.Trace || hasHandle(type);
+	}
+
 	function checkCall(
 		node: NodeMap['call'],
 		threadArgCount = 0,
@@ -630,6 +637,10 @@ export function checker({
 		const fn = resolveType(calleeNode);
 		if (calleeNode.kind === 'typeident') {
 			if (fn?.kind === 'type' && fn.family !== 'fn') {
+				if (opaqueConstructor(fn)) {
+					error('cannot construct an opaque value', node);
+					return;
+				}
 				checkRedundantCtor(fn, node);
 				if (calleeNode.symbol === BufferSymbol) {
 					error(
@@ -1298,7 +1309,7 @@ export function checker({
 			if (!arg || (arg.kind !== 'ident' && mode !== 'own')) continue;
 			const type = resolver(arg);
 			const heap = isHeapType(type);
-			if (!heap) continue;
+			if (!heap || hasHandle(type)) continue;
 			if (arg.kind !== 'ident') {
 				const ownership = expressionOwnership(arg);
 				if (ownership === 'borrow' || ownership === 'var')
@@ -1356,6 +1367,367 @@ export function checker({
 		const mode = expressionOwnership(value);
 		return (mode === 'borrow' || mode === 'var') && borrowOrigins(value).some(root =>
 			root.kind === 'call' || root.kind === 'interp' || root.kind === 'data' || root.kind !== 'static' && owned.has(root));
+	}
+
+	function checkHandleOwnership() {
+		type Block = NodeMap['fn' | 'main' | 'test'];
+		type Root = Symbol | Node;
+		type Value = { roots: Root[]; type: Type; own?: boolean; fresh?: boolean };
+		type State = { moved: Set<Root>; live: boolean };
+		const key = createSpecializationKey();
+		const checked = new Set<string>();
+		const fork = (s: State): State => ({ moved: new Set(s.moved), live: s.live });
+		function join(state: State, paths: State[]) {
+			const live = paths.filter(path => path.live);
+			state.live = !!live.length;
+			state.moved = new Set(live.flatMap(path => [...path.moved]));
+		}
+
+		function ownResult(target: SymbolMap['function']) {
+			return target.returnOwnership === 'own' || target.emissionType?.family === 'emission' &&
+				target.emissionType.ownerships[0] === 'own';
+		}
+
+		function body(block: Block, types: Type[] = []) {
+			const fn = block.kind === 'fn' ? block : undefined;
+			const locals = new Map<Symbol, Value>();
+			let defaults: Map<Symbol, Value> | undefined;
+			const bindings = fn && types.length ? callTypeBindings(fn.symbol, types) : new Map<string, Type>();
+			const concrete = (type: Type) => bindings.size ? reduceType(type, bindings) : type;
+			const typeOf = (node: Node): Type =>
+				(node.kind === 'ident' ? locals.get(node.symbol)?.type : undefined) ?? concrete(resolver(node));
+			fn?.parameters?.forEach(({ symbol }, i) => {
+				const type = types[i] ?? symbol.type;
+				if (type && hasHandle(type))
+					locals.set(symbol, { roots: [symbol], type, own: symbol.ownership === 'own' });
+			});
+			let exits: State[] | undefined;
+			let continues: State[] | undefined;
+			let input: Value | undefined;
+			type Continuation = (state: State, carrier: Node, value?: Value) => Value | undefined;
+			let forward: Continuation | undefined;
+
+			function move(value: Value, node: Node, state: State) {
+				if (!value.own) return error('cannot move borrowed NativeHandle value', node);
+				for (const root of value.roots) state.moved.add(root);
+			}
+
+			function checkSpecialization(target: SymbolMap['function'], actual: Type[]) {
+				const definition = target.definition;
+				if (definition?.kind !== 'fn' || !definition.statements) return;
+				if (!definition.typeParameters?.length && ownershipBlocks.has(definition)) return;
+				const id = key(definition, actual, new Map());
+				if (checked.has(id)) return;
+				checked.add(id);
+				body(definition, actual);
+			}
+
+			function argumentsInOrder(target: SymbolMap['function'], args: Node[], state: State, carrier?: Node, initial?: Value) {
+				const params = target.parameters ?? [];
+				const bound = bindCallArguments(params, args);
+				const values = new Map<Node, Value>();
+				const loans = new Set<Root>();
+				const supplied = new Map<Symbol, Value>();
+				for (const index of bound.evaluationOrder) {
+					const arg = bound.arguments[index];
+					const param = params[index];
+					if (!arg || !param) continue;
+					const previous = defaults;
+					if (bound.defaulted.includes(index)) defaults = supplied;
+					const value = arg === carrier ? initial : visit(arg, state);
+					defaults = previous;
+					if (!value) continue;
+					values.set(arg, value);
+					supplied.set(param, { roots: value.roots, type: value.type });
+					if (param.ownership === 'own') move(value, arg, state);
+					else for (const root of value.roots) if (!state.moved.has(root)) loans.add(root);
+				}
+				return { values, loans, bound };
+			}
+
+			function invoke(call: NodeMap['call'], state: State, carrier?: Node, initial?: Value): Value | undefined {
+				const target = effectiveCallFunction(call);
+				const [callee, args] = call.children;
+				const raw = argumentNodes(args);
+				if (!target || callee.kind === 'typeident') {
+					if (raw.map(arg => visit(arg, state)).some(opaque) || hasHandle(typeOf(call)))
+						error('cannot cast or construct an opaque NativeHandle value', call);
+					return;
+				}
+				const { values, loans, bound } = argumentsInOrder(target, raw, state, carrier, initial);
+				for (const root of loans)
+					if (state.moved.has(root)) error('conflicting move and borrow of NativeHandle', call);
+				const output = typeOf(call);
+				const resource = hasHandle(output);
+				if (!values.size && !resource) return;
+				checkSpecialization(target, bound.arguments.map(arg => arg ? values.get(arg)?.type ?? typeOf(arg) : BT.Unknown));
+				if (isCopyType(output)) return;
+				if (ownResult(target))
+					return resource ? { roots: [call], type: output, own: true, fresh: true } : undefined;
+				const origins = semantic.returnedArguments(target, args, typeOf) ?? [];
+				const roots = origins.flatMap(arg => values.get(arg)?.roots ?? []);
+				if (!roots.length) {
+					if (resource) error('unknown NativeHandle borrow origin', call);
+					return;
+				}
+				return { roots, type: output };
+			}
+
+			function spreadResult(stage: Node, target: SymbolMap['function'], carrier: Value): Value | undefined {
+				const type = target.returnType;
+				if (!type || isCopyType(type)) return;
+				if (ownResult(target))
+					return hasHandle(type) ? { roots: [stage], type, own: true, fresh: true } : undefined;
+				const types = semantic.pipeArgumentTypes(carrier.type, target);
+				const indices = semantic.returnedArgumentIndices(target, types.length, index => types[index]);
+				if (hasHandle(type) && !indices?.some(i => hasHandle(types[i])))
+					error('unknown NativeHandle borrow origin', stage);
+				return { roots: carrier.roots, type };
+			}
+
+			function bindStage(stage: Node, target: SymbolMap['function'], value: Value, state: State) {
+				const types = semantic.pipeArgumentTypes(value.type, target);
+				const spread = types.length > 1;
+				types.forEach((type, index) => {
+					const param = target.parameters?.[index];
+					if (!param || isCopyType(type)) return;
+					const slot = spread ? { roots: value.roots, type } : value;
+					if (param.ownership === 'own') move(slot, stage, state);
+					if (stage.kind !== 'fn') return;
+					state.moved.delete(param);
+					locals.set(param, param.ownership === 'own'
+						? { roots: [param], type, own: true }
+						: { roots: slot.roots, type });
+				});
+				if (stage.kind !== 'fn') checkSpecialization(target, types);
+			}
+
+			function inlineStage(stage: NodeMap['fn'], value: Value | undefined, state: State, consume: Continuation) {
+				const previous = input, outer = forward, outerContinues = continues;
+				const outputs: Value[] = [];
+				continues = [];
+				forward = (path, carrier, output) => {
+					const result = consume(path, carrier, output);
+					if (result) outputs.push(result);
+					return result;
+				};
+				if (value) bindStage(stage, stage.symbol, value, state);
+				const param = stage.parameters?.[0]?.symbol;
+				input = param?.ownership === 'own' ? locals.get(param) : value;
+				for (const statement of stage.statements ?? []) visit(statement, state);
+				if (continues.length) join(state, [state, ...continues]);
+				continues = outerContinues;
+				forward = outer;
+				input = previous;
+				const first = outputs[0];
+				if (!first) return;
+				if (outputs.every(output => output.fresh)) return first;
+				return { type: first.type, roots: [...new Set(outputs.flatMap(output => output.roots))] };
+			}
+
+			function multiple(source: Node) {
+				if (source.kind === 'loop') return true;
+				const emission = source.kind === 'call' ? callEmissionType(source)
+					: source.kind === 'fn' ? inferFnEmission(source) : pipeStageFn(source)?.emissionType;
+				return !!emission && classifyEmission(emission).cardinality === 'many';
+			}
+
+			function pipeline(node: NodeMap['>>' | '->'], state: State) {
+				function stagesFrom(index: number, state: State, carrier: Node, value?: Value): Value | undefined {
+					const stage = node.children[index];
+					if (!stage || !state.live) return value;
+					if (node.kind === '>>' && multiple(carrier))
+						return repeat(stage, carrier, index, state, value);
+					return advance(stage, carrier, index, state, value);
+				}
+				function advance(stage: Node, carrier: Node, index: number, state: State, value?: Value): Value | undefined {
+					if (stage.kind === 'fn')
+						return inlineStage(stage, value, state, stagesFrom.bind(null, index + 1));
+					const target = pipeStageFn(stage);
+					if (value && target && (target.parameters?.length ?? 0) > 1) {
+						bindStage(stage, target, value, state);
+						return stagesFrom(index + 1, state, stage, spreadResult(stage, target, value));
+					}
+					if (stage.kind === 'call' || target) {
+						const call: NodeMap['call'] = stage.kind === 'call'
+							? threadCall(stage, carrier, index === 1)
+							: { ...stage, kind: 'call', children: [stage, carrier] };
+						const result = invoke(call, state, carrier, value);
+						if (node.kind === '->' && callEmissionType(call)?.elements.length === 0)
+							return stagesFrom(index + 1, state, carrier, value);
+						return stagesFrom(index + 1, state, call, result);
+					}
+					return stagesFrom(index + 1, state, stage, visit(stage, state));
+				}
+				function repeat(stage: Node, source: Node, index: number, state: State, value?: Value) {
+					const entry = fork(state);
+					const outerRoots = new Set<Root>();
+					for (const local of locals.values()) for (const root of local.roots) outerRoots.add(root);
+					const breaks: State[] = [];
+					const outerExits = exits, outerContinues = continues;
+					let result: Value | undefined;
+					for (;;) {
+						const before = state.moved.size;
+						exits = breaks;
+						continues = [];
+						result = advance(stage, source, index, state, value);
+						join(state, [entry, state, ...continues]);
+						for (const root of state.moved) if (!outerRoots.has(root)) state.moved.delete(root);
+						if (state.moved.size === before) break;
+					}
+					if (source.kind !== 'loop') breaks.push(fork(state));
+					join(state, breaks);
+					exits = outerExits;
+					continues = outerContinues;
+					return result;
+				}
+				const source = node.children[0];
+				const outerExits = exits, outerContinues = continues;
+				exits = [];
+				continues = [];
+				const consume = stagesFrom.bind(null, 1);
+				const result = source.kind === 'fn'
+					? inlineStage(source, undefined, state, consume)
+					: node.kind === '>>'
+						? emissions(source, state, consume)
+						: consume(state, source, source.kind === ',' ? undefined : visit(source, state));
+				join(state, [state, ...exits, ...continues]);
+				exits = outerExits;
+				continues = outerContinues;
+				return result;
+			}
+
+			function visit(node: Node, state: State): Value | undefined {
+				if (!state.live) return;
+				switch (node.kind) {
+					case 'done':
+					case 'break':
+						(node.kind === 'break' ? exits : continues)?.push(fork(state));
+						state.live = false;
+						return;
+					case 'fn':
+						if (refsAny(node, new Set(locals.keys()))) error('cannot capture a NativeHandle', node);
+						return;
+					case 'def': {
+						const value = visit(node.value, state);
+						state.moved.delete(node.symbol);
+						if (value) locals.set(node.symbol, value.fresh
+							? { roots: [node.symbol], type: value.type, own: true }
+							: { roots: value.roots, type: value.type });
+						return;
+					}
+					case 'call':
+						return invoke(node, state);
+					case '>>':
+					case '->':
+						return pipeline(node, state);
+					default:
+						return expression(node, state);
+				}
+			}
+
+			function opaque(value?: Value) {
+				return hasHandle(value?.type);
+			}
+
+			function read(roots: Root[] | undefined, state: State, node: Node) {
+				if (roots?.some(root => state.moved.has(root))) error('NativeHandle used after move', node);
+			}
+
+			function expression(node: Node, state: State): Value | undefined {
+				switch (node.kind) {
+					case 'ident': {
+						const value = defaults?.get(node.symbol) ?? locals.get(node.symbol);
+						read(value?.roots, state, node);
+						if (!value && hasHandle(typeOf(node))) error('cannot capture a NativeHandle', node);
+						return value;
+					}
+					case '$':
+						read(input?.roots, state, node);
+						return input && { roots: input.roots, type: input.type };
+					case '.': {
+						const owner = visit(node.children[0], state);
+						if (!owner) return;
+						if (isNativeHandle(owner.type))
+							error('cannot inspect an opaque NativeHandle', node);
+						const type = concrete(resolveMemberType(node, typeOf));
+						if (!isCopyType(type)) return { roots: owner.roots, type };
+						return;
+					}
+					case '?':
+						return branches(node, state);
+					case 'next':
+						return emit(node, state);
+					default:
+						for (const child of childNodes(node))
+							if (child && opaque(visit(child, state)))
+								error('cannot store or inspect an opaque NativeHandle value', child);
+				}
+			}
+
+			function branches(node: NodeMap['?'], state: State, evaluate = visit): Value | undefined {
+				const [condition, yes, no] = node.children;
+				if (opaque(visit(condition, state))) error('cannot inspect an opaque NativeHandle', condition);
+				const left = fork(state), right = fork(state);
+				const a = evaluate(yes, left);
+				const b = no && evaluate(no, right);
+				join(state, [left, right]);
+				if (!a) return b;
+				if (!b) return a;
+				return {
+					roots: [...a.roots, ...b.roots],
+					type: mergeValueTypes(a.type, b.type),
+					own: a.own && b.own,
+					fresh: a.fresh && b.fresh,
+				};
+			}
+
+			function emissions(node: Node, state: State, consume: Continuation): Value | undefined {
+				if (node.kind === '?')
+					return branches(node, state, (arm, path) => emissions(arm, path, consume));
+				if (node.kind === ',') {
+					let output: Value | undefined;
+					for (const item of node.children) {
+						if (!state.live) break;
+						output = emissions(item, state, consume);
+					}
+					return output;
+				}
+				const value = visit(node, state);
+				if (state.live && (value || node.kind === 'loop' || typeOf(node) !== BT.Void))
+					return consume(state, node, value);
+			}
+
+			function emit(node: NodeMap['next'], state: State): undefined {
+				const result = node.children?.[0];
+				if (!result) return;
+				const owner = node.owner.definition;
+				emissions(result, state, (path, item, value) => {
+					if (!value) return forward?.(path, item);
+					if (!opaque(value))
+						return forward?.(path, item, { type: value.type, roots: value.roots });
+					if (owner?.kind !== 'fn' || owner.returnOwnership !== 'own') {
+						error('cannot return a borrowed NativeHandle; explicit own result required', item);
+						return;
+					}
+					move(value, item, path);
+					return forward?.(path, item, { type: value.type, roots: [item], own: true, fresh: true });
+				});
+			}
+			const state: State = { moved: new Set(), live: true };
+			for (const statement of block.statements ?? []) {
+				if (opaque(visit(statement, state)) && block.kind === 'test')
+					error('unused NativeHandle value', statement);
+			}
+		}
+		for (const block of ownershipBlocks)
+			if (!stages.has(block)) body(block);
+		if (root.kind === 'root')
+			for (const node of root.children) {
+				if (node.kind === 'def' && node.value.kind !== 'fn' && hasHandle(resolver(node.value)))
+					error('cannot store a global NativeHandle', node);
+				if (node.kind === 'test') body(node);
+			}
 	}
 
 	function checkMoves(node: {
@@ -1442,11 +1814,20 @@ export function checker({
 		if (tail) checkOwnedReturn(tail, owned, fn);
 	}
 
+	let handles = false;
+	const stages = new Set<Node>();
 	function inferBorrowReturns(): void {
 		const seen = new Set<Node>();
 		const collect = (node: Node): void => {
 			if (seen.has(node)) return;
 			seen.add(node);
+			if (node.kind === '>>')
+				for (const stage of node.children) if (stage.kind === 'fn') stages.add(stage);
+			if (!handles && (node.kind === 'ident' || node.kind === 'typeident' || node.kind === 'parameter')) {
+				const type = node.symbol.type;
+				handles = hasHandle(type) || (type?.kind === 'function' && hasHandle(type.returnType)) ||
+					(node.symbol.kind === 'function' && hasHandle(node.symbol.returnType));
+			}
 			if (node.kind === 'fn' && node.statements) {
 				functionOutputOwnership(node);
 				ownershipBlocks.add(node);
@@ -1523,7 +1904,7 @@ export function checker({
 			return;
 		}
 		const type = resolver(node);
-		if (!isHeapType(type)) return;
+		if (!isHeapType(type) || hasHandle(type)) return;
 		if (node.kind === 'ident' && owned.has(node.symbol)) return;
 		if (['string', 'interp', 'data'].includes(node.kind))
 			return;
@@ -2416,6 +2797,7 @@ export function checker({
 				for (const site of callSites) checkSpecializedCalls(site, semantic);
 			inferBorrowReturns();
 			for (const block of ownershipBlocks) checkMoves(block);
+			if (handles) checkHandleOwnership();
 		},
 		resolver,
 		semantic,

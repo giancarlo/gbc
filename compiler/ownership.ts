@@ -4,7 +4,7 @@ import type { Node, NodeMap } from './node.js';
 import type { ExpressionContext, ThreadResolution } from './preparation.js';
 import type { SpecializationEnvironment } from './specialization.js';
 import { argumentNodes as argListFromCall, composes, dataItems, dispatchArms, itemValue, numericConversion, resolveArgNodes } from './semantic.js';
-import { BaseTypes, BufferSymbol, Flags, StackIntrinsic, isCollection, isHeapType, isIntType } from './symbol-table.js';
+import { BaseTypes, BufferSymbol, Flags, StackIntrinsic, hasHandle, isCollection, isHeapType, isIntType } from './symbol-table.js';
 import type { OwnershipMode, ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
 type EmissionType = Extract<ResolvedType, { family: 'emission' }>;
@@ -93,7 +93,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 				const t = typeOf(p.symbol, context.environment);
 				return t.kind === 'type' && t.family === 'union';
 			});
-			if (hasUnionParam) continue;
+			if (hasUnionParam || params.some(p => hasHandle(typeOf(p.symbol, context.environment)))) continue;
 			if (externalExports && child.symbol.flags & Flags.Export) continue;
 			infos.set(child.symbol, {
 				defSym: child.symbol,

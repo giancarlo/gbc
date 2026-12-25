@@ -224,7 +224,7 @@ export function typeOwnsHeap(t: Type | undefined): boolean {
 	if (t.family === 'buffer') return true;
 	if (t.family === 'data') {
 		return Object.keys(t.members).some(
-			k => k === '__trace' || typeOwnsHeap(t.members[k]?.type),
+			k => isOpaqueSlot(k) || typeOwnsHeap(t.members[k]?.type),
 		);
 	}
 	return false;
@@ -675,6 +675,42 @@ export function ProgramSymbolTable() {
 	});
 }
 
+function opaqueType(name: string, slot: string) {
+	return {
+		name, kind: 'type', flags: 0, family: 'data', size: 4,
+		members: { [slot]: { kind: 'variable', name: slot, flags: 0 } },
+	} as const satisfies ResolvedType;
+}
+
+export function isOpaqueSlot(key: string): boolean {
+	return key === '__trace' || key === '__handle';
+}
+
+export function isNativeHandle(type: Type): boolean {
+	return type.kind === 'type' && type.family === 'data' && !!type.members.__handle;
+}
+
+export function hasHandle(type: Type | undefined, seen?: Set<Type>): boolean {
+	if (type?.kind !== 'type' || seen?.has(type)) return false;
+	if (type.family !== 'data' && type.family !== 'union' && type.family !== 'emission' &&
+		type.family !== 'buffer' && type.family !== 'vector') return false;
+	(seen ??= new Set()).add(type);
+	switch (type.family) {
+		case 'data':
+			return isNativeHandle(type) ||
+				Object.values(type.members).some(member => hasHandle(member.type, seen));
+		case 'union':
+			return type.members.some(member => hasHandle(member, seen));
+		case 'emission':
+			return type.elements.some(member => hasHandle(member, seen)) || hasHandle(type.rest, seen);
+		case 'buffer':
+		case 'vector':
+			return hasHandle(type.elem, seen);
+		default:
+			return false;
+	}
+}
+
 export const BaseTypes = {
 	Int8: { name: 'Int8', kind: 'type', flags: 0, family: 'int', size: 1 },
 	Int16: { name: 'Int16', kind: 'type', flags: 0, family: 'int', size: 2 },
@@ -692,19 +728,8 @@ export const BaseTypes = {
 	Void: { name: 'Void', kind: 'type', flags: 0, family: 'void', size: 0 },
 	Fn: { name: 'Fn', kind: 'type', flags: 0, family: 'fn', size: 4 },
 	Unknown: { name: 'Unknown', kind: 'type', flags: 0, family: 'unknown', size: 0 },
-	// The lazy trace handle — one hidden word (`__trace` is not a
-	// scannable identifier, so user code can never name or collide with it).
-	// `Error = Trace` composes it into every error as a prefix slot.
-	Trace: {
-		name: 'Trace',
-		kind: 'type',
-		flags: 0,
-		family: 'data',
-		size: 4,
-		members: {
-			__trace: { kind: 'variable', name: '__trace', flags: 0 },
-		},
-	},
+	Trace: opaqueType('Trace', '__trace'),
+	NativeHandle: opaqueType('NativeHandle', '__handle'),
 } as const satisfies Record<string, ResolvedType>;
 
 export function TypesSymbolTable() {

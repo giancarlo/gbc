@@ -4,6 +4,8 @@ import { childNodes } from './node.js';
 import type { CompilerAstContext, InfixNode, Node, NodeMap } from './node.js';
 import {
 	BaseTypes as BT,
+	hasHandle,
+	isOpaqueSlot,
 	BufferSymbol,
 	Flags,
 	bufferTypeOf,
@@ -776,7 +778,7 @@ function canAssignEmission(
 
 function canAssign(to: Type, a: Type): boolean {
 	if (to === a) return true;
-	if (a.components?.some(c => canAssign(to, c))) return true;
+	if (a.components?.some(c => !hasHandle(a) && canAssign(to, c))) return true;
 	if (to.kind === 'function' && a.kind === 'function')
 		return canAssignFunction(to, a);
 	if (to.kind !== 'type' || a.kind !== 'type') return false;
@@ -921,6 +923,7 @@ function canAssignCoercion(to: ResolvedType, a: ResolvedType): boolean {
 
 function canAssignData(to: ResolvedType, a: ResolvedType): boolean {
 	if (to.family !== 'data' || a.family !== 'data') return false;
+	if (hasHandle(to) || hasHandle(a)) return false;
 	// A named type is nominal — its identity is the type-symbol instance,
 	// not its structure. The `to === a` test in `canAssign` is that identity
 	// check, so reaching here means the instances already differ; two types that
@@ -1095,19 +1098,29 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		return numericConversion(callee.symbol.type, argument, source)?.resultType;
 	}
 
-	function returnedArguments(target: SymbolMap['function'], args: Node | undefined, resolve: (node: Node) => Type = resolver): Node[] | undefined {
+	function returnedArgumentIndices(target: SymbolMap['function'], count: number, typeAt: (index: number) => Type | undefined) {
 		const origins = target.returnBorrowOrigins;
 		const output = functionElementReturn(target);
 		if (target.returnOwnership !== 'var' && output?.kind === 'type' && output.family !== 'unknown' && !isHeapType(output)) return [];
 		if (!origins && target.returnOwnership === 'own') return;
+		if (origins?.every(index => Number.isInteger(index) && index >= 0 && index < count)) return origins;
+		const indices: number[] = [];
+		for (let index = 0; index < count; index++) {
+			const type = typeAt(index);
+			if (type?.kind !== 'type' || type.family === 'unknown' || isHeapType(type)) indices.push(index);
+		}
+		return indices;
+	}
+
+	function returnedArguments(target: SymbolMap['function'], args: Node | undefined, resolve: (node: Node) => Type = resolver): Node[] | undefined {
 		const params = target.parameters ?? [];
 		const facts = bindCallArguments(params, argumentNodes(args));
 		const bound = params.length ? facts.arguments : argumentNodes(args);
-		const indices = origins?.every(index => Number.isInteger(index) && index >= 0 && index < bound.length)
-			? origins : bound.flatMap((arg, index) => {
-				const type = arg ? resolve(arg) : undefined;
-				return type?.kind !== 'type' || type.family === 'unknown' || isHeapType(type) ? [index] : [];
-			});
+		const indices = returnedArgumentIndices(target, bound.length, index => {
+			const arg = bound[index];
+			return arg && resolve(arg);
+		});
+		if (!indices) return;
 		const expand = (index: number, seen = new Set<number>()): Node[] => {
 			const value = bound[index];
 			if (!value || seen.has(index)) return [];
@@ -1755,7 +1768,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 			let key: string | undefined;
 			if (right.kind === 'number') key = keys[Number(right.value)];
 			else if (right.kind === 'ident') key = right.symbol.name;
-			const m = key !== undefined ? lt.members[key] : undefined;
+			const m = key !== undefined && !isOpaqueSlot(key) ? lt.members[key] : undefined;
 			if (m?.kind === 'variable' && m.type) return m.type;
 		}
 		return BT.Unknown;
@@ -2106,6 +2119,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		scalarCtorType,
 		bufferCtorType,
 		numericValueType,
+		returnedArgumentIndices,
 		returnedArguments,
 		borrowOrigins,
 		borrowBindingOrigins,
