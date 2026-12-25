@@ -7005,10 +7005,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const ownedIn = ownership.ownedParameters(calleeSym, environment);
 		const takesOwnership = (i: number) => params[i]?.ownership === 'own' || ownedIn?.[i];
 		const ret = abiReturnType(calleeSym);
-		const scalarCall = emitCall && !(calleeSym.flags & Flags.External) &&
-			ret?.kind === 'type' && ret.family !== 'void' && scalarOrVoidReturn(ret);
+		const scalarOrVoidCall = emitCall && !(calleeSym.flags & Flags.External) &&
+			scalarOrVoidReturn(ret);
 		const argumentDrops = (i: number) => {
-			if (!scalarCall) return;
+			if (!scalarOrVoidCall) return;
 			const type = params[i]?.type;
 			if (!type || takesOwnership(i)) return;
 			if (isStringType(type) || (type.kind === 'type' && type.family === 'buffer')) return drops;
