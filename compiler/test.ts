@@ -476,13 +476,18 @@ main { check(Buffer<Int32>(4)) }`);
 	next b
 };`;
 	['length', 'capacity'].forEach(query => {
-		for (const value of ['make(i)', field('make(i)')]) {
+		for (const value of [
+			'make(i)',
+			field('make(i)'),
+			'i % 2 == 0 ? b : make(i)',
+			'i % 2 == 0 ? make(i) : b',
+		]) {
 			s.test(`${query} releases owned buffer elements: ${value}`, (a: TestApi) => {
 				const result = Program().compile(`${makeStrings}
-spin = (i: Int32, total: Int32): Int32 {
-	i >= 100000 ? total : spin(i + 1, total + ${query}(${value}))
+spin = (i: Int32, total: Int32, b: Buffer<String>): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + ${query}(${value}), b)
 };
-main { spin(0, 0) >> out }`);
+main { spin(0, 0, make(1)) >> out }`);
 				a.equalValues(result.errors, []);
 				a.assert(result.bytes);
 				a.ok(WebAssembly.validate(result.bytes));
@@ -493,6 +498,23 @@ main { spin(0, 0) >> out }`);
 				a.ok(runtime.pages <= 3);
 			});
 		}
+		s.test(`${query} evaluates a mixed buffer choice once and preserves the borrow`, (a: TestApi) => {
+			const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
+check = (b: Buffer<Int32>, i: Int32) {
+	${query}(mark(i) == 0 ? b : Buffer<Int32>(mark(5))) >> out;
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['0', '4', '7', '1', '5', '5', '7']);
+		});
 	});
 
 	s.test('length and capacity preserve borrowed buffer elements', (a: TestApi) => {

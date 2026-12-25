@@ -2783,21 +2783,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function emitCollectionHeader(args: Node, offset: number, fn: FuncBuilder): Type {
-		const value = literalFieldValue(args);
-		const type = compileExpr(value, fn);
-		const scratch = ownableExpr(value, fn) ? allocLocal(fn, I32) : undefined;
-		if (scratch !== undefined) {
-			fn.body.push(OP_LOCAL_TEE);
-			uleb128(scratch, fn.body);
-		}
+		const drops: ComparisonDrops = [];
+		compileComparisonValue(args, fn, drops);
 		fn.body.push(OP_I32_LOAD);
 		uleb128(2, fn.body);
 		uleb128(offset, fn.body);
-		if (scratch !== undefined) {
-			emitDataMemberFrees(() => emitLoadLocal(scratch, fn), type, fn);
-			emitLoadLocal(scratch, fn);
-			emitFixedCall(fn, freeBuilderIdx);
-		}
+		for (const drop of drops) drop();
 		return BaseTypes.Int32;
 	}
 
