@@ -196,12 +196,15 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
 	}
 });
 
-const borrowingRecordResults = (labeled: boolean) => spec(
-	`Borrowing calls returning owned ${labeled ? 'String-field' : 'scalar'} records`, s => {
-	const label = labeled ? ", label = 'ok'" : '';
-	const readLabel = labeled ? 'r.label >> out;' : '';
-	const labels = labeled ? ['ok'] : [];
-	const size = `type Size = [ n: Int32${labeled ? ', label: String' : ''} ];`;
+const borrowingRecordResults = (
+	field: string, value = '', access = '', expectedLabel = '', nestedSum?: string,
+) => spec(
+	`Borrowing calls returning owned ${field ? field + '-field' : 'scalar'} records`, s => {
+	const label = field ? `, label = ${value}` : '';
+	const readLabel = field ? `${access} >> out;` : '';
+	const labels = field ? [expectedLabel] : [];
+	const size = `type Point = [ x: Int32 ];
+type Size = [ n: Int32${field ? `, label: ${field}` : ''} ];`;
 	function check(a: TestApi, src: string, expected: string[]) {
 		const result = Program().compile(src);
 		a.equalValues(result.errors, []);
@@ -219,8 +222,8 @@ const borrowingRecordResults = (labeled: boolean) => spec(
 		['String', "'v${i}'", 'length(x)', '200000', '588890', '394445'],
 		['Point', '[ x = 5 ]', 'x.x', '500000', '500000', '500000'],
 	] as const) {
+		if (nestedSum && type !== 'Buffer<Int32>') continue;
 		const wrap = `${size}
-type Point = [ x: Int32 ];
 wrap = (x: ${type}): own Size { [ n = ${measure}${label} ] };`;
 		for (const [arg, expected] of [
 			['b', borrowed],
@@ -231,11 +234,11 @@ wrap = (x: ${type}): own Size { [ n = ${measure}${label} ] };`;
 			s.test(`owned record call bounds ${type} memory: ${arg}`, (a: TestApi) => {
 				check(a, `${wrap}
 make = (i: Int32): own ${type} { ${make} };
-read = (r: Size): Int32 { r.n };
+read = (r: Size): Int32 { r.n${nestedSum ? ` + ${access}` : ''} };
 spin = (i: Int32, total: Int32, b: ${type}): Int32 {
 	i >= 100000 ? total : spin(i + 1, total + read(wrap(${arg})), b)
 };
-main { spin(0, 0, make(1)) >> out }`, [expected]);
+main { spin(0, 0, make(1)) >> out }`, [nestedSum ?? expected]);
 			});
 		}
 
@@ -858,8 +861,10 @@ main { check(Buffer<Int32>(4)) }`);
 
 	s.addSpec(borrowingCalls);
 	s.addSpec(borrowingBufferResults);
-	s.addSpec(borrowingRecordResults(false));
-	s.addSpec(borrowingRecordResults(true));
+	s.addSpec(borrowingRecordResults(''));
+	s.addSpec(borrowingRecordResults('String', "'ok'", 'r.label', 'ok'));
+	s.addSpec(borrowingRecordResults('Point', '[ x = 7 ]', 'r.label.x', '7', '26300000'));
+	s.addSpec(borrowingRecordResults('Buffer<Int32>', 'Buffer<Int32>(1)', 'capacity(r.label)', '1', '25700000'));
 
 	['s : make(i)', 'make(i) : s'].forEach(choice => {
 		s.test(`interpolation releases the owned String branch: ${choice}`, (a: TestApi) => {
