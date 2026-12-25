@@ -209,6 +209,36 @@ main { owner = length('x') > 0 ? 'left\${1}' : 'right\${2}'; alias = id(owner); 
 		}
 	});
 
+	for (const comparison of ["'v${i}' == 'v${i}'", "'v${i}' != 'z'", "'z' != 'v${i}'"]) {
+		s.test(`String comparison reclaims temporaries: ${comparison}`, (a: TestApi) => {
+			const result = Program().compile(`spin = (i: Int32, total: Int32): Int32 { i >= 100000 ? total : spin(i + 1, total + ((${comparison}) ? 1 : 0)) };
+main { spin(0, 0) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['100000']);
+			a.ok(runtime.pages <= 3);
+		});
+	}
+
+	s.test('String comparisons preserve false results and borrowed operands', (a: TestApi) => {
+		const result = Program().compile(`check = (value: String, i: Int32) {
+	(value == 'z\${i}' ? 1 : 0) >> out;
+	('v\${i}' != value ? 1 : 0) >> out;
+	'x\${i}' >> out;
+	value >> out
+};
+main { i = 42; check('v\${i}', i) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['0', '0', 'x42', 'v42']);
+	});
+
 	s.test('nested borrowed-call temporaries are released after consumption', (a: TestApi) => {
 		const source = `pick = (a: String, b: String, k: Int32): String { k > 0 ? a : b };
 step = (n: Int32): Int32 { length(pick('left\${n}', 'right\${n}', 0)) };

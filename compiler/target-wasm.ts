@@ -2672,6 +2672,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return intCompareOp(kind, unsigned);
 	}
 
+	function saveStringTemporary(node: Node, fn: FuncBuilder): number | undefined {
+		if (!ownableExpr(node, fn)) return;
+		const local = allocLocal(fn, I32);
+		fn.body.push(OP_LOCAL_TEE);
+		uleb128(local, fn.body);
+		return local;
+	}
+
 	function compileCompare(
 		kind: CompareKind,
 		lhs: Node,
@@ -2687,16 +2695,20 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const actualLt = compileExpr(lhs, fn);
 		if (floatType) coerceToFloat(actualLt, fn, floatType);
 		else if (useWide) coerceToInt64(actualLt, fn);
+		const stringEquality = (kind === '==' || kind === '!=') && isStringType(actualLt);
+		const left = stringEquality ? saveStringTemporary(lhs, fn) : undefined;
 		const actualRt = compileExpr(rhs, fn);
 		if (floatType) coerceToFloat(actualRt, fn, floatType);
 		else if (useWide) coerceToInt64(actualRt, fn);
 
-		if (
-			(kind === '==' || kind === '!=') &&
-			isStringType(actualLt) &&
-			isStringType(actualRt)
-		) {
+		if (stringEquality && isStringType(actualRt)) {
+			const right = saveStringTemporary(rhs, fn);
 			emitFixedCall(fn, streqBuilderIdx);
+			for (const local of [left, right]) {
+				if (local === undefined) continue;
+				emitLoadLocal(local, fn);
+				emitFixedCall(fn, freeBuilderIdx);
+			}
 			if (kind === '!=') fn.body.push(OP_I32_EQZ);
 			return BaseTypes.Bool;
 		}
