@@ -366,6 +366,9 @@ main { spin(0, 0) >> out }`);
 check = (b: Buffer<Int32>) {
 	capacity([x = Buffer<Int32>(size(5)), y = 1].x) >> out;
 	capacity(b) >> out;
+	capacity(${field('b')}) >> out;
+	capacity(${field(field('b'))}) >> out;
+	capacity([outer = [x = b, y = 1], z = 2].outer.x) >> out;
 	other = Buffer<Int32>(4);
 	set(other, 0, 9);
 	get(b, 0) >> out
@@ -377,7 +380,17 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b) }`);
 		const output: string[] = [];
 		const runtime = runWasm(result.bytes, text => output.push(text));
 		a.equal(runtime.exitCode, 0);
-		a.equalValues(output, ['5', '5', '4', '7']);
+		a.equalValues(output, ['5', '5', '4', '4', '4', '4', '7']);
+	});
+
+	s.test('capacity rejects a non-buffer sibling of a borrowed buffer', (a: TestApi) => {
+		const result = Program().compile(`check = (b: Buffer<Int32>) {
+	capacity([x = b, y = 1].y) >> out
+};
+main { check(Buffer<Int32>(4)) }`);
+		a.assert(result.errors.some(error => error.message.includes(
+			'Argument of type "Int32" is not assignable to parameter of type "Buffer<T>"',
+		)));
 	});
 
 	const makeStrings = `make = (i: Int32): own Buffer<String> {

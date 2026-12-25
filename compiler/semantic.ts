@@ -683,6 +683,10 @@ function isConstCondition(node: Node): boolean {
 function hasUnresolvedType(type: Type): boolean {
 	if (type.kind !== 'type') return false;
 	if (type.family === 'unknown') return true;
+	if (type.family === 'data' && type.name === '__data')
+		return Object.values(type.members).some(
+			member => member.kind === 'variable' && (!member.type || hasUnresolvedType(member.type)),
+		);
 	if (type.family === 'union') return type.members.some(hasUnresolvedType);
 	if (type.family === 'emission') {
 		return (
@@ -1688,7 +1692,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 	function resolvePropdefType(node: NodeMap['propdef']): Type {
 		if (node.symbol.type) return node.symbol.type;
 		const t = node.value ? resolver(node.value) : BT.Unknown;
-		if (!readOnly && (t.kind === 'function' || t.family !== 'unknown')) node.symbol.type = t;
+		if (!readOnly && !hasUnresolvedType(t)) node.symbol.type = t;
 		return t;
 	}
 
