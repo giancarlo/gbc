@@ -500,6 +500,8 @@ export function checker({
 				if (child) visit(child, isThreadStage(node, child));
 			if (!stage) checkSpecializedCalls(node, resolve);
 			switch (node.kind) {
+				case '?':
+					return requireBoolCond(node.children[0], resolve);
 				case '!':
 				case '&&':
 				case '||':
@@ -1947,7 +1949,7 @@ export function checker({
 		}
 	}
 
-	function requireBoolCond(cond: Node) {
+	function requireBoolCond(cond: Node, resolve = resolver) {
 		if (isConstCondition(cond)) {
 			error(
 				'`?:` condition is a compile-time constant; one branch is dead code',
@@ -1955,7 +1957,7 @@ export function checker({
 			);
 			return;
 		}
-		const ct = resolver(cond);
+		const ct = resolve(cond);
 		if (ct.kind === 'type' && ct.family !== 'bool' && ct.family !== 'unknown')
 			error('`?:` condition must be `Bool`', cond);
 	}

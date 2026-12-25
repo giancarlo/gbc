@@ -1206,6 +1206,12 @@ main {
 				a.equal(result.bytes, undefined);
 				a.equal(result.ir, undefined);
 			}
+			const ternary = 'x ? 1 : 2';
+			for (const call of ['f(Int64(1))', 'f(1)'])
+				for (const calls of [call, `f(true); ${call}`, `${call}; f(true)`])
+					reject(generic(ternary, calls), 'x', '`?:` condition must be `Bool`');
+			reject(generic('true ? 1 : 2', 'f(1)'), 'true', '`?:` condition is a compile-time constant; one branch is dead code');
+			a.equalValues(program.compile(`export ${generic(ternary, '')}`, { target }).errors, []);
 			const negation = 'Operator "!" requires a Bool operand';
 			for (const calls of ['f(Int64(1))', 'f(true); f(Int64(1))', 'f(Int64(1)); f(true)'])
 				reject(generic('!x', calls), 'x', negation);
@@ -1245,6 +1251,8 @@ main {
 			reject(generic('x % x', 'f(Vector<Float32>(1))'), 'x', 'Operator "%" cannot be applied to types "Vector<Float32>" and "Vector<Float32>".');
 			a.equalValues(program.compile(`export ${generic('x % 1', '')}`, { target }).errors, []);
 			for (const [source, expected] of [
+				[generic(ternary, 'f(true)'), '1'],
+				[generic(ternary, 'f(false)'), '2'],
 				[generic('x % 2', 'f(3)'), '1'],
 				[generic('x < 1', 'f(2)'), 'false'],
 				[generic('x <= 1', 'f(2)'), 'false'],
