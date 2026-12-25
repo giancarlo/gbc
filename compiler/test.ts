@@ -425,6 +425,18 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`, ['0', '4
 });
 
 const borrowingUnionInputs = spec('Borrowing union arguments', s => {
+	for (const arg of ['n == 0 ? b : n', 'n != 0 ? n : b', 'n < 0 ? b : (n == 0 ? b : n)', '1 == 0 ? n : (n == 0 ? b : n)']) {
+		s.test(`inline union argument ${arg} preserves borrowed strings`, (a: TestApi) => {
+			checkBorrowedCall(a, `spin = (b: Int32 | String, i: Int32): Int32 {
+	i == 0 ? (b >> Int32 { $ } | String { length($) }) : spin(b, i - 1)
+};
+check = (b: String, n: Int32) {
+	spin(${arg}, 10) >> out;
+	b >> out
+};
+main { spin('abc', 10) >> out; check('v42', 0); check('v42', 7) }`, ['3', '3', 'v42', '7', 'v42']);
+		});
+	}
 	s.test('self-tail calls forward borrowed String and tagged union inputs', (a: TestApi) => {
 		checkBorrowedCall(a, `spin = (b: Int32 | String, i: Int32): Int32 {
 	i == 0 ? (b >> Int32 { $ } | String { length($) }) : spin(b, i - 1)

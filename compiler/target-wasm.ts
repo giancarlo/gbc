@@ -2092,9 +2092,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function ternaryType(yes: Node, no: Node, fn: FuncBuilder) {
-		if (isBottom(yes)) return inferType(no, fn);
-		if (isBottom(no)) return inferType(yes, fn);
-		return unionOfTypes(inferType(yes, fn), inferType(no, fn));
+		if (isBottom(yes)) return comparisonValueType(no, fn);
+		if (isBottom(no)) return comparisonValueType(yes, fn);
+		return unionOfTypes(comparisonValueType(yes, fn), comparisonValueType(no, fn));
 	}
 
 	function compileTernaryBranch(branch: Node, fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops): Type {
@@ -4857,12 +4857,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitFieldStore(ft, off, fn);
 	}
 
-	function comparisonFieldType(node: Node, fn: FuncBuilder): Type {
+	function comparisonValueType(node: Node, fn: FuncBuilder): Type {
 		node = literalFieldValue(node);
 		if (node.kind !== '?' || !node.children[2]) return inferType(node, fn);
 		const [condition, yes, no] = node.children;
 		const known = constEvalBool(condition, fn);
-		if (known !== undefined) return comparisonFieldType(known ? yes : no, fn);
+		if (known !== undefined) return comparisonValueType(known ? yes : no, fn);
 		return ternaryType(yes, no, fn);
 	}
 
@@ -4882,7 +4882,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (items.length === 1 && !hasLabels && first && !nominal) {
 			return compileComparisonValue(itemValue(first), fn, comparison);
 		}
-		const fieldType = comparison ? comparisonFieldType : inferType;
+		const fieldType = comparison ? comparisonValueType : inferType;
 		const itemTypes = items.map(it => fieldType(itemValue(it), fn));
 		const slotSize = slotSizeOf(nominal, itemTypes);
 		const nomLayout = nominal
@@ -7291,13 +7291,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		});
 	}
 
-	/**
-	 * Walk the arg list (single arg or comma-separated) and resolve each
-	 * arg's static type via `inferType`. Used by `compileCall` to compute
-	 * the signature key for monomorphization.
-	 */
 	function collectArgTypes(args: Node | undefined, fn: FuncBuilder, target: SymbolMap['function']): Type[] {
-		return preparation.semantic.callArgumentTypes(target, args, node => inferType(node, fn));
+		return preparation.semantic.callArgumentTypes(target, args, node => comparisonValueType(node, fn));
 	}
 
 	// A direct call whose result types match this fn's is emitted as a tail
