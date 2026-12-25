@@ -312,6 +312,7 @@ main { owner = length('x') > 0 ? 'left\${1}' : 'right\${2}'; alias = id(owner); 
 		const result = Program().compile(`type Item = [text: String];
 inspect = (item: Item) {
 	(item == item ? 1 : 0) >> out;
+	([x = item, y = 1].x == item ? 1 : 0) >> out;
 	(item != [text = 'v\${2}'] ? 1 : 0) >> out;
 	([text = 'v\${3}'] != item ? 1 : 0) >> out;
 	other = [text = 'v\${4}'];
@@ -325,7 +326,7 @@ main { item: Item = [text = 'v\${1}']; inspect(item) }`);
 		const output: string[] = [];
 		const runtime = runWasm(result.bytes, text => output.push(text));
 		a.equal(runtime.exitCode, 0);
-		a.equalValues(output, ['1', '1', '1', 'v4', 'v1']);
+		a.equalValues(output, ['1', '1', '1', '1', 'v4', 'v1']);
 	});
 
 	const field = (value: string) => `[x = ${value}, y = 1].x`;
@@ -414,7 +415,7 @@ main { check(make(1)) }`);
 		]);
 
 	for (const op of ['==', '!=']) {
-		for (const [member, prelude] of [
+		const records = [
 			['i', ''],
 			["'v${i}'", ''],
 			["text = 'v${i}'", ''],
@@ -428,10 +429,11 @@ items = (n: Int32): own Buffer<Item> {
 	next b
 };`],
 			['wide(i)', "wide = (n: Int32): own String | Int64 { n % 2 == 0 ? 'v${n}' : Int64(n) };"],
-		]) {
-			const comparison = `[${member}, 1] ${op} [${member}, 2]`;
+		].map(([member, prelude]) => [`[${member}, 1]`, `[${member}, 2]`, prelude]);
+		for (const [left, right, prelude] of [...records, ...fieldPairs('[i, 1]', '[i, 2]')]) {
+			const comparison = `${left} ${op} ${right}`;
 			s.test(`Record comparison reclaims temporaries: ${comparison}`, (a: TestApi) => {
-				const result = Program().compile(`${prelude}
+				const result = Program().compile(`${prelude ?? ''}
 spin = (i: Int32, total: Int32): Int32 {
 	i >= 100000 ? total : spin(i + 1, total + ((${comparison}) ? 1 : 0))
 };

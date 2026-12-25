@@ -2677,9 +2677,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function saveComparisonTemporary(node: Node, type: Type, fn: FuncBuilder) {
 		if (!isHeapType(type)) return;
-		if (isStringType(type) || (type.kind === 'type' && type.family === 'buffer'))
-			node = literalFieldValue(node);
-		if (!ownableExpr(node, fn)) return;
+		if (!ownableExpr(literalFieldValue(node), fn)) return;
 		const local = allocLocal(fn, I32);
 		fn.body.push(OP_LOCAL_TEE);
 		uleb128(local, fn.body);
