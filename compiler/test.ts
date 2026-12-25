@@ -1671,6 +1671,18 @@ main { identity(7) -> add() >> out }`);
 		a.equalValues(output, ['8']);
 		a.equalValues(unchanged(), []);
 	});
+	for (const signature of ['(x: Int64)', '<T>(x: T)'])
+		s.test(`inline pipeline from Int64 to Bool via ${signature}`, (a: TestApi) => {
+			const result = Program().compile(
+				`f = ${signature} { x >> { true } >> Bool { !$ } >> out }; main { f(Int64(1)) }`,
+			);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['false']);
+		});
 	s.test('prepared inputs support target alternation and independent interleaved emission', (a: TestApi) => {
 		const program = Program();
 		const independent = Program();

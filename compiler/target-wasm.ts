@@ -6023,7 +6023,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): void {
 		const p = params[0];
 		if (!p) {
-			const localIdx = allocLocal(fn, I32);
+			const localIdx = allocLocal(fn, gbcToWasm(inputType));
 			fn.body.push(OP_LOCAL_SET);
 			uleb128(localIdx, fn.body);
 			fn.dollarLocal = localIdx;
