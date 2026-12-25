@@ -1133,6 +1133,68 @@ main {
 			} else a.assert(result.ir);
 		}
 	});
+	s.test('generic operators check each concrete specialization', (a: TestApi) => {
+		const program = Program();
+		const generic = (expr: string, calls: string) =>
+			`f = <T>(x: T) { (${expr}) >> out }; main { ${calls} }`;
+		const nested = (arg: string) =>
+			`f = <T>(x: T) { !x >> out }; g = <U>(y: U) { f(y) }; main { g(${arg}) }`;
+		const thread = (bool: boolean) =>
+			`convert = <T>(x: T): ${bool ? 'Bool { true }' : 'Int64 { Int64(1) }'};
+			negate = <U>(x: U): Bool { !x };
+			wrap = <V>(x: V): Bool { x -> convert() -> negate() };
+			main { wrap(${bool ? 'Int64(1)' : 'true'}) >> out }`;
+		const pipeline = (value: string, body: string) =>
+			`identity = <T>(x: T): T { x }; f = <U>(x: U): ${body}; main { ${value} >> identity >> f >> out }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			function reject(source: string, at: string, message: string) {
+				const result = program.compile(source, { target });
+				a.equal(result.errors.length, 1);
+				const error = result.errors[0];
+				a.equal(error?.message, message);
+				a.equal(error?.position.source, source);
+				a.equal(error?.position.start, source.indexOf(at, source.indexOf('{')));
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			}
+			const negation = 'Operator "!" requires a Bool operand';
+			for (const calls of ['f(Int64(1))', 'f(true); f(Int64(1))', 'f(Int64(1)); f(true)'])
+				reject(generic('!x', calls), 'x', negation);
+			reject(nested('Int64(1)'), 'x', negation);
+			for (const op of ['|', '&', '+'])
+				reject(generic(`!(x ${op} Int64(1))`, 'f(Int64(2))'), 'x', negation);
+			reject('f = <T>(x: T): Bool { !x }; main { String(f(Int64(1))) >> out }', 'x', negation);
+			reject(thread(false), 'x };', negation);
+			reject('f = <T>(x: T) { x >> { !$ } >> out }; main { f(Int64(1)) }', '$', negation);
+			reject(pipeline('Int64(1)', 'Bool { !x }'), 'x }; main', negation);
+			reject(generic('!x', 'Int64(1) >> f'), 'x', negation);
+			reject('f = <T>(x: T) { f(x); !x >> out }; main { f(Int64(1)) }', 'x >>', negation);
+			for (const op of ['&&', '||'])
+				reject(generic(`true ${op} x`, 'f(1)'), 'x', `Operator "${op}" requires a Bool operand`);
+			for (const op of ['==', '!=']) {
+				const expr = `x ${op} 'hi'`;
+				reject(generic(expr, 'f(1.5)'), expr, `Operator "${op}" cannot be applied to types "Float64" and "String".`);
+				reject(generic(`x ${op} true`, 'f(1)'), 'x', '`==`/`!=` cannot compare `Bool` with a non-`Bool` type');
+			}
+			for (const op of ['&', '|', '^', '<:', ':>'])
+				reject(generic(`x ${op} 1`, 'f(1.5)'), 'x', `Operator "${op}" requires integer operands`);
+			for (const source of [
+				`export ${generic('!x', '')}`, generic('!x', 'f(true)'), nested('true'),
+				thread(true),
+				'f = <T>(x: T) { x >> Bool { $ == true } >> out }; main { f(true) }',
+				'f = <T>(x: T) { x >> out; true >> Bool { $ == true } >> out }; main { f(1) }',
+				...(target === 'wasm' ? [] : [pipeline('true', 'Bool { !x }'), pipeline('2', 'Int32 { x & 1 }')]),
+				generic('x == true', 'f(true)'), generic('x & 1', 'f(2)'), generic('x | 1', 'f(2)'),
+			]) {
+				const result = program.compile(source, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					a.ok(WebAssembly.validate(result.bytes));
+				} else a.assert(result.ir);
+			}
+		}
+	});
 	s.test('integer literals respect the Int64 minimum and Uint64 maximum', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {

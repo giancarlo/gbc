@@ -1,5 +1,6 @@
 import { CompilerError, type Position, text } from '@cxl/gbc.sdk';
 
+import { createSpecializationKey } from './specialization.js';
 import { childNodes } from './node.js';
 import type { InfixNode, Node, NodeMap } from './node.js';
 import {
@@ -93,9 +94,9 @@ export function checker({
 		errors.push({ message, position });
 	}
 
-	function checkLogicalOperands(node: NodeMap['!' | '&&' | '||']) {
+	function checkLogicalOperands(node: NodeMap['!' | '&&' | '||'], resolve = resolver) {
 		for (const operand of node.children) {
-			const type = resolver(operand);
+			const type = resolve(operand);
 			if (isInvalidType(type)) continue;
 			if (
 				type.kind !== 'type' ||
@@ -105,19 +106,15 @@ export function checker({
 		}
 	}
 
-	function equalityType(node: Node) {
-		const t = resolver(node);
+	function equalityType(t: Type) {
 		return t.kind === 'type' && t.family === 'literal' && typeof t.value === 'string'
 			? BT.String
 			: t;
 	}
 
-	function checkEquality(node: NodeMap['==' | '!=']) {
-		const [left, right] = node.children;
-		check(left);
-		check(right);
-		const lt = equalityType(left);
-		const rt = equalityType(right);
+	function checkEquality(node: NodeMap['==' | '!='], resolve = resolver) {
+		const lt = equalityType(resolve(node.children[0]));
+		const rt = equalityType(resolve(node.children[1]));
 		const lf = lt.kind === 'type' ? lt.family : undefined;
 		const rf = rt.kind === 'type' ? rt.family : undefined;
 		if (lf === 'void' || rf === 'void')
@@ -125,6 +122,7 @@ export function checker({
 				`void is not comparable; use length(x) == 0 to test for the empty terminal`,
 				node,
 			);
+		if (isTypeParam(lt) || isTypeParam(rt)) return;
 		if ((lf === 'bool') !== (rf === 'bool'))
 			error(
 				'`==`/`!=` cannot compare `Bool` with a non-`Bool` type',
@@ -180,14 +178,16 @@ export function checker({
 			);
 	}
 
-	function bitwiseOperator(node: InfixNode) {
-		const left = node.children[0];
-		const right = node.children[1];
-		check(left);
-		check(right);
-		const lt = resolver(left);
-		const rt = resolver(right);
+	function bitwiseOperator(node: InfixNode, resolve = resolver) {
+		const [left, right] = node.children;
+		const lt = resolve(left);
+		const rt = resolve(right);
 		if (isTypeParam(lt) || isTypeParam(rt)) return;
+		if (node.kind === '|' && !(isNumericType(lt) && isNumericType(rt))) {
+			if (!dispatchArms(node) && (isIntType(lt) || isIntType(rt)))
+				error('Operator "|" requires integer operands', node);
+			return;
+		}
 		const bad = (t: Type) =>
 			t.kind === 'type' && t.family !== 'unknown' && !isIntType(t);
 		if (bad(lt) || bad(rt))
@@ -471,10 +471,96 @@ export function checker({
 	}
 
 	type CheckedCall = {
-		fn: SymbolMap['function'];
 		chosen: SymbolMap['function'];
 		argTypes: Type[];
 	};
+
+	const specializationKey = createSpecializationKey();
+	const checkedSpecializations = new Set<string>();
+	function isThreadStage(parent: Node, child: Node) {
+		return parent.kind === '->' && parent.children[0] !== child;
+	}
+
+	function specialize(fn: SymbolMap['function'], args: Type[]) {
+		const template = fn.definition;
+		if (template?.kind !== 'fn' || !template.typeParameters?.length || args.some(isTypeParam)) return;
+		const functions = new Map<Symbol, SymbolMap['function']>();
+		fn.parameters?.forEach((parameter, index) => {
+			const arg = args[index];
+			if (arg?.kind === 'function') functions.set(parameter, arg);
+		});
+		const id = specializationKey(template, args, functions);
+		if (checkedSpecializations.has(id)) return;
+		checkedSpecializations.add(id);
+		const bindings = callTypeBindings(fn, args);
+		const { resolver: resolve, setNodeType: setConcreteType } = createSemanticContext(true, bindings);
+
+		function visit(node: Node, stage = false) {
+			if (node.kind === '$')
+				return setConcreteType(node, reduceType(resolver(node), bindings));
+			if (node.kind === 'fn' && node.typeParameters?.length) return;
+			for (const child of childNodes(node))
+				if (child) visit(child, isThreadStage(node, child));
+			if (!stage) checkSpecializedCalls(node, resolve);
+			switch (node.kind) {
+				case '!':
+				case '&&':
+				case '||':
+					return checkLogicalOperands(node, resolve);
+				case '==':
+				case '!=':
+					return checkEquality(node, resolve);
+				case '|':
+				case '&':
+				case '^':
+				case '<:':
+				case ':>':
+					return bitwiseOperator(node, resolve);
+				default:
+					return;
+			}
+		}
+		for (const statement of template.statements ?? []) visit(statement);
+	}
+
+	function genericFunction(fn: Type | undefined) {
+		return fn?.kind === 'function' && fn.definition?.kind === 'fn' && !!fn.definition.typeParameters?.length;
+	}
+
+	function genericStage(stage: Node | undefined) {
+		if (stage?.kind !== 'call') return false;
+		const fn = resolveType(stage.children[0]);
+		return genericFunction(fn) || (fn?.kind === 'function' && fn.overloads?.some(genericFunction));
+	}
+
+	function specializeCall(node: NodeMap['call'], resolve: typeof resolver, thread = false) {
+		const [callee, actual] = node.children;
+		const fn = resolveType(callee);
+		if (fn?.kind !== 'function') return;
+		const chosen = selectCallFunction(fn, actual, resolve);
+		if (!chosen || (!thread && !genericFunction(chosen))) return;
+		const argTypes = callArgumentTypes(chosen, actual, resolve);
+		specialize(chosen, argTypes);
+		return { chosen, argTypes };
+	}
+
+	function checkSpecializedCalls(node: Node, resolve: typeof resolver) {
+		if (node.kind === 'call') {
+			specializeCall(node, resolve);
+		} else if (node.kind === '->') {
+			if (node.children.some(genericStage)) checkThread(node, resolve);
+		} else if (node.kind === '>>') {
+			const [source, ...stages] = node.children;
+			if (!source) return;
+			let input = resolve(source);
+			for (const stage of stages) {
+				const chosen = pipeStageFn(stage);
+				if (chosen?.definition?.kind === 'fn' && chosen.definition.typeParameters?.length)
+					specialize(chosen, semantic.pipeArgumentTypes(input, chosen));
+				input = stageEmitType(stage, input);
+			}
+		}
+	}
 
 	function checkArgumentCalls(node: Node): void {
 		if (node.kind === 'call' && node.children[0].kind !== 'typeident') {
@@ -531,14 +617,14 @@ export function checker({
 		checkTypeArgConstraints(chosen, argTypes, node);
 		checkCallArgs(chosen, argTypes, node, bound.arguments);
 		checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount);
-		return { fn, chosen, argTypes };
+		return { chosen, argTypes };
 	}
 
-	function checkThread(node: NodeMap['->']): void {
+	function checkThread(node: NodeMap['->'], resolve?: typeof resolver): void {
 		let carrier: Node = node.children[0];
-		check(carrier);
+		if (!resolve) check(carrier);
 		let carrierType: Type | undefined =
-			carrier.kind === ',' ? undefined : resolver(carrier);
+			carrier.kind === ',' ? undefined : (resolve ?? resolver)(carrier);
 		for (let i = 1; i < node.children.length; i++) {
 			const stage = node.children[i];
 			if (!stage || stage.kind !== 'call') continue;
@@ -546,7 +632,9 @@ export function checker({
 			const call = threadCall(stage, carrier, spreadCarrier);
 			const threadArgCount =
 				spreadCarrier && carrier.kind === ',' ? carrier.children.length : 1;
-			const resolved = checkCall(call, threadArgCount);
+			const resolved = resolve
+				? specializeCall(call, arg => arg === carrier && carrierType ? carrierType : resolve(arg), true)
+				: checkCall(call, threadArgCount);
 			if (!resolved) continue;
 			const emission = specializedCallEmission(
 				resolved.chosen,
@@ -577,7 +665,7 @@ export function checker({
 					? fallbackResultType(output, carrierType)
 					: output;
 			carrier = call;
-			setNodeType(carrier, carrierType);
+			if (!resolve) setNodeType(carrier, carrierType);
 		}
 	}
 
@@ -1965,10 +2053,12 @@ export function checker({
 			case '*':
 			case '%':
 				return numberBinaryOperator(node);
+			case '|':
 			case '&':
 			case '^':
 			case '<:':
 			case ':>':
+				checkEach(node.children);
 				return bitwiseOperator(node);
 			case '!':
 			case '&&':
@@ -1976,6 +2066,7 @@ export function checker({
 				return checkEach(node.children);
 			case '==':
 			case '!=':
+				checkEach(node.children);
 				return checkEquality(node);
 			case '>>':
 				return checkPipe(node);
@@ -1983,23 +2074,6 @@ export function checker({
 				return checkThread(node);
 			case '?':
 				return checkTernary(node);
-			case '|': {
-				const lt = resolver(node.children[0]);
-				const rt = resolver(node.children[1]);
-				if (isNumericType(lt) && isNumericType(rt))
-					return bitwiseOperator(node);
-				if (!dispatchArms(node)) {
-					if (isIntType(lt) || isIntType(rt))
-						error(
-							'Operator "|" requires integer operands',
-							node,
-						);
-					for (const c of node.children) check(c);
-					return;
-				}
-				for (const c of node.children) check(c);
-				return;
-			}
 			case '??':
 			case ',':
 			case 'interp':
@@ -2160,7 +2234,7 @@ export function checker({
 			stage.kind === 'fn' &&
 			stage.statements &&
 			inputType.kind === 'type' &&
-			inputType.family !== 'unknown'
+			(inputType.family !== 'unknown' || isTypeParam(inputType))
 		) {
 			const p0 = params?.[0];
 			const single = params?.length === 1 && !!p0 && !p0.name;
@@ -2250,22 +2324,31 @@ export function checker({
 		if (node.kind === 'fn') resolveFnType(node);
 	}
 
-	function finalizeSemantics(node: Node, seen = new Set<Node>()): void {
+	const callSites: Node[] = [];
+
+	function isCallSite(node: Node) {
+		return node.kind === 'call' || node.kind === '->' || node.kind === '>>';
+	}
+
+	function finalizeSemantics(node: Node, seen = new Set<Node>(), template = false, stage = false): void {
 		if (seen.has(node)) return;
 		seen.add(node);
+		if (node.kind === 'fn' && node.typeParameters?.length) template = true;
+		if (!template && !stage && isCallSite(node))
+			callSites.push(node);
 		for (const child of childNodes(node))
-			if (child) finalizeSemantics(child, seen);
+			if (child) finalizeSemantics(child, seen, template, isThreadStage(node, child));
 		if (node.kind === '!' || node.kind === '&&' || node.kind === '||')
 			checkLogicalOperands(node);
 		if (node.kind === 'fn' && node.statements) {
 			for (const statement of node.statements)
-				finalizeSemantics(statement, seen);
+				finalizeSemantics(statement, seen, template);
 			inferFnElementReturn(node);
 			setFnForwarding(node);
 		}
 		if (node.kind === 'main' || node.kind === 'test')
 			for (const statement of node.statements)
-				finalizeSemantics(statement, seen);
+				finalizeSemantics(statement, seen, template);
 	}
 
 	return {
@@ -2273,6 +2356,8 @@ export function checker({
 			walkPipes(root);
 			check(root);
 			finalizeSemantics(root);
+			if (!errors.length)
+				for (const site of callSites) checkSpecializedCalls(site, resolver);
 			inferBorrowReturns();
 			for (const block of ownershipBlocks) checkMoves(block);
 		},

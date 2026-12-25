@@ -1057,7 +1057,7 @@ function containsApp(t: Type, seen = new Set<Type>()): boolean {
 	return false;
 }
 
-export function createSemanticContext(readOnly = false) {
+export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BINDINGS) {
 	const nodeTypes = new WeakMap<Node, Type>();
 
 	function setNodeType(node: Node, type: Type): void {
@@ -1878,7 +1878,7 @@ export function createSemanticContext(readOnly = false) {
 	function resolver(node: Node): Type {
 		const cached = nodeTypes.get(node);
 		if (cached) return cached;
-		const t = reduceType(resolveType(node) ?? BT.Unknown, EMPTY_BINDINGS);
+		const t = reduceType(resolveType(node) ?? BT.Unknown, typeArguments);
 		// Don't cache an unresolved result: the walkPipes pre-pass may resolve an
 		// expression whose referenced defs aren't typed yet; caching Unknown would
 		// poison the later check pass. Re-resolving Unknown is idempotent.
