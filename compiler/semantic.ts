@@ -1363,6 +1363,8 @@ export function createSemanticContext(readOnly = false) {
 	function resolveBitwiseType(node: InfixNode): Type {
 		const lType = resolver(node.children[0]);
 		const rType = resolver(node.children[1]);
+		if (node.kind === ':>' && (hasUnresolvedType(lType) || hasUnresolvedType(rType)))
+			return BT.Unknown;
 		return bitwiseResultType(node.kind, lType, rType);
 	}
 

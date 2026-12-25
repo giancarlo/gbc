@@ -1039,6 +1039,36 @@ main {
 			a.equal(result.ir.match(/ashr i64/g)?.length, 1);
 		}
 	});
+	s.test('right shifts piped directly to out retain signedness', (a: TestApi) => {
+		const source = `u32 = (x: Uint32) { (x :> 1) >> out };
+u64 = (x: Uint64) { (x :> 1) >> out };
+s32 = (x: Int32) { (x :> 1) >> out };
+s64 = (x: Int64) { (x :> 1) >> out };
+main {
+	u32(Uint32(4000000000));
+	u64(Uint64(18446744073709551615));
+	s32(0 - 4);
+	s64(Int64(0 - 4))
+}`;
+		const program = Program();
+		const wasm = program.compile(source);
+		a.equalValues(wasm.errors, []);
+		a.assert(wasm.bytes);
+		a.ok(WebAssembly.validate(wasm.bytes));
+		let output = '';
+		runWasm(wasm.bytes, value => output += value);
+		a.equal(output, '20000000009223372036854775807-2-2');
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			const result = program.compile(source, { target });
+			a.equalValues(result.errors, []);
+			a.assert(result.ir);
+			a.ok(/(%\w+) = and i32 1, 31\s+(%\w+) = lshr i32 %arg0, \1\s+%\w+ = zext i32 \2 to i64/.test(result.ir));
+			a.ok(/(%\w+) = and i64 %\w+, 63\s+%\w+ = lshr i64 %arg0, \1\b/.test(result.ir));
+			a.equal(result.ir.match(/call void @gb\.out\.integer\(i64 %\w+, i1 false\)/g)?.length, 2);
+			a.ok(result.ir.includes('ashr i32 %arg0'));
+			a.ok(result.ir.includes('ashr i64 %arg0'));
+		}
+	});
 	s.test('logical operators require Bool operands on every target', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;
