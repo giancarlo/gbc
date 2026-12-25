@@ -1411,8 +1411,8 @@ main {
 		const program = Program();
 		const generic = (expr: string, calls: string) =>
 			`f = <T>(x: T) { (${expr}) >> out }; main { ${calls} }`;
-		const inline = (calls: string) =>
-			`f = <T>(x: T) { x >> Bool { !$ } >> out }; main { ${calls} }`;
+		const inline = (calls: string, stages = 'x') =>
+			`f = <T>(x: T) { ${stages} >> Bool { !$ } >> out }; main { ${calls} }`;
 		const named = (calls: string, expr: string) =>
 			`g = (y: Bool): Bool { !y }; ${calls ? '' : 'export '}f = <T>(x: T) { ${expr} >> out }; main { ${calls} }`;
 		const nested = (arg: string) =>
@@ -1441,6 +1441,9 @@ main {
 					reject(named(calls, 'x >> g'), 'g >>', `pipe stage does not consume "${type}" of "${type}"`);
 					reject(named(calls, 'g(x)'), 'x)', `Argument of type "${type}" is not assignable to parameter of type "Bool".`);
 				}
+			for (const stages of ['x >> { $ }', 'x >> { $ } >> { $ }'])
+				for (const calls of ['f(Int64(1))', 'f(Int64(1)); f(Int64(1))', 'f(true); f(Int64(1))', 'f(Int64(1)); f(true)'])
+					reject(inline(calls, stages), 'Bool', 'pipe stage does not consume "Int64" of "Int64"');
 			for (const expr of ['g(x)', 'x >> g'])
 				a.equalValues(program.compile(named('', expr), { target }).errors, []);
 			const ternary = 'x ? 1 : 2';
@@ -1491,6 +1494,8 @@ main {
 			for (const [source, expected] of [
 				[named('f(true)', 'g(x)'), 'false'],
 				[inline('f(true)'), 'false'],
+				[inline('f(true)', 'x >> { $ }'), 'false'],
+				[inline('f(1)', 'x >> { true }'), 'false'],
 				[named('f(true)', 'x >> g'), 'false'],
 				[generic(ternary, 'f(true)'), '1'],
 				[generic(ternary, 'f(false)'), '2'],

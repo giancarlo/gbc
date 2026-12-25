@@ -511,7 +511,8 @@ export function checker({
 		if (checkedSpecializations.has(id)) return;
 		checkedSpecializations.add(id);
 		const bindings = callTypeBindings(fn, args);
-		const { resolver: resolve, setNodeType: setConcreteType } = createSemanticContext(true, bindings);
+		const concrete = createSemanticContext(true, bindings);
+		const { resolver: resolve, setNodeType: setConcreteType } = concrete;
 
 		function visit(node: Node, stage = false) {
 			if (node.kind === '$')
@@ -520,7 +521,7 @@ export function checker({
 			for (const child of childNodes(node))
 				if (child) visit(child, isThreadStage(node, child));
 			checkInt32CtorArgs(node, resolve);
-			if (!stage) checkSpecializedCalls(node, resolve);
+			if (!stage) checkSpecializedCalls(node, concrete);
 			switch (node.kind) {
 				case '?':
 					return requireBoolCond(node.children[0], resolve);
@@ -591,7 +592,8 @@ export function checker({
 		return { chosen, argTypes };
 	}
 
-	function checkSpecializedCalls(node: Node, resolve: typeof resolver) {
+	function checkSpecializedCalls(node: Node, context: typeof semantic) {
+		const resolve = context.resolver;
 		if (node.kind === 'call') {
 			specializeCall(node, resolve);
 		} else if (node.kind === '->') {
@@ -606,7 +608,7 @@ export function checker({
 					specialize(chosen, semantic.pipeArgumentTypes(input, chosen));
 				else if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
 					checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input);
-				input = stageEmitType(stage, input);
+				input = stageEmitType(stage, input, context);
 			}
 		}
 	}
@@ -1738,9 +1740,16 @@ export function checker({
 		return undefined;
 	}
 
-	function stageEmitType(stage: Node, input: Type | undefined): Type {
+	function stageEmitType(stage: Node, input: Type | undefined, context = semantic): Type {
 		if (stage.kind === 'fn') {
-			const ft = resolveFnType(stage);
+			if (context !== semantic && input && !stageAcceptType(stage) &&
+				!stage.returnType && !stage.returnTypes && !stage.returnVariants) {
+				for (const statement of stage.statements ?? []) context.annotateDollar(statement, input);
+				const emission = context.inferFnEmission(stage, true);
+				if (emission && !emission.rest && emission.elements.length)
+					return unionOf(emission.elements);
+			}
+			const ft = context.resolveFnType(stage);
 			return ft.kind === 'function' && ft.returnType
 				? ft.returnType
 				: BT.Unknown;
@@ -2407,7 +2416,7 @@ export function checker({
 			check(root);
 			finalizeSemantics(root);
 			if (!errors.length)
-				for (const site of callSites) checkSpecializedCalls(site, resolver);
+				for (const site of callSites) checkSpecializedCalls(site, semantic);
 			inferBorrowReturns();
 			for (const block of ownershipBlocks) checkMoves(block);
 		},
