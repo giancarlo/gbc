@@ -1067,15 +1067,15 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 	const resolving = new Set<Symbol>();
 
 	/** literalFits through two-armed ternaries — each branch may adopt or assign. */
-	function branchesFit(node: Node | undefined, target: Type): boolean {
+	function branchesFit(node: Node | undefined, target: Type, resolve = resolveType): boolean {
 		if (!node) return false;
 		if (node.kind === '?' && node.children[2])
 			return (
-				branchesFit(node.children[1], target) &&
-				branchesFit(node.children[2], target)
+				branchesFit(node.children[1], target, resolve) &&
+				branchesFit(node.children[2], target, resolve)
 			);
 		if (literalFits(node, target)) return true;
-		const t = resolveType(node);
+		const t = resolve(node);
 		if (!t || (t.kind === 'type' && t.family === 'unknown')) return true;
 		return canAssign(target, t);
 	}
@@ -1925,18 +1925,25 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 	// Reduce a record type's members under bindings, dropping `Void` members and
 	// collapsing a single member to its type.
 	function reduceDataMembers(
-		members: Record<string, Symbol>,
+		data: Extract<ResolvedType, { family: 'data' }>,
 		bindings: Map<string, Type>,
 		depth: number,
 	): Type {
+		const { members } = data;
 		const reduced: Type[] = [];
+		let changed = false;
 		for (const k of Object.keys(members)) {
 			const mt = members[k]?.type;
 			if (!mt) continue;
 			const r = reduceType(mt, bindings, depth + 1);
-			if (r.kind === 'type' && r.family === 'void') continue;
+			if (r.kind === 'type' && r.family === 'void') {
+				changed = true;
+				continue;
+			}
+			if (r !== mt) changed = true;
 			reduced.push(r);
 		}
+		if (!changed) return data;
 		if (reduced.length === 0) return BT.Void;
 		const first = reduced[0];
 		if (reduced.length === 1 && first) return first;
@@ -1972,7 +1979,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 			const e = reduceType(t.elem, bindings, depth + 1);
 			return e === t.elem ? t : vectorTypeOf(e);
 		}
-		if (t.family === 'data') return reduceDataMembers(t.members, bindings, depth);
+		if (t.family === 'data') return reduceDataMembers(t, bindings, depth);
 		return t;
 	}
 

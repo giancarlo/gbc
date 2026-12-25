@@ -949,6 +949,40 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('generic return annotations are checked per specialization before emission', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = <T>(x: T): Bool { x }; ';
+		const pick = 'pick = <T>(k: Bool, a: T, b: T): Bool { k ? a : b }; ';
+		const bad = 'f(Int64(1)) >> out';
+		const good = 'f(true) >> out';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const reject = (source: string) => {
+				const result = program.compile(source, { target });
+				a.equal(result.errors.length, 1);
+				const error = result.errors[0];
+				a.equal(error?.message, 'Type "Int64" is not assignable to return type "Bool"');
+				a.equal(error?.position.source, source);
+				a.equal(error?.position.start, source.indexOf('{ ') + 2);
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			};
+			for (const body of [bad, good + '; ' + bad, bad + '; ' + good])
+				reject(f + `main { ${body} }`);
+			reject(pick + 'main { pick(true, Int64(1), Int64(2)) >> out }');
+			for (const source of [
+				f + `main { ${good} }`,
+				'id = <T>(x: T): T { x }; main { id(Int64(1)) >> out }',
+				pick + 'main { pick(true, true, false) >> out }',
+			]) {
+				const result = program.compile(source, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					a.ok(WebAssembly.validate(result.bytes));
+				} else a.assert(result.ir);
+			}
+		}
+	});
 	s.test('equality rejects String and numeric operands before emission', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;

@@ -531,6 +531,8 @@ export function checker({
 			}
 		}
 		for (const statement of template.statements ?? []) visit(statement);
+		if (template.returnType && template.symbol.returnType)
+			checkReturnTypeAssignable(template, reduceType(template.symbol.returnType, bindings), resolve);
 	}
 
 	function genericFunction(fn: Type | undefined) {
@@ -895,9 +897,12 @@ export function checker({
 		check(node.children[1]);
 	}
 
-	function checkReturnTypeAssignable(node: NodeMap['fn']) {
-		const ret = node.symbol.returnType;
-		if (node.typeParameters?.length || !ret || node.statements?.length !== 1)
+	function checkReturnTypeAssignable(
+		node: NodeMap['fn'],
+		ret: Type,
+		resolve = resolveType,
+	) {
+		if (node.statements?.length !== 1)
 			return;
 		const statement = node.statements[0];
 		const stmt =
@@ -908,12 +913,12 @@ export function checker({
 			stmt.kind === 'break'
 		)
 			return;
-		const t = resolveType(stmt);
+		const t = resolve(stmt);
 		if (
 			t &&
 			!isTypeParam(t) &&
 			!canAssign(ret, t) &&
-			!branchesFit(stmt, ret)
+			!branchesFit(stmt, ret, resolve)
 		)
 			error(
 				`Type "${typeToStr(t)}" is not assignable to return type "${typeToStr(ret)}"`,
@@ -1515,7 +1520,8 @@ export function checker({
 		if (node.symbol.returnType)
 			validateVectorType(node.symbol.returnType, node.returnType ?? node);
 		checkOnlyStmt(node);
-		checkReturnTypeAssignable(node);
+		if (!node.typeParameters?.length && node.symbol.returnType)
+			checkReturnTypeAssignable(node, node.symbol.returnType);
 		checkNoClosureCapture(node);
 		checkUnusedValues(node);
 		if (node.statements) {
