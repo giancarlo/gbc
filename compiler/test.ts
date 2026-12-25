@@ -1227,7 +1227,20 @@ main {
 			}
 			for (const op of ['&', '|', '^', '<:', ':>'])
 				reject(generic(`x ${op} 1`, 'f(1.5)'), 'x', `Operator "${op}" requires integer operands`);
+			for (const op of ['<', '<=', '>', '>=']) {
+				const expr = `x ${op} 1`;
+				const message = `Operator "${op}" cannot be applied to types "Bool" and "Int32".`;
+				for (const calls of ['f(true)', 'f(2); f(true)', 'f(true); f(2)'])
+					reject(generic(expr, calls), expr, message);
+				reject(generic(`1 ${op} x`, 'f(true)'), '1', `Operator "${op}" cannot be applied to types "Int32" and "Bool".`);
+				reject(`f = <T>(x: T) { (${expr}) >> out }; g = <U>(y: U) { f(y) }; main { g(true) }`, expr, message);
+				a.equalValues(program.compile(`export ${generic(expr, '')}`, { target }).errors, []);
+			}
 			for (const [source, expected] of [
+				[generic('x < 1', 'f(2)'), 'false'],
+				[generic('x <= 1', 'f(2)'), 'false'],
+				[generic('x > 1', 'f(2)'), 'true'],
+				[generic('x >= 1', 'f(2)'), 'true'],
 				[pipeline('true', 'Bool { !x }'), 'false'],
 				[pipeline('2', 'Int32 { x & 1 }'), '0'],
 			] as const) {

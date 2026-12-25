@@ -138,13 +138,10 @@ export function checker({
 			);
 	}
 
-	function numberBinaryOperator(node: InfixNode) {
-		const left = node.children[0];
-		const right = node.children[1];
-		check(left);
-		check(right);
-		const lt = resolver(left);
-		const rt = resolver(right);
+	function numberBinaryOperator(node: InfixNode, resolve = resolver) {
+		const [left, right] = node.children;
+		const lt = resolve(left);
+		const rt = resolve(right);
 		if (isInvalidType(lt) || isInvalidType(rt)) return;
 		if (isTypeParam(lt) || isTypeParam(rt)) return;
 		if (isVectorType(lt) || isVectorType(rt)) {
@@ -510,6 +507,11 @@ export function checker({
 				case '==':
 				case '!=':
 					return checkEquality(node, resolve);
+				case '<':
+				case '<=':
+				case '>':
+				case '>=':
+					return numberBinaryOperator(node, resolve);
 				case '|':
 				case '&':
 				case '^':
@@ -2052,6 +2054,7 @@ export function checker({
 			case '/':
 			case '*':
 			case '%':
+				checkEach(node.children);
 				return numberBinaryOperator(node);
 			case '|':
 			case '&':
