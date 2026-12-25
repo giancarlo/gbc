@@ -756,6 +756,34 @@ main { divide(1, 0) >> out }`;
 			});
 		}
 	}
+	for (const [type, value, positive, conversion] of [
+		['Uint32', '4000000000', 'true', 'uitofp'],
+		['Int32', '-1', 'false', 'sitofp'],
+	] as const) {
+		for (const [expr, resultType, expected, width] of [
+			['Float32(x)', 'Float32', value, 'float'],
+			['Float64(x)', 'Float64', value, 'double'],
+			['x + Float32(0.0)', 'Float32', value, 'float'],
+			['x > Float32(0.0)', 'Bool', positive, '(float|double)'],
+		] as const) {
+			s.test(`Wasm and LLVM preserve ${type} signedness in ${expr}`, (a: TestApi) => {
+				const source = `check = (x: ${type}): ${resultType} { ${expr} };
+main { check(${type}(${value})) >> out }`;
+				const wasm = Program().compile(source);
+				a.equalValues(wasm.errors, []);
+				a.assert(wasm.bytes);
+				a.ok(WebAssembly.validate(wasm.bytes));
+				let output = '';
+				runWasm(wasm.bytes, text => output += text);
+				a.equal(output, expected);
+
+				const native = Program().compile(source, { target: 'llvm' });
+				a.equalValues(native.errors, []);
+				a.assert(native.ir);
+				a.ok(new RegExp(`${conversion} i32 %[^ ]+ to ${width}`).test(native.ir));
+			});
+		}
+	}
 	s.test('direct Wasm compares Float32 operands at their common width', (a: TestApi) => {
 		const program = Program();
 		for (const [op, less, equal, greater] of [

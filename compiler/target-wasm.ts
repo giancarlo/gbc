@@ -262,10 +262,12 @@ const SIMD_F32X4_MUL = 0xe6;
 const SIMD_F32X4_DIV = 0xe7;
 
 const OP_F32_CONVERT_I32_S = 0xb2;
+const OP_F32_CONVERT_I32_U = 0xb3;
 const OP_F32_CONVERT_I64_S = 0xb4;
 const OP_F32_CONVERT_I64_U = 0xb5;
 const OP_F32_DEMOTE_F64 = 0xb6;
 const OP_F64_CONVERT_I32_S = 0xb7;
+const OP_F64_CONVERT_I32_U = 0xb8;
 
 const OP_I32_WRAP_I64 = 0xa7;
 const OP_I32_TRUNC_F32_S = 0xa8;
@@ -1254,7 +1256,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				fn.body.push(
 					isUintType(have) ? OP_F32_CONVERT_I64_U : OP_F32_CONVERT_I64_S,
 				);
-			else if (isIntType(have)) fn.body.push(OP_F32_CONVERT_I32_S);
+			else if (isIntType(have))
+				fn.body.push(
+					isUintType(have) ? OP_F32_CONVERT_I32_U : OP_F32_CONVERT_I32_S,
+				);
 			else if (gbcToWasm(have) === F64) fn.body.push(OP_F32_DEMOTE_F64);
 			return;
 		}
@@ -1262,7 +1267,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(
 				isUintType(have) ? OP_F64_CONVERT_I64_U : OP_F64_CONVERT_I64_S,
 			);
-		else if (isIntType(have)) fn.body.push(OP_F64_CONVERT_I32_S);
+		else if (isIntType(have))
+			fn.body.push(
+				isUintType(have) ? OP_F64_CONVERT_I32_U : OP_F64_CONVERT_I32_S,
+			);
 		else if (gbcToWasm(have) === F32) fn.body.push(OP_F64_PROMOTE_F32);
 	}
 

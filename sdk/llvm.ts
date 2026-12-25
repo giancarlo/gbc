@@ -466,7 +466,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 				return cast(input, type, (explicit ? isUnsigned(type) : isUnsigned(input.type)) ? 'zext' : 'sext');
 			if (isFloat(type)) {
 				if (isFloat(input.type)) return cast(input, type, to === 'double' ? 'fpext' : 'fptrunc');
-				if (from !== 'i1') return cast(input, type, from === 'i64' && isUnsigned(input.type) ? 'uitofp' : 'sitofp');
+				if (from !== 'i1') return cast(input, type, isUnsigned(input.type) ? 'uitofp' : 'sitofp');
 			}
 			if (explicit && to === 'i32' && from === 'i64') return cast(input, type, 'trunc');
 			throw new CompilerError('LLVM target does not support this scalar conversion', node);

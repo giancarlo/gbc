@@ -1505,7 +1505,7 @@ main {
 	ratio(0.0, 0.0) >> out; (nan != nan) >> out; (nan < 1.0) >> out;
 	0.000001 >> out; 0.0000001 >> out; 1000000000000000000000.0 >> out; 1000000000000000100.0 >> out
 }`,
-					output: '0.300000011920928960.30000000000000004-10-InfinityNaNtruefalse0.0000011e-71e+211000000000000000100',
+					output: '0.300000011920928960.3000000000000000442949672950-InfinityNaNtruefalse0.0000011e-71e+211000000000000000100',
 				},
 				{
 					name: 'numeric-intrinsics',
@@ -1669,7 +1669,7 @@ main {
 }`,
 					output: [...lanes, sum(lanes.map(x => x + 1)), sum(lanes.map(x => x - 1)),
 						sum(lanes.map(x => x * 0.5)), sum(lanes.map(x => x / 0.5)), sum(lanes.map(x => x / 0.5)),
-						-4, 8, 8, sum(lanes), sum([round(1e20), 1, round(-1e20), 1]), '8', '0text'].join(''),
+						4 * round(4294967295), 8, 8, sum(lanes), sum([round(1e20), 1, round(-1e20), 1]), '8', '0text'].join(''),
 				},
 				{
 					name: 'forwarded-error',
