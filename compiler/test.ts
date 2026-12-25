@@ -222,22 +222,49 @@ main { spin(0, ${buffer ? 'Buffer<Int32>(4)' : "'ok'"}) >> out }`);
 		}
 	}
 
-	['b : Buffer<Int32>(5)', 'Buffer<Int32>(5) : b'].forEach(choice => {
-		s.test(`borrowing call releases the owned Buffer branch: ${choice}`, (a: TestApi) => {
-			const result = Program().compile(`size = (x: Buffer<Int32>): Int32 { capacity(x) };
+	const wrapBuffer = `wrap = (x: Buffer<Int32>): own String { 'n\${capacity(x)}' };`;
+	for (const format of [false, true]) {
+		const consumer = format ? wrapBuffer : 'size = (x: Buffer<Int32>): Int32 { capacity(x) };';
+		const fresh = `Buffer<Int32>(${format ? 15 : 5})`;
+		for (const choice of [`b : ${fresh}`, `${fresh} : b`]) {
+			s.test(`borrowing ${format ? 'own String' : 'Int32'} call releases the owned Buffer branch: ${choice}`, (a: TestApi) => {
+				const arg = `i % 2 == 0 ? ${choice}`;
+				const call = format ? `length(wrap(${arg}))` : `size(${arg})`;
+				const result = Program().compile(`${consumer}
 spin = (i: Int32, total: Int32, b: Buffer<Int32>): Int32 {
-	i >= 100000 ? total : spin(i + 1, total + size(i % 2 == 0 ? ${choice}), b)
+	i >= 100000 ? total : spin(i + 1, total + ${call}, b)
 };
 main { spin(0, 0, Buffer<Int32>(4)) >> out }`);
-			a.equalValues(result.errors, []);
-			a.assert(result.bytes);
-			a.ok(WebAssembly.validate(result.bytes));
-			const output: string[] = [];
-			const runtime = runWasm(result.bytes, text => output.push(text));
-			a.equal(runtime.exitCode, 0);
-			a.equalValues(output, ['450000']);
-			a.ok(runtime.pages <= 3);
-		});
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [format ? '250000' : '450000']);
+				a.ok(runtime.pages <= 3);
+			});
+		}
+	}
+
+	s.test('borrowing own String call evaluates the choice once and preserves the result and Buffer', (a: TestApi) => {
+		const result = Program().compile(`${wrapBuffer}
+mark = (i: Int32): Int32 { i >> out; next i };
+check = (b: Buffer<Int32>, i: Int32) {
+	text = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(15)));
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	text >> out;
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['0', 'n4', '7', '1', '15', 'n15', '7']);
 	});
 
 	for (const ret of ['Int32', 'Void']) {
