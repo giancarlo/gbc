@@ -183,6 +183,8 @@ export function checker({
 	function bitwiseOperator(node: InfixNode) {
 		const left = node.children[0];
 		const right = node.children[1];
+		check(left);
+		check(right);
 		const lt = resolver(left);
 		const rt = resolver(right);
 		if (isTypeParam(lt) || isTypeParam(rt)) return;

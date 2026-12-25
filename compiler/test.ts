@@ -938,6 +938,38 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 		a.assert(valid.bytes);
 		a.ok(WebAssembly.validate(valid.bytes));
 	});
+	s.test('binary bitwise operators check calls in both operands', (a: TestApi) => {
+		const program = Program();
+		const main = (expr: string) => `f = (x: Int32): Int32 { x }; main { ${expr} >> out }`;
+		const cases = { '&': '2', '^': '9', '|': '11', '<:': '80', ':>': '1' };
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const [op, expected] of Object.entries(cases)) {
+				for (const [call, type] of [['f(1.5)', 'Float64'], ['f(true)', 'Bool']] as const) {
+					for (const expr of [`${call} ${op} 1`, `1 ${op} ${call}`]) {
+						const source = main(expr);
+						const result = program.compile(source, { target });
+						const error = result.errors[0];
+						a.equal(result.errors.length, 1);
+						a.equal(error?.message, `Argument of type "${type}" is not assignable to parameter of type "Int32".`);
+						a.equal(error?.position.source, source);
+						a.equal(error?.position.start, source.indexOf(call));
+						a.equal(error?.position.end, source.indexOf(call) + call.length);
+						a.equal(result.bytes, undefined);
+						a.equal(result.ir, undefined);
+					}
+				}
+				const result = program.compile(main(`f(10) ${op} f(3)`), { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					a.ok(WebAssembly.validate(result.bytes));
+					let output = '';
+					runWasm(result.bytes, value => output += value);
+					a.equal(output, expected);
+				} else a.assert(result.ir);
+			}
+		}
+	});
 	s.test('logical operators require Bool operands on every target', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;
