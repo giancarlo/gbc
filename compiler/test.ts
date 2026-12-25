@@ -243,7 +243,60 @@ main { owner = length('x') > 0 ? 'left\${1}' : 'right\${2}'; alias = id(owner); 
 		}
 	});
 
+	s.test('Record comparison preserves borrowed operands', (a: TestApi) => {
+		const result = Program().compile(`type Item = [text: String];
+inspect = (item: Item) {
+	(item == item ? 1 : 0) >> out;
+	(item != [text = 'v\${2}'] ? 1 : 0) >> out;
+	([text = 'v\${3}'] != item ? 1 : 0) >> out;
+	other = [text = 'v\${4}'];
+	other.text >> out;
+	item.text >> out
+};
+main { item: Item = [text = 'v\${1}']; inspect(item) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['1', '1', '1', 'v4', 'v1']);
+	});
+
 	for (const op of ['==', '!=']) {
+		for (const [member, prelude] of [
+			['i', ''],
+			["'v${i}'", ''],
+			["text = 'v${i}'", ''],
+			['choose(i)', "choose = (n: Int32): own String | Int32 { n % 2 == 0 ? 'v${n}' : n };"],
+			['items(i)', `type Item = [value: String | Int32];
+choose = (n: Int32): own String | Int32 { n % 2 == 0 ? 'v\${n}' : n };
+items = (n: Int32): own Buffer<Item> {
+	b = Buffer<Item>(1);
+	set(b, 0, [value = choose(n)]);
+	set(b, 0, [value = choose(n)]);
+	next b
+};`],
+			['wide(i)', "wide = (n: Int32): own String | Int64 { n % 2 == 0 ? 'v${n}' : Int64(n) };"],
+		]) {
+			const comparison = `[${member}, 1] ${op} [${member}, 2]`;
+			s.test(`Record comparison reclaims temporaries: ${comparison}`, (a: TestApi) => {
+				const result = Program().compile(`${prelude}
+spin = (i: Int32, total: Int32): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + ((${comparison}) ? 1 : 0))
+};
+main { spin(0, 0) >> out }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [op === '!=' ? '100000' : '0']);
+				a.ok(runtime.pages <= 3);
+			});
+		}
+
 		const temp = 'Buffer<Int32>(4)';
 		for (const [left, right] of [[temp, temp], [temp, 'b'], ['b', temp]]) {
 			const comparison = `${left} ${op} ${right}`;

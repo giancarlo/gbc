@@ -675,6 +675,13 @@ function fieldLayout(members: Record<string, GbcSymbol>): {
 	total: number;
 } {
 	const keys = Object.keys(members);
+	const firstLabel = keys.findIndex(key => Number.isNaN(Number(key)));
+	if (firstLabel > 0) {
+		const labels = keys.slice(firstLabel);
+		let label = 0;
+		for (let i = 0; i < keys.length; i++)
+			keys[i] = Object.hasOwn(members, i) ? String(i) : labels[label++] ?? String(i);
+	}
 	const { offs, total } = layoutTypes(
 		keys.map(k => members[k]?.type ?? BaseTypes.Int32),
 	);
@@ -1677,30 +1684,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_I32_MUL);
 			fn.body.push(OP_I32_ADD);
 		};
-		if (elemType.family === 'string') {
-			addr();
-			fn.body.push(OP_I32_LOAD);
-			uleb128(2, fn.body);
-			uleb128(0, fn.body);
-			emitFixedCall(fn, freeBuilderIdx);
-		} else if (elemType.family === 'buffer') {
-			const eptr = allocLocal(fn, I32);
-			addr();
-			fn.body.push(OP_I32_LOAD);
-			uleb128(2, fn.body);
-			uleb128(0, fn.body);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(eptr, fn.body);
-			const loadEptr = () => {
-				fn.body.push(OP_LOCAL_GET);
-				uleb128(eptr, fn.body);
-			};
-			emitCollectionElemFrees(loadEptr, elemType.elem, fn);
-			loadEptr();
-			emitFixedCall(fn, freeBuilderIdx);
-		} else {
-			emitDataMemberFrees(addr, elemType, fn);
-		}
+		freeMemberAt(addr, undefined, elemType, 0, fn);
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(i, fn.body);
 		fn.body.push(OP_I32_CONST, 1, OP_I32_ADD);
@@ -1718,11 +1702,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	// record by recursing inline. Scalars own nothing.
 	function freeMemberAt(
 		loadPtr: () => void,
-		key: string,
+		key: string | undefined,
 		mt: Type | undefined,
 		off: number,
 		fn: FuncBuilder,
-		visiting: Set<Type>,
+		visiting?: Set<Type>,
 	): void {
 		if (key === '__trace' || (mt?.kind === 'type' && mt.family === 'string')) {
 			loadPtr();
@@ -1733,6 +1717,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return;
 		}
 		if (mt?.kind !== 'type') return;
+		if (mt.family === 'union' && typeOwnsHeap(mt)) {
+			const base = allocLocal(fn, I32);
+			const payload = allocLocal(fn, unionPayloadWasm(mt));
+			const tag = allocLocal(fn, I32);
+			loadPtr();
+			emitStoreLocal(base, fn);
+			emitFieldRead(base, mt, off, fn);
+			emitStoreLocal(tag, fn);
+			emitStoreLocal(payload, fn);
+			return emitUnionFree(mt, payload, tag, fn, undefined, visiting);
+		}
 		if (mt.family === 'data')
 			return emitDataMemberFrees(loadPtr, mt, fn, off, visiting);
 		if (mt.family !== 'buffer') return;
@@ -1796,7 +1791,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	function emitUnionFree(u: Type, localIdx: number, tagIdx: number, fn: FuncBuilder, aliases?: DispatchAliases) {
+	function emitUnionFree(u: Type, localIdx: number, tagIdx: number, fn: FuncBuilder, aliases?: DispatchAliases, visiting?: Set<Type>) {
 		if (u.kind !== 'type' || u.family !== 'union') return;
 		const loadPay = () => loadPayload(localIdx, u, fn);
 		for (const m of u.members) {
@@ -1810,7 +1805,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				fn.body.push(OP_I32_EQZ, OP_I32_AND);
 			}
 			fn.body.push(OP_IF, 0x40);
-			emitDataMemberFrees(loadPay, m, fn);
+			emitDataMemberFrees(loadPay, m, fn, 0, visiting);
 			loadPay();
 			emitFixedCall(fn, freeBuilderIdx);
 			fn.body.push(OP_END);
@@ -2673,8 +2668,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function saveComparisonTemporary(node: Node, type: Type, fn: FuncBuilder) {
-		if (!isStringType(type) && !(type.kind === 'type' && type.family === 'buffer')) return;
-		if (!ownableExpr(node, fn)) return;
+		if (!isHeapType(type) || !ownableExpr(node, fn)) return;
 		const local = allocLocal(fn, I32);
 		fn.body.push(OP_LOCAL_TEE);
 		uleb128(local, fn.body);
@@ -4175,38 +4169,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return result;
 	}
 
-	// Free one heap element living at `addr` (a String pointer, a nested buffer
-	// pointer, or an inline record's heap members). Scalars own nothing.
-	function freeElemAt(addr: () => void, elem: Type, fn: FuncBuilder) {
-		if (!typeOwnsHeap(elem) || elem.kind !== 'type') return;
-		if (elem.family === 'string') {
-			addr();
-			fn.body.push(OP_I32_LOAD);
-			uleb128(2, fn.body);
-			uleb128(0, fn.body);
-			emitFixedCall(fn, freeBuilderIdx);
-			return;
-		}
-		if (elem.family === 'buffer') {
-			const eptr = allocLocal(fn, I32);
-			addr();
-			fn.body.push(OP_I32_LOAD);
-			uleb128(2, fn.body);
-			uleb128(0, fn.body);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(eptr, fn.body);
-			const loadEptr = () => {
-				fn.body.push(OP_LOCAL_GET);
-				uleb128(eptr, fn.body);
-			};
-			emitCollectionElemFrees(loadEptr, elem.elem, fn);
-			loadEptr();
-			emitFixedCall(fn, freeBuilderIdx);
-			return;
-		}
-		emitDataMemberFrees(addr, elem, fn);
-	}
-
 	// `get(b, i): T` — bounds-checked (`i < len`) typed read. Scalar/String
 	// elements load by value; record elements yield an interior pointer.
 	function compileBufferGet(args: Node | undefined, fn: FuncBuilder): Type {
@@ -4278,14 +4240,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			emitHeaderRead(base, 0, fn);
 			fn.body.push(OP_I32_LT_U);
 			fn.body.push(OP_IF, 0x40);
-			freeElemAt(
-				() => {
-					fn.body.push(OP_LOCAL_GET);
-					uleb128(addrL, fn.body);
-				},
-				elem,
-				fn,
-			);
+			freeMemberAt(() => emitLoadLocal(addrL, fn), undefined, elem, 0, fn);
 			fn.body.push(OP_END);
 		}
 		storeMember(xNode, elem, 0, addrL, fn);
@@ -4921,17 +4876,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function makeDataType(slotSize: number, items: Node[]): Type {
 		const members: Record<string, GbcSymbol> = {};
-		let idx = 0;
-		items.forEach(it => {
+		items.forEach((it, idx) => {
 			const t = inferType(itemValue(it));
-			// A labeled field is a named unit; an unlabeled element is a
-			// positional unit — record elements included (no splicing).
-			if (it.kind === 'propdef' && it.label) {
-				const key = text(it.label);
-				members[key] = { kind: 'variable', name: key, flags: 0, type: t };
-				return;
-			}
-			const key = String(idx++);
+			const key = it.kind === 'propdef' && it.label ? text(it.label) : String(idx);
 			members[key] = { kind: 'variable', name: key, flags: 0, type: t };
 		});
 		return {
@@ -6072,12 +6019,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const inputLayout = inputData ? fieldLayout(inputData.members) : undefined;
 		const itemSize =
 			inputType.kind === 'type' && inputType.size > 0 ? inputType.size : 4;
-		const inputMembers =
-			inputType.kind === 'type' &&
-			inputType.family === 'data' &&
-			Object.keys(inputType.members).length > 0
-				? Object.keys(inputType.members)
-				: undefined;
+		const inputMembers = inputLayout?.keys.length ? inputLayout.keys : undefined;
 		const headCount = params.length - 1;
 
 		const allKeys = inputMembers ?? [];

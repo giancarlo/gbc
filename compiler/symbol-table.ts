@@ -222,6 +222,7 @@ export function typeOwnsHeap(t: Type | undefined): boolean {
 	if (t?.kind !== 'type') return false;
 	if (t.family === 'string') return true;
 	if (t.family === 'buffer') return true;
+	if (t.family === 'union') return t.members.some(isHeapType);
 	if (t.family === 'data') {
 		return Object.keys(t.members).some(
 			k => isOpaqueSlot(k) || typeOwnsHeap(t.members[k]?.type),
