@@ -7035,7 +7035,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const ownedResult = ownArgs && ret && (
 			isInlineData(ret) ||
 			isStringType(ret) ||
-			(ret.kind === 'type' && ret.family === 'buffer' && (isNumericType(ret.elem) || isStringType(ret.elem) || isInlineData(ret.elem)))
+			(ret.kind === 'type' && ret.family === 'buffer' && (
+				isNumericType(ret.elem) ||
+				(ret.elem.kind === 'type' && ret.elem.family === 'bool') ||
+				isStringType(ret.elem) ||
+				isInlineData(ret.elem)
+			))
 		);
 		const argumentDrops = (i: number) => {
 			if (!emitCall || calleeSym.flags & Flags.External) return;
