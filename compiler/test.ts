@@ -900,6 +900,44 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('equality rejects String and numeric operands before emission', (a: TestApi) => {
+		const program = Program();
+		const main = (expr: string) => `main { (${expr}) >> out }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const reject = (source: string, expr: string, message: string) => {
+				const result = program.compile(source, { target });
+				const error = result.errors[0];
+				a.equal(error?.message, message);
+				a.equal(error?.position.source, source);
+				a.equal(error?.position.start, source.indexOf(expr));
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			};
+			for (const op of ['==', '!=']) {
+				for (const type of ['Float32', 'Int32']) {
+					const number = type === 'Int32' ? '1' : 'Float32(1)';
+					const left = `'hi' ${op} ${number}`;
+					const right = `${number} ${op} 'hi'`;
+					reject(main(left), left, `Operator "${op}" cannot be applied to types "String" and "${type}".`);
+					reject(main(right), right, `Operator "${op}" cannot be applied to types "${type}" and "String".`);
+				}
+				const result = program.compile(main(`Float32(1) ${op} 1`), { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					a.ok(WebAssembly.validate(result.bytes));
+				} else a.assert(result.ir);
+			}
+			reject("same = (s: String, n: Int32): Bool { s == n }; main { same('hi', 1) >> out }",
+				's == n', 'Operator "==" cannot be applied to types "String" and "Int32".');
+			reject(main('true != 1'), 'true != 1', '`==`/`!=` cannot compare `Bool` with a non-`Bool` type');
+			reject(main('void == 1'), 'void == 1', 'void is not comparable; use length(x) == 0 to test for the empty terminal');
+		}
+		const valid = program.compile(main("'hi' == 'hi'"));
+		a.equalValues(valid.errors, []);
+		a.assert(valid.bytes);
+		a.ok(WebAssembly.validate(valid.bytes));
+	});
 	s.test('logical operators require Bool operands on every target', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;

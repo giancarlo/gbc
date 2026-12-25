@@ -105,25 +105,37 @@ export function checker({
 		}
 	}
 
+	function equalityType(node: Node) {
+		const t = resolver(node);
+		return t.kind === 'type' && t.family === 'literal' && typeof t.value === 'string'
+			? BT.String
+			: t;
+	}
+
 	function checkEquality(node: NodeMap['==' | '!=']) {
-		check(node.children[0]);
-		check(node.children[1]);
-		const isVoid = (n: Node) => {
-			const t = resolver(n);
-			return t.kind === 'type' && t.family === 'void';
-		};
-		if (isVoid(node.children[0]) || isVoid(node.children[1]))
+		const [left, right] = node.children;
+		check(left);
+		check(right);
+		const lt = equalityType(left);
+		const rt = equalityType(right);
+		const lf = lt.kind === 'type' ? lt.family : undefined;
+		const rf = rt.kind === 'type' ? rt.family : undefined;
+		if (lf === 'void' || rf === 'void')
 			error(
 				`void is not comparable; use length(x) == 0 to test for the empty terminal`,
 				node,
 			);
-		const isBool = (n: Node) => {
-			const t = resolver(n);
-			return t.kind === 'type' && t.family === 'bool';
-		};
-		if (isBool(node.children[0]) !== isBool(node.children[1]))
+		if ((lf === 'bool') !== (rf === 'bool'))
 			error(
 				'`==`/`!=` cannot compare `Bool` with a non-`Bool` type',
+				node,
+			);
+		if (
+			(lf === 'string' && isNumericType(rt)) ||
+			(rf === 'string' && isNumericType(lt))
+		)
+			error(
+				`Operator "${node.kind}" cannot be applied to types "${typeToStr(lt)}" and "${typeToStr(rt)}".`,
 				node,
 			);
 	}
