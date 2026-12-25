@@ -132,17 +132,18 @@ export function checker({
 				node,
 			);
 		if (isTypeParam(lt) || isTypeParam(rt)) return;
-		if ((lf === 'bool') !== (rf === 'bool'))
-			error(
-				'`==`/`!=` cannot compare `Bool` with a non-`Bool` type',
-				node,
-			);
 		if (
+			isVectorType(lt) || isVectorType(rt) ||
 			(rejectsNumericEquality(lt) && isNumericType(rt)) ||
 			(rejectsNumericEquality(rt) && isNumericType(lt))
 		)
 			error(
 				`Operator "${node.kind}" cannot be applied to types "${equalityTypeName(lt)}" and "${equalityTypeName(rt)}".`,
+				node,
+			);
+		else if ((lf === 'bool') !== (rf === 'bool'))
+			error(
+				'`==`/`!=` cannot compare `Bool` with a non-`Bool` type',
 				node,
 			);
 	}

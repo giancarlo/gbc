@@ -1066,7 +1066,7 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
-	s.test('equality rejects String, data, Buffer and function comparisons with numbers before emission', (a: TestApi) => {
+	s.test('equality rejects Vector operands and unsupported numeric comparisons before emission', (a: TestApi) => {
 		const program = Program();
 		const fn = '(x: Int32) { x }';
 		const main = (expr: string, prefix = '') => `${prefix}main { (${expr}) >> out }`;
@@ -1082,12 +1082,19 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 				a.equal(result.ir, undefined);
 			};
 			for (const op of ['==', '!=']) {
+				const vector = 'Vector<Float32>(1)';
+				const pair = `${vector} ${op} ${vector}`;
+				const message = `Operator "${op}" cannot be applied to types "Vector<Float32>" and "Vector<Float32>".`;
+				reject(main(pair), pair, message);
+				const generic = `x ${op} x`;
+				reject(main(`same(${vector})`, `same = <T>(x: T): Bool { ${generic} }; `), generic, message);
 				for (const type of ['Float32', 'Int32']) {
 					const number = type === 'Int32' ? '1' : 'Float32(1)';
 					for (const [operand, name, prefix] of [
 						["'hi'", 'String'],
 						['[1,2]', '__data'],
 						['Buffer<Int32>(4)', 'Buffer<Int32>'],
+						[vector, 'Vector<Float32>'],
 						[`(${fn})`, 'function'],
 						['f', 'function', `f = ${fn}; `],
 					]) {
@@ -1098,14 +1105,14 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 					}
 				}
 			}
-			const called = program.compile(main('f(1) == 1', `f = ${fn}; `), { target });
+			const called = program.compile(`f = ${fn}; main { (f(1) == 1) >> out; (f(1) != 1) >> out }`, { target });
 			a.equalValues(called.errors, []);
 			if (target === 'wasm') {
 				a.assert(called.bytes);
 				a.ok(WebAssembly.validate(called.bytes));
 				let output = '';
 				runWasm(called.bytes, value => output += value);
-				a.equal(output, 'true');
+				a.equal(output, 'truefalse');
 			} else a.assert(called.ir);
 			reject('same = <T>(x: T): Bool { x == 1 }; main { same([1,2]) >> out }',
 				'x == 1', 'Operator "==" cannot be applied to types "__data" and "Int32".');
