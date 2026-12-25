@@ -131,6 +131,7 @@ function snapshotGraph(root: object): () => string[] {
 }
 
 declare const WebAssembly: {
+	validate: (bytes: Uint8Array) => boolean;
 	Instance: new (module: unknown, imports: object) => { exports: { main(): void } };
 	Module: {
 		new (bytes: Uint8Array): unknown;
@@ -731,6 +732,32 @@ main { divide(1, 0) >> out }`;
 			let output = '';
 			runWasm(bytes, value => output += value);
 			a.equal(output, 'DivByZero at divide:1');
+		}
+	});
+	s.test('integer literals respect the Int64 minimum and Uint64 maximum', (a: TestApi) => {
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const literal of ['-9223372036854775809', '-18446744073709551615']) {
+				const source = `main { ${literal} >> out }`;
+				const result = program.compile(source, { target });
+				const error = result.errors[0];
+				a.equal(error?.message, 'Integer literal is too small');
+				a.equal(error?.position.source, source);
+				a.equal(error?.position.start, source.indexOf('-'));
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			}
+			for (const literal of ['-9223372036854775808', '18446744073709551615']) {
+				const result = program.compile(`main { ${literal} >> out }`, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					a.ok(WebAssembly.validate(result.bytes));
+					let output = '';
+					runWasm(result.bytes, value => output += value);
+					a.equal(output, literal);
+				} else a.assert(result.ir);
+			}
 		}
 	});
 	s.test('Unicode escapes require a complete scalar value', (a: TestApi) => {

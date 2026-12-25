@@ -522,7 +522,10 @@ export function parseExpression(
 		return (n: UnaryNode<NodeMap>) => {
 			const right = n.children[0];
 			if (right.kind === 'number') {
-				right.value = op(right);
+				const value = op(right);
+				if (typeof value === 'bigint' && value < -(1n << 63n))
+					throw error('Integer literal is too small', n);
+				right.value = value;
 				return right;
 			}
 			return n;
