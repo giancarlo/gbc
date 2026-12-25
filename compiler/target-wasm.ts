@@ -7011,7 +7011,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (!scalarOrVoidCall) return;
 			const type = params[i]?.type;
 			if (!type || takesOwnership(i)) return;
-			if (isStringType(type) || (type.kind === 'type' && type.family === 'buffer')) return drops;
+			if (isStringType(type) || isInlineData(type) || (type.kind === 'type' && type.family === 'buffer')) return drops;
 		};
 		withBoundArguments(params, bindCallArguments(params, argListFromCall(args)), fn, resolved => {
 			const ownArgs = !noArgFrees && calleeCannotRetain(calleeSym);

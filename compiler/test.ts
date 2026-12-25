@@ -140,6 +140,57 @@ declare const WebAssembly: {
 };
 
 const borrowingCalls = spec('Borrowing calls', s => {
+	const point = `type Point = [x: Int32];
+make = (n: Int32): own Point { [x = n] };`;
+	for (const ret of ['Int32', 'Void']) {
+		const isVoid = ret === 'Void';
+		const consumer = `${point}
+size = (p: Point): ${ret} { p.x${isVoid ? ' >> out' : ''} };`;
+		for (const choice of ['b : make(5)', 'make(5) : b']) {
+			s.test(`borrowing ${ret} call releases the owned record branch: ${choice}`, (a: TestApi) => {
+				const call = `size(i % 2 == 0 ? ${choice})`;
+				const result = Program().compile(`${consumer}
+spin = (i: Int32, total: Int32, b: Point): Int32 {
+	${isVoid
+		? `${call}; next i >= 99999 ? b.x : spin(i + 1, total, b)`
+		: `i >= 100000 ? total : spin(i + 1, total + ${call}, b)`}
+};
+main { spin(0, 0, make(4)) >> out }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				if (isVoid) {
+					a.equal(output.pop(), '4');
+					a.equal(output.length, 100000);
+					a.equal(output.reduce((sum, v) => sum + Number(v), 0), 450000);
+				} else a.equalValues(output, ['450000']);
+				a.ok(runtime.pages <= 3);
+			});
+		}
+
+		s.test(`borrowing ${ret} call evaluates the choice once and preserves the borrowed record`, (a: TestApi) => {
+			const result = Program().compile(`${consumer}
+mark = (i: Int32): Int32 { i >> out; next i };
+check = (b: Point, i: Int32) {
+	size(mark(i) == 0 ? b : make(mark(5)))${isVoid ? '' : ' >> out'};
+	other = make(9);
+	b.x >> out;
+	other.x >> out
+};
+main { b = make(4); check(b, 0); check(b, 1) }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['0', '4', '4', '9', '1', '5', '5', '4', '9']);
+		});
+	}
+
 	for (const annotation of [': Void', '']) {
 		for (const borrowedFirst of [true, false]) {
 			for (const buffer of [true, false]) {
