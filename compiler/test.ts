@@ -1066,12 +1066,13 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
-	s.test('equality rejects String and numeric operands before emission', (a: TestApi) => {
+	s.test('equality rejects String, data and Buffer comparisons with numbers before emission', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
 			const reject = (source: string, expr: string, message: string) => {
 				const result = program.compile(source, { target });
+				a.equal(result.errors.length, 1);
 				const error = result.errors[0];
 				a.equal(error?.message, message);
 				a.equal(error?.position.source, source);
@@ -1082,12 +1083,22 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			for (const op of ['==', '!=']) {
 				for (const type of ['Float32', 'Int32']) {
 					const number = type === 'Int32' ? '1' : 'Float32(1)';
-					const left = `'hi' ${op} ${number}`;
-					const right = `${number} ${op} 'hi'`;
-					reject(main(left), left, `Operator "${op}" cannot be applied to types "String" and "${type}".`);
-					reject(main(right), right, `Operator "${op}" cannot be applied to types "${type}" and "String".`);
+					for (const [operand, name] of [
+						["'hi'", 'String'],
+						['[1,2]', '__data'],
+						['Buffer<Int32>(4)', 'Buffer<Int32>'],
+					]) {
+						const left = `${operand} ${op} ${number}`;
+						const right = `${number} ${op} ${operand}`;
+						reject(main(left), left, `Operator "${op}" cannot be applied to types "${name}" and "${type}".`);
+						reject(main(right), right, `Operator "${op}" cannot be applied to types "${type}" and "${name}".`);
+					}
 				}
-				const result = program.compile(main(`Float32(1) ${op} 1`), { target });
+			}
+			reject('same = <T>(x: T): Bool { x == 1 }; main { same([1,2]) >> out }',
+				'x == 1', 'Operator "==" cannot be applied to types "__data" and "Int32".');
+			for (const expr of ['Float32(1) == 1', 'Float32(1) != 1', '1 == 1', '[1,2] == [1,2]']) {
+				const result = program.compile(main(expr), { target });
 				a.equalValues(result.errors, []);
 				if (target === 'wasm') {
 					a.assert(result.bytes);

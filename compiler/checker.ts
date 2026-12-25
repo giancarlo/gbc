@@ -130,8 +130,8 @@ export function checker({
 				node,
 			);
 		if (
-			(lf === 'string' && isNumericType(rt)) ||
-			(rf === 'string' && isNumericType(lt))
+			((lf === 'string' || lf === 'data' || lf === 'buffer') && isNumericType(rt)) ||
+			((rf === 'string' || rf === 'data' || rf === 'buffer') && isNumericType(lt))
 		)
 			error(
 				`Operator "${node.kind}" cannot be applied to types "${typeToStr(lt)}" and "${typeToStr(rt)}".`,
