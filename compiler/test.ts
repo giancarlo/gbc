@@ -979,6 +979,26 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('Generic constraints apply to specialized nested and threaded calls', (a: TestApi) => {
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const call of ['numeric(y)', 'y -> numeric()']) {
+				const source = `numeric = <U: Int32 | Float64>(x: U): U { x }; f = <T>(y: T) { ${call} >> out }`;
+				const bad = program.compile(`${source}; main { f('hi'); f('hi') }`, { target });
+				a.equal(bad.errors.length, 1);
+				a.equal(bad.errors[0]?.message, `Type argument "'hi'" does not satisfy constraint "Int32 | Float64" for type parameter "U"`);
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+
+				const good = program.compile(`${source}; main { f(Int32(1)); f(Float64(1.5)) }`, { target });
+				a.equalValues(good.errors, []);
+				if (target === 'wasm') {
+					a.assert(good.bytes);
+					a.ok(WebAssembly.validate(good.bytes));
+				} else a.assert(good.ir);
+			}
+		}
+	});
 	s.test('Thread and nested call arguments are checked after generic specialization', (a: TestApi) => {
 		const program = Program();
 		const g = 'g = (y: Bool): Bool { !y }';

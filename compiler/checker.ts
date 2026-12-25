@@ -228,6 +228,7 @@ export function checker({
 		const params = chosen.parameters;
 		if (!params?.length) return;
 		const bindings = callTypeBindings(chosen, argTypes);
+		checkTypeArgConstraints(chosen, bindings, node);
 
 		for (let i = 0; i < argTypes.length; i++) {
 			const typeA = argTypes[i];
@@ -665,7 +666,6 @@ export function checker({
 			if (arg) checkArgumentCalls(arg);
 		const argTypes = callArgumentTypes(chosen, args);
 		if (argTypes.some(isTypeParam)) return;
-		checkTypeArgConstraints(chosen, argTypes, node);
 		checkCallArgs(chosen, argTypes, node, bound.arguments);
 		checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount);
 		return { chosen, argTypes };
@@ -801,14 +801,13 @@ export function checker({
 
 	function checkTypeArgConstraints(
 		chosen: SymbolMap['function'],
-		argTypes: Type[],
+		subst: Map<string, Type>,
 		node: NodeMap['call'],
 	) {
 		const fnNode =
 			chosen.definition?.kind === 'fn' ? chosen.definition : undefined;
 		const tparams = fnNode?.typeParameters;
 		if (!tparams?.length) return;
-		const subst = callTypeBindings(chosen, argTypes);
 		for (const tp of tparams) {
 			if (!tp.type) continue;
 			const constraint = resolveType(tp.type);
