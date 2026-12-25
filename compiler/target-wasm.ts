@@ -6,6 +6,7 @@ import {
 	argumentNodes as argListFromCall,
 	composes,
 	dispatchArms,
+	literalType,
 	mergeValueTypes,
 	numericOperation,
 	numericOperands,
@@ -717,7 +718,7 @@ interface Fusion {
 	 * chain's result type when known — a scalar/void result proves no stage
 	 * forwarded the pointer, so the emitter may free a fresh heap temp;
 	 * `undefined` means the value escapes (kept as the frame result). */
-	emit: (valueType: Type) => Type | undefined;
+	emit: (valueType: Type, value?: Node) => Type | undefined;
 	targetDepth: number;
 }
 
@@ -1861,7 +1862,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_LOCAL_TEE);
 			uleb128(tmp, fn.body);
 		}
-		const rt = fusion.emit(t);
+		const rt = fusion.emit(t, val);
 		const idx = tmp;
 		if (idx === undefined || rt === undefined || !scalarOrVoidReturn(rt))
 			return;
@@ -2095,7 +2096,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(0x40);
 			fn.blockDepth++;
 			const t = compileExpr(thenBranch, fn);
-			if (fn.fusion && hasRuntimeValue(t)) fn.fusion.emit(t);
+			if (fn.fusion && hasRuntimeValue(t)) fn.fusion.emit(t, thenBranch);
 			else if (hasRuntimeValue(t)) fn.body.push(OP_DROP);
 			fn.body.push(OP_END);
 			fn.blockDepth--;
@@ -2181,7 +2182,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					c.kind !== 'done' &&
 					hasRuntimeValue(t)
 				)
-					fn.fusion.emit(t);
+					fn.fusion.emit(t, c);
 			}
 			return BaseTypes.Void;
 		}
@@ -5418,9 +5419,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const savedFusion = fn.fusion;
 		const declaredReturn = abiReturnType(source.symbol);
 		fn.fusion = {
-			emit: (t: Type) => {
+			emit: (t: Type, value) => {
 				if (stages.length === 0) {
-					if (savedFusion) return savedFusion.emit(t);
+					if (savedFusion) return savedFusion.emit(t, value);
 					if (hasRuntimeValue(t)) fn.body.push(OP_DROP);
 					return BaseTypes.Void;
 				}
@@ -5428,6 +5429,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				fn.fusion = savedFusion;
 				try {
 					if (declaredReturn && isUnionType(declaredReturn)) {
+						if (value?.kind === 'string') t = literalType(value) ?? t;
 						coerceFallbackValue(t, declaredReturn, fn);
 						t = declaredReturn;
 					}

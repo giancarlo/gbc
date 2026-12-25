@@ -185,9 +185,17 @@ main { f(2) >> out; f(1) >> out; f(0) >> out }`);
 
 	['out', 'identity >> out'].forEach(pipeline => {
 		const prelude = pipeline === 'out' ? '' : 'identity = <T>(value: T): T { value };';
-		for (const values of [['1', '1.5'], ['1.5', '1']]) {
-			const source = `{ ${values.join(', ')} } >> ${pipeline}`;
-			s.test(`mixed numeric source: ${source}`, (a: TestApi) => {
+		for (const values of [
+			[1, 1.5],
+			[1.5, 1],
+			['hello', 1],
+			[1, 'hello'],
+			['hello', 1, 'bye'],
+			['hello', 'bye'],
+		]) {
+			const items = values.map(value => typeof value === 'string' ? `'${value}'` : value);
+			const source = `{ ${items.join(', ')} } >> ${pipeline}`;
+			s.test(`source block: ${source}`, (a: TestApi) => {
 				const result = Program().compile(`${prelude}main { ${source} }`);
 				a.equalValues(result.errors, []);
 				a.assert(result.bytes);
@@ -195,7 +203,7 @@ main { f(2) >> out; f(1) >> out; f(0) >> out }`);
 				const output: string[] = [];
 				const runtime = runWasm(result.bytes, text => output.push(text));
 				a.equal(runtime.exitCode, 0);
-				a.equalValues(output, values);
+				a.equalValues(output, values.map(String));
 			});
 		}
 	});
