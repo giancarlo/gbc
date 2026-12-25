@@ -8,6 +8,7 @@ import {
 	BufferSymbol,
 	Flags,
 	classifyEmission,
+	emissionElements,
 	isFloatType,
 	isHeapType,
 	hasHandle,
@@ -621,16 +622,27 @@ export function checker({
 		} else if (node.kind === '>>') {
 			const [source, ...stages] = node.children;
 			if (!source) return;
-			let input = resolve(source);
+			let inputs = context.streamInputs(source);
 			for (const stage of stages) {
+				const input = inputs.length === 1 && inputs[0] ? inputs[0] : unionOf(inputs);
 				visitStage?.(stage, input);
 				const chosen = pipeStageFn(stage);
-				if (chosen && genericFunction(chosen))
-					specialize(chosen, semantic.pipeArgumentTypes(input, chosen));
-				else if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
-					checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input);
-				input = stageEmitType(stage, input, context);
-				if (context !== semantic) input = context.reduceType(input);
+				if (chosen && genericFunction(chosen)) {
+					inputs = [...new Set(inputs)].flatMap(value => {
+						const args = semantic.pipeArgumentTypes(value, chosen);
+						if (!args.some(hasUnresolvedType))
+							checkTypeArgConstraints(chosen, callTypeBindings(chosen, args), stage);
+						specialize(chosen, args);
+						const emission = context.specializedCallEmission(chosen, args);
+						return emission ? emissionElements(emission) : [stageEmitType(stage, value, context)];
+					});
+				} else {
+					if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
+						checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input);
+					const emission = context.stageEmissionType(stage, true);
+					inputs = emission ? emissionElements(emission) : [stageEmitType(stage, input, context)];
+				}
+				if (context !== semantic) inputs = inputs.map(type => context.reduceType(type));
 			}
 		}
 	}
@@ -831,7 +843,7 @@ export function checker({
 	function checkTypeArgConstraints(
 		chosen: SymbolMap['function'],
 		subst: Map<string, Type>,
-		node: NodeMap['call'],
+		node: Node,
 	) {
 		const fnNode =
 			chosen.definition?.kind === 'fn' ? chosen.definition : undefined;

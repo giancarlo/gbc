@@ -1124,18 +1124,51 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
-	s.test('Generic constraints apply to specialized nested and threaded calls', (a: TestApi) => {
+	s.test('Bare generic stages check each emitted input', (a: TestApi) => {
+		const program = Program();
+		const numeric = 'numeric = <U: Int32 | Float64>(x: U): U { x };';
+		const first = 'first = <U: Int32 | Float64>(x: U, y: Int32): U { x };';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const source of [
+				`${numeric} main { (1, 'hi') >> numeric >> out }`,
+				`${numeric} main { (Float64(1), 'hi') >> numeric >> out }`,
+				`${numeric} main { { 'hi' } >> numeric >> out }`,
+				`${numeric} main { { Float64(1), 'hi' } >> numeric >> out }`,
+				`${first} main { 1 >> { ['hi', 0], [1, 0] } >> first >> out }`,
+				`${first} main { (['hi', 0], [1, 0]) >> first >> out }`,
+				`${first} f = (flag: Bool) { (flag ? ['hi', 0] : [1, 0]) >> first >> out }; main { f(true) }`,
+				`${first} f = (flag: Bool) { 1 >> { flag ? ['hi', 0] : [1, 0] } >> first >> out }; main { f(true) }`,
+			]) {
+				const bad = program.compile(source, { target });
+				a.equal(bad.errors.length, 1);
+				a.ok(bad.errors[0]?.message.includes('does not satisfy constraint'));
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+			}
+		}
+	});
+	s.test('Generic constraints apply to nested calls, threads and bare pipeline stages', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
-			for (const call of ['numeric(y)', 'y -> numeric()']) {
-				const source = `numeric = <U: Int32 | Float64>(x: U): U { x }; f = <T>(y: T) { ${call} >> out }`;
-				const bad = program.compile(`${source}; main { f('hi'); f('hi') }`, { target });
+			for (const call of ['numeric(y)', 'y -> numeric()', 'y >> numeric', undefined]) {
+				const numeric = 'numeric = <U: Int32 | Float64>(x: U): U { x };';
+				const source = call ? `${numeric} f = <T>(y: T) { ${call} >> out };` : numeric;
+				const invalid = call
+					? `${source} main { f('hi'); f('hi') }`
+					: `${source} main { 'hi' >> numeric >> out }`;
+				const bad = program.compile(invalid, { target });
 				a.equal(bad.errors.length, 1);
 				a.equal(bad.errors[0]?.message, `Type argument "'hi'" does not satisfy constraint "Int32 | Float64" for type parameter "U"`);
+				if (!call || call === 'y >> numeric')
+					a.equal(bad.errors[0]?.position.start, invalid.lastIndexOf('numeric'));
 				a.equal(bad.bytes, undefined);
 				a.equal(bad.ir, undefined);
 
-				const good = program.compile(`${source}; main { f(Int32(1)); f(Float64(1.5)) }`, { target });
+				const valid = call
+					? `${source} main { f(Int32(1)); f(Float64(1.5)) }`
+					: `${source} main { (1, 2) >> numeric >> out; 1.5 >> numeric >> out;
+						{ 1, 2 } >> numeric >> out; 1 >> { 1, 1.5 } >> numeric >> out }`;
+				const good = program.compile(valid, { target });
 				a.equalValues(good.errors, []);
 				if (target === 'wasm') {
 					a.assert(good.bytes);

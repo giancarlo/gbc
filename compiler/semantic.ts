@@ -1432,7 +1432,9 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		return knownEmission(specialized) ? specialized : undefined;
 	}
 
-	function stageEmissionType(stage: Node): EmissionShape | undefined {
+	function stageEmissionType(stage: Node, stream = false): EmissionShape | undefined {
+		if (stream && stage.kind === 'fn' && !stage.returnType && !stage.returnTypes && !stage.returnVariants)
+			return inferFnEmission(stage, true, streamInputs);
 		if (stage.kind === '|') {
 			const left = stageEmissionType(stage.children[0]);
 			const right = stageEmissionType(stage.children[1]);
@@ -1543,9 +1545,27 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		return fixedEmissionShape([type]);
 	}
 
+	function streamInputs(value: Node): Type[] {
+		switch (value.kind) {
+			case 'break': case 'done': return [];
+			case '(': return streamInputs(value.children[0]);
+			case ',': case '??': return value.children.flatMap(streamInputs);
+			case '?': {
+				const [, yes, no] = value.children;
+				return no ? [...streamInputs(yes), ...streamInputs(no)] : streamInputs(yes);
+			}
+			default: break;
+		}
+		const emission = value.kind === 'fn'
+			? stageEmissionType(value, true)
+			: valueEmissionType(value, true);
+		return emission ? emissionElements(emission) : [resolver(value)];
+	}
+
 	function inferFnEmission(
 		node: NodeMap['fn'],
 		contextual = false,
+		inputs?: (value: Node) => Type[],
 	): EmissionShape | undefined {
 		const stmts = node.statements ?? [];
 		if (!stmts.length) return fixedEmissionShape([]);
@@ -1555,7 +1575,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 			if (statement.kind !== 'next') continue;
 			const value = statement.children?.[0];
 			if (!value) continue;
-			const emissions = valueEmissionType(value, contextual);
+			const emissions = inputs ? fixedEmissionShape(inputs(value)) : valueEmissionType(value, contextual);
 			if (!emissions) return undefined;
 			parts.push(emissions);
 		}
@@ -2086,6 +2106,8 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		effectiveCallFunction,
 		resolveFunctionType,
 		resolveFunctionStageReturn,
+		stageEmissionType,
+		streamInputs,
 		callEmissionType,
 		specializedCallEmission,
 		threadCall,
