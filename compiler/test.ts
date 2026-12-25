@@ -914,6 +914,49 @@ main { spin(0, 0) >> out }`);
 		}
 	});
 
+	s.test('chained literal fields release temporary buffers after header reads and equality', (a: TestApi) => {
+		const field = '[outer = [x = Buffer<Int32>(4), y = 1], z = 2].outer.x';
+		for (const [expr, expected] of [
+			[`length(${field})`, '400000'],
+			[`capacity(${field})`, '400000'],
+			[`(${field} == Buffer<Int32>(4) ? 1 : 0)`, '0'],
+		]) {
+			const result = Program().compile(`spin = (i: Int32, total: Int32): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + ${expr})
+};
+main { spin(0, 0) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, [expected]);
+			a.ok(runtime.pages <= 3);
+		}
+	});
+
+	s.test('chained literal fields preserve borrows and evaluate the selected initializer once', (a: TestApi) => {
+		const field = '[outer = [x = b, y = 1], z = 2].outer.x';
+		const result = Program().compile(`make = (i: Int32): String { i >> out; next 'b\${i}' };
+main {
+	b = Buffer<Int32>(4);
+	length(${field}) >> out;
+	capacity(${field}) >> out;
+	(${field} == b ? 1 : 0) >> out;
+	other = Buffer<Int32>(4);
+	(b == other ? 1 : 0) >> out;
+	length([outer = [x = make(7), y = 1], z = 2].outer.x) >> out
+}`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['4', '4', '1', '0', '7', '2']);
+	});
+
 	s.test('length preserves borrowed literal fields and evaluates the selected initializer once', (a: TestApi) => {
 		const result = Program().compile(`make = (i: Int32): String { i >> out; next 'b\${i}' };
 main {

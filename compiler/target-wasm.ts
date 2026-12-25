@@ -2774,8 +2774,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function literalFieldValue(value: Node): Node {
-		while (value.kind === '.' && value.children[0].kind === 'data')
-			value = memberDataTarget(value.children[0], value.children[1]);
+		while (value.kind === '.') {
+			const receiver = literalFieldValue(value.children[0]);
+			if (receiver.kind !== 'data') break;
+			value = memberDataTarget(receiver, value.children[1]);
+		}
 		return value;
 	}
 
