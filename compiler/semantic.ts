@@ -1718,6 +1718,10 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 				return resolvePipeType(node);
 			case '->':
 				return resolveThreadType(node);
+			case '~': {
+				const operand = resolver(node.children[0]);
+				return isIntType(operand) ? operand : BT.Unknown;
+			}
 			case '&':
 			case '^':
 			case '<:':

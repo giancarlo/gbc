@@ -2341,16 +2341,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			}
 			case '~': {
 				const at = compileExpr(node.children[0], fn);
-				if (isInt64Type(at)) {
-					fn.body.push(OP_I64_CONST);
-					sleb128(-1, fn.body);
-					fn.body.push(OP_I64_XOR);
-					return BaseTypes.Int64;
-				}
-				fn.body.push(OP_I32_CONST);
+				const wide = isInt64Type(at);
+				fn.body.push(wide ? OP_I64_CONST : OP_I32_CONST);
 				sleb128(-1, fn.body);
-				fn.body.push(OP_I32_XOR);
-				return BaseTypes.Int32;
+				fn.body.push(wide ? OP_I64_XOR : OP_I32_XOR);
+				if (at.kind !== 'type' || !isIntType(at)) return BaseTypes.Int32;
+				normalizeNarrowInteger(at, fn);
+				return at;
 			}
 			case '|':
 			case '&':

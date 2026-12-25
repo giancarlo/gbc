@@ -598,6 +598,15 @@ export function compileLlvm<Context extends LlvmAstContext>(
 				: nonzero();
 		}
 
+		function complement(node: Nodes['~']): Value {
+			const [child] = node.children;
+			const input = expr(child);
+			const type = integer(input, child);
+			const result = value(type, `xor ${irType(type)} ${input.operand}, -1`);
+			const target = facts?.types.get(node);
+			return target ? narrow(result, type, target) : result;
+		}
+
 		function bitwiseValue(node: Nodes[keyof typeof bitwise]): Value {
 			const [left, right] = node.children;
 			const lhs = expr(left), rhs = expr(right);
@@ -2083,15 +2092,15 @@ ${members.join('\n')}
 					return dollar ?? unsupported(node);
 				case '(':
 					return expr(node.children[0]);
-				case 'negate':
-				case '~': {
+				case '~':
+					return complement(node);
+				case 'negate': {
 					const [child] = node.children;
 					const input = expr(child);
-					if (node.kind === 'negate' && isFloat(input.type) && input.tag === undefined)
+					if (isFloat(input.type) && input.tag === undefined)
 						return value(input.type, `fneg ${input.type} ${input.operand}`);
 					const type = irType(integer(input, child));
-					return value(type, node.kind === 'negate'
-						? `sub ${type} 0, ${input.operand}` : `xor ${type} ${input.operand}, -1`);
+					return value(type, `sub ${type} 0, ${input.operand}`);
 				}
 				case '!': {
 					const [child] = node.children;

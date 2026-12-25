@@ -879,6 +879,55 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			a.equal(output, expected.join(''), op);
 		}
 	});
+	for (const [type, mask, shifted] of [
+		['Uint8', '255', '127'],
+		['Uint16', '65535', '32767'],
+		['Int8', '-1', '-1'],
+		['Int16', '-1', '-1'],
+		['Uint32', '4294967295', '2147483647'],
+		['Uint64', '18446744073709551615', '9223372036854775807'],
+		['Int32', '-1', '-1'],
+		['Int64', '-1', '-1'],
+	] as const) {
+		const signed = type.startsWith('Int');
+		const width = type.endsWith('64') ? 'i64' : 'i32';
+		for (const use of ['return', 'output', 'shift']) {
+			s.test(`${type} complement: ${use}`, (a: TestApi) => {
+				const expression = use === 'shift' ? '((~x) :> 1)' : '(~x)';
+				const source = use === 'return'
+					? `f = (x: ${type}): ${type} { ~x }; main { f(${type}(0)) >> out }`
+					: `f = (x: ${type}) { ${expression} >> out }; main { f(${type}(0)) }`;
+				const wasm = Program().compile(source);
+				a.equalValues(wasm.errors, []);
+				a.assert(wasm.bytes);
+				a.ok(WebAssembly.validate(wasm.bytes));
+				let output = '';
+				runWasm(wasm.bytes, text => output += text);
+				a.equal(output, use === 'shift' ? shifted : mask);
+
+				for (const target of ['llvm', 'llvm-wasm'] as const) {
+					const result = Program().compile(source, { target });
+					a.equalValues(result.errors, []);
+					a.assert(result.ir);
+					const ir = result.ir;
+					const call = /@gb\.out\.integer\(i64 (%\w+), i1 (true|false)\)/.exec(ir);
+					a.assert(call);
+					a.equal(call[2], String(signed));
+					if (type.endsWith('8') || type.endsWith('16')) {
+						const bits = type.endsWith('8') ? 'i8' : 'i16';
+						const normalized = /(%\w+) = xor i32 %arg0, -1\s+(%\w+) = trunc i32 \1 to (i8|i16)\s+%\w+ = (sext|zext) \3 \2 to i32/.exec(ir);
+						a.assert(normalized);
+						a.equal(normalized[3], bits);
+						a.equal(normalized[4], signed ? 'sext' : 'zext');
+					}
+					if (width === 'i32')
+						a.ok(ir.includes(`${call[1]} = ${signed ? 'sext' : 'zext'} i32 `), target);
+					if (use === 'shift')
+						a.ok(ir.includes(`${signed ? 'ashr' : 'lshr'} ${width} `), target);
+				}
+			});
+		}
+	}
 	s.test('integer complement folds exactly at the safe integer boundary', (a: TestApi) => {
 		const program = Program();
 		for (const [operand, expected] of [

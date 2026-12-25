@@ -8,7 +8,7 @@ import type { CompilerAstContext, Node, NodeMap } from './node.js';
 import { argumentNodes, bindCallArguments, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, itemValue, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
-import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isNumericType, isVectorType } from './symbol-table.js';
+import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType } from './symbol-table.js';
 import type { ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
 function isFileHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['file']> {
@@ -364,8 +364,10 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 				const right = expressionType(node.children[1], context);
 				return bitwiseResultType(node.kind, left, right);
 			}
-			case '~':
-				return isInt64Type(expressionType(node.children[0], context)) ? BaseTypes.Int64 : BaseTypes.Int32;
+			case '~': {
+				const operand = expressionType(node.children[0], context);
+				return isIntType(operand) ? operand : BaseTypes.Int32;
+			}
 			case '!':
 				return BaseTypes.Bool;
 			case 'negate': {
