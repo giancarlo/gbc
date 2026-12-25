@@ -1227,12 +1227,25 @@ main {
 			}
 			for (const op of ['&', '|', '^', '<:', ':>'])
 				reject(generic(`x ${op} 1`, 'f(1.5)'), 'x', `Operator "${op}" requires integer operands`);
+			for (const [source, expected] of [
+				[pipeline('true', 'Bool { !x }'), 'false'],
+				[pipeline('2', 'Int32 { x & 1 }'), '0'],
+			] as const) {
+				const result = program.compile(source, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					a.ok(WebAssembly.validate(result.bytes));
+					const output: string[] = [];
+					runWasm(result.bytes, text => output.push(text));
+					a.equalValues(output, [expected]);
+				} else a.assert(result.ir);
+			}
 			for (const source of [
 				`export ${generic('!x', '')}`, generic('!x', 'f(true)'), nested('true'),
 				thread(true),
 				'f = <T>(x: T) { x >> Bool { $ == true } >> out }; main { f(true) }',
 				'f = <T>(x: T) { x >> out; true >> Bool { $ == true } >> out }; main { f(1) }',
-				...(target === 'wasm' ? [] : [pipeline('true', 'Bool { !x }'), pipeline('2', 'Int32 { x & 1 }')]),
 				generic('x == true', 'f(true)'), generic('x & 1', 'f(2)'), generic('x | 1', 'f(2)'),
 			]) {
 				const result = program.compile(source, { target });

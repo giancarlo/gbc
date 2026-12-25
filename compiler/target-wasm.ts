@@ -6021,8 +6021,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		const pSym = p.symbol;
 		if (isUnknownType(typeOf(pSym))) {
-			if (p.type?.kind === 'typeident') environment.types.set(pSym, typeOf(p.type.symbol));
-			else environment.types.set(pSym, inputType);
+			const declared = p.type?.kind === 'typeident' ? typeOf(p.type.symbol) : inputType;
+			environment.types.set(pSym, isUnknownType(declared) ? inputType : declared);
 		}
 		const pType = typeOf(pSym);
 		if (isUnionType(pType)) {
