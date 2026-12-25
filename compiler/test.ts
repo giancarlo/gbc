@@ -446,6 +446,42 @@ main { spin(0) >> out }`);
 			a.equal(output.reduce((sum, value) => sum + Number(value), 0), Number(total));
 		});
 	}
+	const wrapUnion = `wrap = (x: Int32 | String): own Int32 | String {
+	x >> Int32 { $ } | String { 'n\${$}' }
+};`;
+	const wrapString = `empty = (): String { '' };
+wrap = (x: Int32 | String): own String {
+	(x >> Int32 { true } | String { false })
+		? 'n\${x >> Int32 { $ } | String { 0 }}'
+		: 'n\${x >> Int32 { empty() } | String { $ }}'
+};`;
+	for (const [result, wrap, measure, mixed] of [
+		['String', wrapString, 'length(wrap(make(i)))', '444445'],
+		['union', wrapUnion, '(wrap(make(i)) >> Int32 { $ } | String { length($) })', '344445'],
+	] as const) {
+		for (const [condition, total] of [['i < 0', '688890'], ['i % 2 != 0', mixed]] as const) {
+			s.test(`owned ${result} call releases temporary union payloads: ${condition}`, (a: TestApi) => {
+				checkBorrowedCall(a, `${wrap}
+make = (i: Int32): own Int32 | String { ${condition} ? 0 : 'v\${i}' };
+spin = (i: Int32, total: Int32): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + ${measure})
+};
+main { spin(0, 0) >> out }`, [total]);
+			});
+		}
+	}
+	s.test('owned union result survives allocation and preserves named inputs', (a: TestApi) => {
+		checkBorrowedCall(a, `${wrapUnion}
+make = (i: Int32): own Int32 | String { i >> out; next i < 0 ? 0 : 'v\${i}' };
+main {
+	x = make(4);
+	wrap(x) >> Int32 { $ >> out } | String { $ >> out };
+	r = wrap(make(9));
+	wrap(x) >> Int32 { $ >> out } | String { $ >> out };
+	r >> Int32 { $ >> out } | String { $ >> out };
+	x >> Int32 { $ >> out } | String { $ >> out }
+}`, ['4', 'nv4', '9', 'nv4', 'nv9', 'v4']);
+	});
 	s.test('scalar calls preserve named unions and evaluate fresh arguments once', (a: TestApi) => {
 		checkBorrowedCall(a, `${unionSize}
 make = (i: Int32): own Int32 | String { i >> out; next i < 0 ? 0 : 'v\${i}' };
