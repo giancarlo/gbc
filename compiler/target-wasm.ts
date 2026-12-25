@@ -4286,8 +4286,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileBufferCap(args: Node | undefined, fn: FuncBuilder): Type {
 		const [bNode] = bufArgList(args);
 		if (!bNode) throw new Error('capacity(buffer) requires an argument');
-		compileExpr(bNode, fn);
-		if (ownableExpr(bNode, fn)) {
+		const value = literalFieldValue(bNode);
+		compileExpr(value, fn);
+		if (ownableExpr(value, fn)) {
 			const scratch = allocLocal(fn, I32);
 			fn.body.push(OP_LOCAL_TEE);
 			uleb128(scratch, fn.body);

@@ -326,6 +326,43 @@ main { item: Item = [text = 'v\${1}']; inspect(item) }`);
 	});
 
 	const field = (value: string) => `[x = ${value}, y = 1].x`;
+	const buffer = 'Buffer<Int32>(4)';
+	[buffer, field(buffer), field(field(buffer))].forEach(value => {
+		s.test(`capacity reclaims temporaries: ${value}`, (a: TestApi) => {
+			const result = Program().compile(`spin = (i: Int32, total: Int32): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + capacity(${value}))
+};
+main { spin(0, 0) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['400000']);
+			a.ok(runtime.pages <= 3);
+		});
+	});
+
+	s.test('capacity evaluates selected initializers once and preserves borrowed buffers', (a: TestApi) => {
+		const result = Program().compile(`size = (i: Int32): Int32 { i >> out; next i };
+check = (b: Buffer<Int32>) {
+	capacity([x = Buffer<Int32>(size(5)), y = 1].x) >> out;
+	capacity(b) >> out;
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['5', '5', '4', '7']);
+	});
+
 	const fieldPairs = (value: string, other: string) =>
 		[field(value), field(field(value))].flatMap(selected => [
 			[selected, other],
