@@ -421,40 +421,43 @@ main { check(Buffer<Int32>(4)) }`);
 	set(b, 0, 'v\${i}');
 	next b
 };`;
-	['make(i)', field('make(i)')].forEach(value => {
-		s.test(`length releases owned buffer elements: ${value}`, (a: TestApi) => {
-			const result = Program().compile(`${makeStrings}
+	['length', 'capacity'].forEach(query => {
+		for (const value of ['make(i)', field('make(i)')]) {
+			s.test(`${query} releases owned buffer elements: ${value}`, (a: TestApi) => {
+				const result = Program().compile(`${makeStrings}
 spin = (i: Int32, total: Int32): Int32 {
-	i >= 100000 ? total : spin(i + 1, total + length(${value}))
+	i >= 100000 ? total : spin(i + 1, total + ${query}(${value}))
 };
 main { spin(0, 0) >> out }`);
-			a.equalValues(result.errors, []);
-			a.assert(result.bytes);
-			a.ok(WebAssembly.validate(result.bytes));
-			const output: string[] = [];
-			const runtime = runWasm(result.bytes, text => output.push(text));
-			a.equal(runtime.exitCode, 0);
-			a.equalValues(output, ['100000']);
-			a.ok(runtime.pages <= 3);
-		});
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, ['100000']);
+				a.ok(runtime.pages <= 3);
+			});
+		}
 	});
 
-	s.test('length preserves borrowed buffer elements', (a: TestApi) => {
+	s.test('length and capacity preserve borrowed buffer elements', (a: TestApi) => {
 		const result = Program().compile(`${makeStrings}
 check = (b: Buffer<String>) {
 	length(b) >> out;
+	capacity(b) >> out;
 	other = make(2);
 	get(b, 0) >> out;
 	get(other, 0) >> out
 };
-main { check(make(1)) }`);
+main { check(transfer(make(1), Array<String>(4))) }`);
 		a.equalValues(result.errors, []);
 		a.assert(result.bytes);
 		a.ok(WebAssembly.validate(result.bytes));
 		const output: string[] = [];
 		const runtime = runWasm(result.bytes, text => output.push(text));
 		a.equal(runtime.exitCode, 0);
-		a.equalValues(output, ['1', 'v1', 'v2']);
+		a.equalValues(output, ['1', '4', 'v1', 'v2']);
 	});
 
 	const fieldPairs = (value: string, other: string) =>

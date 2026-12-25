@@ -2769,32 +2769,29 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return value;
 	}
 
-	function emitHeaderLength(args: Node, fn: FuncBuilder): Type {
-		// Runtime-length collection: the count is the header word.
+	function emitCollectionHeader(args: Node, offset: number, fn: FuncBuilder): Type {
 		const value = literalFieldValue(args);
 		const type = compileExpr(value, fn);
-		if (ownableExpr(value, fn)) {
-			const scratch = allocLocal(fn, I32);
+		const scratch = ownableExpr(value, fn) ? allocLocal(fn, I32) : undefined;
+		if (scratch !== undefined) {
 			fn.body.push(OP_LOCAL_TEE);
 			uleb128(scratch, fn.body);
-			fn.body.push(OP_I32_LOAD);
-			uleb128(2, fn.body);
-			uleb128(0, fn.body);
-			emitDataMemberFrees(() => emitLoadLocal(scratch, fn), type, fn);
-			emitLoadLocal(scratch, fn);
-			emitFixedCall(fn, freeBuilderIdx);
-			return BaseTypes.Int32;
 		}
 		fn.body.push(OP_I32_LOAD);
 		uleb128(2, fn.body);
-		uleb128(0, fn.body);
+		uleb128(offset, fn.body);
+		if (scratch !== undefined) {
+			emitDataMemberFrees(() => emitLoadLocal(scratch, fn), type, fn);
+			emitLoadLocal(scratch, fn);
+			emitFixedCall(fn, freeBuilderIdx);
+		}
 		return BaseTypes.Int32;
 	}
 
 	function compileLength(args: Node | undefined, fn: FuncBuilder): Type {
 		if (!args) throw new Error('length() requires an argument');
 		const size = staticLength(inferType(args, fn));
-		if (size === undefined) return emitHeaderLength(args, fn);
+		if (size === undefined) return emitCollectionHeader(args, 0, fn);
 		emitConst(size, fn);
 		return BaseTypes.Int32;
 	}
@@ -4325,23 +4322,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileBufferCap(args: Node | undefined, fn: FuncBuilder): Type {
 		const [bNode] = bufArgList(args);
 		if (!bNode) throw new Error('capacity(buffer) requires an argument');
-		const value = literalFieldValue(bNode);
-		compileExpr(value, fn);
-		if (ownableExpr(value, fn)) {
-			const scratch = allocLocal(fn, I32);
-			fn.body.push(OP_LOCAL_TEE);
-			uleb128(scratch, fn.body);
-			fn.body.push(OP_I32_LOAD);
-			uleb128(2, fn.body);
-			uleb128(4, fn.body);
-			emitLoadLocal(scratch, fn);
-			emitFixedCall(fn, freeBuilderIdx);
-			return BaseTypes.Int32;
-		}
-		fn.body.push(OP_I32_LOAD);
-		uleb128(2, fn.body);
-		uleb128(4, fn.body);
-		return BaseTypes.Int32;
+		return emitCollectionHeader(bNode, 4, fn);
 	}
 
 	function compileBufferTransfer(args: Node | undefined, fn: FuncBuilder): Type {
