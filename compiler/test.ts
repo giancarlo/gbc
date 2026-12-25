@@ -1308,6 +1308,60 @@ main {
 		);
 	});
 
+	s.test('GBM imports preserve numeric returns and signed branches', (a: TestApi) => {
+		for (const [type, literal, expected] of [
+			['Int64', '-4503599627370497', 'ret i64 -4503599627370497'],
+			['Float64', '-1e100', 'ret double 0xD4B249AD2594C37D'],
+			['Float64', '-0.0', 'ret double 0x8000000000000000'],
+		] as const) {
+			const lib = `export read = (): ${type} { ${literal} };`;
+			const built = Program({
+				sys: {
+					readFile: () => lib,
+					readBytes: path => { throw new Error(`ENOENT: ${path}`); },
+				},
+			}).buildLibrary('/lib.gb');
+			a.equalValues(built.errors, []);
+			const bundle = built.bundle;
+			a.assert(bundle);
+			for (const ext of ['gb', 'gbm']) {
+				const map = `#importmap { @fixture = './lib.${ext}'; }`;
+				const program = Program({
+					sys: {
+						readFile(path) {
+							if (path === '/lib.gb') return lib;
+							if (path === '/branch.gb') return `${map}
+								choose = (): Int32 { @fixture.read() < 0 ? 11 : 22 };
+								main { choose() >> out }`;
+							return `${map}
+								main { @fixture.read() >> out }`;
+						},
+						readBytes: () => bundle,
+					},
+				});
+				for (const target of ['llvm', 'llvm-wasm'] as const) {
+					const result = program.compileFile('/main.gb', { target });
+					a.equalValues(result.errors, []);
+					a.ok(result.ir?.includes(expected));
+					if (type !== 'Int64') continue;
+					const branch = program.compileFile('/branch.gb', { target });
+					a.equalValues(branch.errors, []);
+					a.assert(branch.ir);
+					a.ok(branch.ir.includes(expected));
+					a.ok(/icmp slt i64 .*\s+br i1 .*label %return.true\d+, label %return.false\d+\s+return.true\d+:\s+ret i32 11\s+return.false\d+:\s+ret i32 22/.test(branch.ir));
+				}
+				if (type !== 'Int64') continue;
+				const wasm = program.compileFile('/main.gb');
+				a.equalValues(wasm.errors, []);
+				a.assert(wasm.bytes);
+				a.ok(WebAssembly.validate(wasm.bytes));
+				let output = '';
+				runWasm(wasm.bytes, value => output += value);
+				a.equal(output, literal);
+			}
+		}
+	});
+
 	s.test('omits module source text from gbm bundles', (a: TestApi) => {
 		const source = `export identity = (value: Int32): Int32 {
 			value

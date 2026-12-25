@@ -202,6 +202,36 @@ export default spec('sdk', s => {
 		a.assert(first !== moduleClosureHash('other', ['a', 'b']));
 	});
 
+	s.test('GBM preserves scalar and array numbers exactly', (a: TestApi) => {
+		const numbers = [
+			-0, -1e100, -(2 ** 52), -(2 ** 52 + 1), Number.MIN_SAFE_INTEGER,
+			Number.MAX_SAFE_INTEGER, 0, 42, -0.25, 1.5,
+		];
+		for (const scalar of numbers) {
+			const root = { ...modulePosition, kind: 'root' as const, children: [], scalar, numbers: [scalar] };
+			const graph = createModuleGraph({ path: 'app', hash: 'app', root });
+			const bytes = moduleBytes([graph]);
+			const bundle = decodeModuleBundle(bytes);
+			const saved = bundle.modules.get('app');
+			a.assert(saved);
+			const fields = new Map<string, unknown>(Object.entries(materializeModuleGraph(saved, 'app').root));
+			a.ok(Object.is(fields.get('scalar'), scalar));
+			const array = fields.get('numbers');
+			a.assert(Array.isArray(array));
+			a.ok(Object.is(array[0], scalar));
+			a.equalValues([...encodeModuleBundle(bundle)], [...bytes]);
+		}
+	});
+
+	s.test('GBM rejects negative zero in an existing integer field', (a: TestApi) => {
+		const root = { ...modulePosition, kind: 'root' as const, children: [], scalar: 42 };
+		const graph = createModuleGraph({ path: 'app', hash: 'app', root });
+		const scalar = graph.values[graph.root]?.find(v => v.t === ModuleTag.Int && v.n === 42);
+		a.assert(scalar?.t === ModuleTag.Int);
+		scalar.n = -0;
+		a.throws(() => moduleBytes([graph]), { message: 'gbm: field does not match its wire type' });
+	});
+
 	s.test('GBM round trips canonical nodes, shared identity and named graph references', (a: TestApi) => {
 		const graph = moduleFixture('app', ['library']);
 		const bytes = moduleBytes([graph, moduleFixture('library')]);

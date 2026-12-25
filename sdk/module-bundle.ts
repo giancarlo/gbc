@@ -380,7 +380,8 @@ function wireOf(e: ModuleValue): Wire {
 		case ModuleTag.Null:
 			return Wire.Null;
 		case ModuleTag.Int:
-			return !e.float && Number.isInteger(e.n) ? Wire.Int : Wire.Float;
+			return !e.float && Number.isInteger(e.n) && !Object.is(e.n, -0) &&
+				e.n >= -(2 ** 52) && e.n < 2 ** 52 ? Wire.Int : Wire.Float;
 		case ModuleTag.Str:
 			return Wire.Str;
 		case ModuleTag.True:
@@ -410,7 +411,7 @@ function writeVal(w: Writer, e: ModuleValue, base: number, count: number, depth 
 	switch (e.t) {
 		case ModuleTag.Int: {
 			const n = e.n;
-			if (!e.float && Number.isInteger(n)) {
+			if (wireOf(e) === Wire.Int) {
 				w.u8(0);
 				writeSigned(w, n);
 			} else {
@@ -452,7 +453,7 @@ function writeTypedVal(w: Writer, e: ModuleValue, wire: Wire, base: number, coun
 			if (wire === wireOf(e)) return;
 			break;
 		case ModuleTag.Int:
-			if (wire === Wire.Int && !e.float) return writeSigned(w, e.n);
+			if (wire === Wire.Int && wireOf(e) === Wire.Int) return writeSigned(w, e.n);
 			if (wire === Wire.Float) return w.f64(e.n);
 			break;
 		case ModuleTag.Str:
