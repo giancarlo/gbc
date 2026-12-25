@@ -139,7 +139,7 @@ declare const WebAssembly: {
 	};
 };
 
-function checkBorrowedCall(a: TestApi, src: string, expected: string[]) {
+function runBorrowedCall(a: TestApi, src: string) {
 	const result = Program().compile(src);
 	a.equalValues(result.errors, []);
 	a.assert(result.bytes);
@@ -147,8 +147,12 @@ function checkBorrowedCall(a: TestApi, src: string, expected: string[]) {
 	const output: string[] = [];
 	const runtime = runWasm(result.bytes, text => output.push(text));
 	a.equal(runtime.exitCode, 0);
-	a.equalValues(output, expected);
 	a.ok(runtime.pages <= 3);
+	return output;
+}
+
+function checkBorrowedCall(a: TestApi, src: string, expected: string[]) {
+	a.equalValues(runBorrowedCall(a, src), expected);
 }
 
 const borrowingUnionResults = spec('Borrowing arguments for owned union results', s => {
@@ -422,6 +426,7 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`, ['0', '4
 
 const borrowingUnionInputs = spec('Borrowing union arguments', s => {
 	const unionSize = `size = (x: Int32 | String): Int32 { x >> Int32 { $ } | String { length($) } };`;
+	const printSize = `size = (x: Int32 | String): Void { x >> Int32 { $ >> out } | String { length($) >> out } };`;
 	for (const [condition, total] of [['i < 0', '588890'], ['i % 2 != 0', '294445']] as const) {
 		s.test(`scalar call releases temporary union payloads: ${condition}`, (a: TestApi) => {
 			checkBorrowedCall(a, `${unionSize}
@@ -430,6 +435,15 @@ spin = (i: Int32, total: Int32): Int32 {
 	i >= 100000 ? total : spin(i + 1, total + size(make(i)))
 };
 main { spin(0, 0) >> out }`, [total]);
+		});
+		s.test(`Void call releases temporary union payloads: ${condition}`, (a: TestApi) => {
+			const output = runBorrowedCall(a, `${printSize}
+make = (i: Int32): own Int32 | String { ${condition} ? 0 : 'v\${i}' };
+spin = (i: Int32): Int32 { size(make(i)); next i >= 99999 ? i : spin(i + 1) };
+main { spin(0) >> out }`);
+			a.equal(output.pop(), '99999');
+			a.equal(output.length, 100000);
+			a.equal(output.reduce((sum, value) => sum + Number(value), 0), Number(total));
 		});
 	}
 	s.test('scalar calls preserve named unions and evaluate fresh arguments once', (a: TestApi) => {
@@ -440,6 +454,17 @@ main {
 	size(x) >> out;
 	size(make(9)) >> out;
 	size(x) >> out;
+	x >> Int32 { $ >> out } | String { $ >> out }
+}`, ['4', '2', '9', '2', '2', 'v4']);
+	});
+	s.test('Void calls preserve named unions and evaluate fresh arguments once', (a: TestApi) => {
+		checkBorrowedCall(a, `${printSize}
+make = (i: Int32): own Int32 | String { i >> out; next i < 0 ? 0 : 'v\${i}' };
+main {
+	x = make(4);
+	size(x);
+	size(make(9));
+	size(x);
 	x >> Int32 { $ >> out } | String { $ >> out }
 }`, ['4', '2', '9', '2', '2', 'v4']);
 	});

@@ -7060,7 +7060,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const type = params[i]?.type;
 			if (takesOwnership(i)) return;
 			if (type && isUnionType(type))
-				return scalarOrVoid && ret?.kind === 'type' && ret.family !== 'void' && typeOwnsHeap(type) ? drops : undefined;
+				return scalarOrVoid && typeOwnsHeap(type) ? drops : undefined;
 			if (!supportsArgumentDrops(type)) return;
 			return scalarOrVoid || ownedResult || ownedUnion ? drops : undefined;
 		};
