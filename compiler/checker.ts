@@ -553,21 +553,27 @@ export function checker({
 		return genericFunction(fn) || (fn?.kind === 'function' && fn.overloads?.some(genericFunction));
 	}
 
-	function specializeCall(node: NodeMap['call'], resolve: typeof resolver, thread = false) {
+	function specializeCall(
+		node: NodeMap['call'],
+		resolve: typeof resolver,
+		resolveThreadArg?: typeof resolver,
+	) {
 		const [callee, actual] = node.children;
 		const fn = resolveType(callee);
 		if (fn?.kind !== 'function') return;
-		const chosen = selectCallFunction(fn, actual, resolve);
+		const resolveArg = resolveThreadArg ?? resolve;
+		const chosen = selectCallFunction(fn, actual, resolveArg);
 		if (!chosen) return;
-		if (!thread && !genericFunction(chosen)) {
-			if (resolve === resolver || chosen.definition?.kind !== 'fn') return;
+		const ordinaryCall = !resolveThreadArg && !genericFunction(chosen);
+		if (ordinaryCall && (resolve === resolver || chosen.definition?.kind !== 'fn')) return;
+		let argTypes: Type[];
+		if (resolve !== resolver && (ordinaryCall || resolveThreadArg)) {
 			const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(actual));
 			if (bound.errors.length) return;
-			const types = bound.arguments.map(arg => arg ? resolve(arg) : BT.Unknown);
-			if (!types.some(isTypeParam)) checkCallArgs(chosen, types, node, bound.arguments, true);
-			return;
-		}
-		const argTypes = callArgumentTypes(chosen, actual, resolve);
+			argTypes = bound.arguments.map(arg => arg ? resolveArg(arg) : BT.Unknown);
+			if (!argTypes.some(isTypeParam)) checkCallArgs(chosen, argTypes, node, bound.arguments, true);
+			if (ordinaryCall) return;
+		} else argTypes = callArgumentTypes(chosen, actual, resolveArg);
 		specialize(chosen, argTypes);
 		return { chosen, argTypes };
 	}
@@ -576,7 +582,7 @@ export function checker({
 		if (node.kind === 'call') {
 			specializeCall(node, resolve);
 		} else if (node.kind === '->') {
-			if (node.children.some(genericStage)) checkThread(node, resolve);
+			if (resolve !== resolver || node.children.some(genericStage)) checkThread(node, resolve);
 		} else if (node.kind === '>>') {
 			const [source, ...stages] = node.children;
 			if (!source) return;
@@ -663,7 +669,7 @@ export function checker({
 			const threadArgCount =
 				spreadCarrier && carrier.kind === ',' ? carrier.children.length : 1;
 			const resolved = resolve
-				? specializeCall(call, arg => arg === carrier && carrierType ? carrierType : resolve(arg), true)
+				? specializeCall(call, resolve, arg => arg === carrier && carrierType ? carrierType : resolve(arg))
 				: checkCall(call, threadArgCount);
 			if (!resolved) continue;
 			const emission = specializedCallEmission(
