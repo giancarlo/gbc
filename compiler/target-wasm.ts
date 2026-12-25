@@ -705,8 +705,8 @@ function fnSignature(fn: SymbolMap['function']): {
 	return { params, results };
 }
 
-function isBufferType(t: Type | undefined): boolean {
-	return t?.kind === 'type' && t.family === 'buffer';
+function supportsArgumentDrops(t: Type | undefined): boolean {
+	return !!t && (isInlineData(t) || isStringType(t) || (t.kind === 'type' && t.family === 'buffer'));
 }
 
 function isStringType(t: Type): boolean {
@@ -5897,7 +5897,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (ret && isUnionType(ret) && calleeCannotRetain(signature)) {
 			const owned = ownership.ownedParameters(signature, environment);
 			if (signature.parameters?.some((p, i) =>
-				p.ownership !== 'own' && !owned?.[i] && isBufferType(p.type)
+				p.ownership !== 'own' && !owned?.[i] && supportsArgumentDrops(p.type)
 			)) return;
 		}
 		const argList = argListFromCall(callNode.children[1]);
@@ -7058,14 +7058,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const argumentDrops = (i: number) => {
 			if (!emitCall || calleeSym.flags & Flags.External) return;
 			const type = params[i]?.type;
-			if (!type || takesOwnership(i)) return;
-			if (ownedUnion && isBufferType(type)) return drops;
-			if (
-				isInlineData(type) ||
-				isStringType(type) ||
-				(type.kind === 'type' && type.family === 'buffer')
-			)
-				return scalarOrVoid || ownedResult ? drops : undefined;
+			if (!supportsArgumentDrops(type) || takesOwnership(i)) return;
+			return scalarOrVoid || ownedResult || ownedUnion ? drops : undefined;
 		};
 		withBoundArguments(params, bindCallArguments(params, argListFromCall(args)), fn, resolved => {
 			resolved.forEach((a, i) => {
