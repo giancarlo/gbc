@@ -511,6 +511,11 @@ export function checker({
 				case '<=':
 				case '>':
 				case '>=':
+				case '+':
+				case '-':
+				case '*':
+				case '/':
+				case '%':
 					return numberBinaryOperator(node, resolve);
 				case '|':
 				case '&':

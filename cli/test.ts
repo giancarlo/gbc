@@ -1644,7 +1644,7 @@ main {
 				{
 					name: 'vectors',
 					source: `identity = <T>(x: T): T { x };
-rem = <T>(a: T, b: T): T { a % b };
+divide = <T>(a: T, b: T): T { a / b };
 choose = (n: Int32): Vector<Float32> | own String { n > 0 ? Vector<Float32>(n) : '\${n}text' };
 main {
 	buffer = Buffer<Float32>(9);
@@ -1655,7 +1655,7 @@ main {
 	simd.store(buffer, 5, v);
 	get(buffer, 5) >> out; get(buffer, 6) >> out; get(buffer, 7) >> out; get(buffer, 8) >> out;
 	simd.sum(v + one) >> out; simd.sum(v - one) >> out; simd.sum(v * half) >> out;
-	simd.sum(v / half) >> out; simd.sum(rem(v, half)) >> out;
+	simd.sum(v / half) >> out; simd.sum(divide(v, half)) >> out;
 	simd.sum(Vector<Float32>(Uint32(4294967295))) >> out;
 	simd.sum(Vector<Float32>(Int64(2147483648)) / Vector<Float32>(Int64(1073741824))) >> out;
 	simd.sum(Vector<Float32>(Uint64(9223372036854775808)) / Vector<Float32>(Int64(4611686018427387904))) >> out;

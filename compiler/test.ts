@@ -1236,7 +1236,16 @@ main {
 				reject(`f = <T>(x: T) { (${expr}) >> out }; g = <U>(y: U) { f(y) }; main { g(true) }`, expr, message);
 				a.equalValues(program.compile(`export ${generic(expr, '')}`, { target }).errors, []);
 			}
+			for (const op of ['+', '-', '*', '/', '%'])
+				reject(generic(`x ${op} 1`, 'f(true)'), 'x', `Operator "${op}" cannot be applied to types "Bool" and "Int32".`);
+			for (const calls of ['f(1.5)', 'f(2); f(1.5)'])
+				reject(generic('x % 1', calls), 'x', 'modulo requires integer operands');
+			reject(generic('x / 0', 'f(2)'), '0', 'division by zero');
+			reject(generic('x % 0', 'f(2)'), '0', 'modulo by zero');
+			reject(generic('x % x', 'f(Vector<Float32>(1))'), 'x', 'Operator "%" cannot be applied to types "Vector<Float32>" and "Vector<Float32>".');
+			a.equalValues(program.compile(`export ${generic('x % 1', '')}`, { target }).errors, []);
 			for (const [source, expected] of [
+				[generic('x % 2', 'f(3)'), '1'],
 				[generic('x < 1', 'f(2)'), 'false'],
 				[generic('x <= 1', 'f(2)'), 'false'],
 				[generic('x > 1', 'f(2)'), 'true'],
