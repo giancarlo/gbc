@@ -2080,7 +2080,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return undefined;
 	}
 
-	function compileTernary(node: NodeMap['?'], fn: FuncBuilder): Type {
+	function compileTernary(node: NodeMap['?'], fn: FuncBuilder, target?: ResolvedType): Type {
 		const cond = node.children[0];
 		const thenBranch = node.children[1];
 		const elseBranch = node.children[2];
@@ -2120,6 +2120,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				effective,
 				isBottom,
 				fn,
+				target,
 			);
 		} finally {
 			fn.pipeValue = savedPipeValue;
@@ -2132,13 +2133,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		effective: Type,
 		isBottom: (n: Node) => boolean,
 		fn: FuncBuilder,
+		target?: ResolvedType,
 	): Type {
 		if (isUnionType(effective)) {
 			const payloadLocal = allocLocal(fn, unionPayloadWasm(effective));
 			const tagLocal = allocLocal(fn, I32);
 			const emitBranch = (branch: Node) => {
-				const t = compileExpr(branch, fn);
+				let t = compileExpr(branch, fn, target);
 				if (isBottom(branch)) return;
+				if (branch.kind === 'string' && target?.family === 'union') {
+					const literal = literalType(branch);
+					if (literal && target.members.some(m => memberKey(m) === memberKey(literal)))
+						t = literal;
+				}
 				coerceFallbackValue(t, effective, fn);
 				fn.body.push(OP_LOCAL_SET);
 				uleb128(tagLocal, fn.body);
@@ -2277,7 +2284,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	function compileExpr(node: Node, fn: FuncBuilder): Type {
+	function compileExpr(node: Node, fn: FuncBuilder, target?: ResolvedType): Type {
 		const evaluated = evaluatedArguments.get(fn)?.get(node);
 		if (evaluated) {
 			for (const local of evaluated.locals) emitLoadLocal(local, fn);
@@ -2367,7 +2374,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					fn,
 				);
 			case '?':
-				return compileTernary(node, fn);
+				return compileTernary(node, fn, target);
 			case '??':
 				return compileFallbackValue(node, fn);
 			case '>>':
@@ -5360,7 +5367,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		originalSource: Node,
 		fn: FuncBuilder,
 	): Type {
-		let sourceType = compileExpr(source, fn);
+		let sourceType = compileExpr(source, fn, originalUnion);
 		if (
 			originalUnion &&
 			isUnionType(originalUnion) &&

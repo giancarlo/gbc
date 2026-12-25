@@ -164,6 +164,24 @@ export default spec('Language Reference', s => {
 		a.equal(result.checkpoint.done, true);
 	});
 
+	([
+		["b ? 'hello' : 1", ['hello', '1']],
+		["b ? 1 : 'hello'", ['1', 'hello']],
+		["b ? 'yes' : 'no'", ['yes', 'no']],
+	] satisfies [string, string[]][]).forEach(([expression, expected]) => {
+		s.test(`ternary preserves String literals: ${expression}`, (a: TestApi) => {
+			const result = Program().compile(`f = (b: Bool) { ${expression} };
+main { f(true) >> out; f(false) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, expected);
+		});
+	});
+
 	for (const expression of [
 		'n > 1 ? Int64(5) : pick(n)',
 		'n <= 1 ? pick(n) : Int64(5)',
