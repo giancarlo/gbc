@@ -240,6 +240,7 @@ const OP_I32_OR = 0x72;
 const OP_I32_XOR = 0x73;
 const OP_I32_SHL = 0x74;
 const OP_I32_SHR_S = 0x75;
+const OP_I32_SHR_U = 0x76;
 const OP_SELECT = 0x1b;
 
 const OP_F64_ADD = 0xa0;
@@ -1901,9 +1902,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function bitwiseOpcode(
 		kind: '|' | '&' | '^' | '<:' | ':>',
-		useWide: boolean,
+		type: Type,
 	): number {
-		if (useWide)
+		if (isInt64Type(type))
 			return kind === '|'
 				? OP_I64_OR
 				: kind === '&'
@@ -1913,6 +1914,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 						: kind === '<:'
 							? OP_I64_SHL
 							: OP_I64_SHR_S;
+		if (kind === ':>' && isUintType(type)) return OP_I32_SHR_U;
 		return kind === '|'
 			? OP_I32_OR
 			: kind === '&'
@@ -1930,14 +1932,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type {
 		const lhs = node.children[0];
 		const rhs = node.children[1];
-		const useWide =
-			isInt64Type(inferType(lhs, fn)) || isInt64Type(inferType(rhs, fn));
+		const type = inferType(node, fn);
+		const useWide = isInt64Type(type);
 		const actualLt = compileExpr(lhs, fn);
 		if (useWide) coerceToInt64(actualLt, fn);
 		const actualRt = compileExpr(rhs, fn);
 		if (useWide) coerceToInt64(actualRt, fn);
-		fn.body.push(bitwiseOpcode(node.kind, useWide));
-		return useWide ? BaseTypes.Int64 : BaseTypes.Int32;
+		fn.body.push(bitwiseOpcode(node.kind, type));
+		return type;
 	}
 
 	function compileLogical(

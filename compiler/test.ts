@@ -970,6 +970,44 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('right shifts use the signedness of the left operand', (a: TestApi) => {
+		const source = `half = (x: Uint32): Uint32 { x :> Uint32(1) };
+literal = (x: Uint32): Uint32 { x :> 1 };
+chained = (x: Uint32): Uint32 { (x :> 0) :> 1 };
+shift = (x: Uint32, n: Uint32): Uint32 { x :> n };
+masked = (x: Uint32): Uint32 { (x & Uint32(4294967295)) :> 1 };
+signed = (x: Int32): Int32 { x :> Uint32(1) };
+signedChain = (x: Int32): Int32 { (x :> Uint32(0)) :> 1 };
+wide = (x: Int64): Int64 { x :> 1 };
+main {
+	(half(Uint32(4000000000)) == Uint32(2000000000)) >> out;
+	(literal(Uint32(4000000000)) == Uint32(2000000000)) >> out;
+	(masked(Uint32(4000000000)) == Uint32(2000000000)) >> out;
+	(chained(Uint32(4000000000)) == Uint32(2000000000)) >> out;
+	(shift(Uint32(4294967295), Uint32(31)) == Uint32(1)) >> out;
+	(shift(Uint32(4294967295), Uint32(33)) == Uint32(2147483647)) >> out;
+	signed(0 - 4) >> out;
+	signedChain(0 - 4) >> out;
+	wide(Int64(0 - 4)) >> out
+}`;
+		const program = Program();
+		const wasm = program.compile(source);
+		a.equalValues(wasm.errors, []);
+		a.assert(wasm.bytes);
+		a.ok(WebAssembly.validate(wasm.bytes));
+		let output = '';
+		runWasm(wasm.bytes, value => output += value);
+		a.equal(output, 'truetruetruetruetruetrue-2-2-2');
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			const result = program.compile(source, { target });
+			a.equalValues(result.errors, []);
+			a.assert(result.ir);
+			a.equal(result.ir.match(/lshr i32/g)?.length, 6);
+			a.ok(/(%\w+) = and i32 %\w+, 31\s+%\w+ = lshr i32 %\w+, \1\b/.test(result.ir));
+			a.equal(result.ir.match(/ashr i32/g)?.length, 3);
+			a.ok(result.ir.includes('ashr i64'));
+		}
+	});
 	s.test('logical operators require Bool operands on every target', (a: TestApi) => {
 		const program = Program();
 		const main = (expr: string) => `main { (${expr}) >> out }`;

@@ -21,6 +21,7 @@ import {
 	isNumericType,
 	isVectorType,
 	numberLiteralType,
+	bitwiseResultType,
 	numericResultType,
 	unifyTypeParam,
 } from './symbol-table.js';
@@ -1362,7 +1363,7 @@ export function createSemanticContext(readOnly = false) {
 	function resolveBitwiseType(node: InfixNode): Type {
 		const lType = resolver(node.children[0]);
 		const rType = resolver(node.children[1]);
-		return numericResultType(lType, rType) ?? BT.Int32;
+		return bitwiseResultType(node.kind, lType, rType);
 	}
 
 	function resolveDefType(node: NodeMap['def']): Type | undefined {

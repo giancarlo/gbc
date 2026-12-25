@@ -604,10 +604,12 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			const type = integerType(lhs, rhs, node);
 			const first = coerce(lhs, type, left);
 			let second = coerce(rhs, type, right);
-			const opcode = bitwise[node.kind];
-			if (opcode === 'shl' || opcode === 'ashr')
+			const result = type === 'i32' && scalar(facts?.types.get(node)) === 'u32' ? 'u32' : type;
+			const opcode = node.kind === ':>' && result === 'u32'
+				? 'lshr' : bitwise[node.kind];
+			if (node.kind === '<:' || node.kind === ':>')
 				second = register(`and ${type} ${second}, ${type === 'i32' ? 31 : 63}`);
-			return value(type, `${opcode} ${type} ${first}, ${second}`);
+			return value(result, `${opcode} ${type} ${first}, ${second}`);
 		}
 
 		function payload(pointer: string): string {
