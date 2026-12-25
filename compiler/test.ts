@@ -165,6 +165,29 @@ export default spec('Language Reference', s => {
 	});
 
 	([
+		["Int32 { 'hello' } | Bool { 1 }", ['hello', '1', '99']],
+		["Int32 { 1 } | Bool { 'hello' }", ['1', 'hello', '99']],
+	] satisfies [string, string[]][]).forEach(([arms, expected]) => {
+		for (const signature of ['direct', '', ': own String | Int32']) {
+			s.test(`mixed dispatch ${signature || 'inferred'}: ${arms}`, (a: TestApi) => {
+				const body = signature === 'direct'
+					? `main { pick(1) >> ${arms} >> out; pick(0) >> ${arms} >> out; 99 >> out }`
+					: `f = (n: Int32)${signature} { pick(n) >> ${arms} };
+main { f(1) >> out; f(0) >> out; 99 >> out }`;
+				const result = Program().compile(`pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };
+${body}`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, expected);
+			});
+		}
+	});
+
+	([
 		["b ? 'hello' : 1", ['hello', '1']],
 		["b ? 1 : 'hello'", ['1', 'hello']],
 		["b ? 'yes' : 'no'", ['yes', 'no']],

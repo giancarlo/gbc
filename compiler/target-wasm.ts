@@ -5359,6 +5359,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const r = tryInlinePipeCall(source, stages, fn);
 			if (r.kind === 'done') return BaseTypes.Void;
 			if (r.kind === 'stop') break;
+			if (r.stages.length > stages.length) originalUnion = undefined;
 			source = r.source;
 			stages = r.stages;
 		}
