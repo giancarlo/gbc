@@ -949,6 +949,34 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('Buffer capacity requires Int32 before emission', (a: TestApi) => {
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const capacity of ['Int64(1)', '1.5', 'true', '1']) {
+				for (const source of [
+					`main { b = Buffer<Int32>(${capacity}); length(b) >> out }`,
+					`main { length(Buffer<Int32>(${capacity})) >> out }`,
+					`f = <T>(x: T) { length(Buffer<Int32>(x)) }; main { f(${capacity}) >> out }`,
+				]) {
+					const result = program.compile(source, { target });
+					if (capacity === '1') {
+						a.equalValues(result.errors, []);
+						if (target === 'wasm') {
+							a.assert(result.bytes);
+							a.ok(WebAssembly.validate(result.bytes));
+						} else a.assert(result.ir);
+					} else {
+						a.equal(result.errors.length, 1);
+						const error = result.errors[0];
+						a.equal(error?.message, 'Buffer capacity must be an Int32');
+						a.equal(error?.position.start, source.indexOf('Buffer'));
+						a.equal(result.bytes, undefined);
+						a.equal(result.ir, undefined);
+					}
+				}
+			}
+		}
+	});
 	s.test('generic return annotations are checked per specialization before emission', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = <T>(x: T): Bool { x }; ';

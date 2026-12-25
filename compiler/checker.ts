@@ -351,16 +351,19 @@ export function checker({
 			);
 	}
 
-	function checkBufferCtorArg(
-		node: NodeMap['call'],
-	) {
-		const args = node.children[1];
+	function checkBufferCtorArg(node: Node, resolve = resolver) {
+		if (node.kind !== 'call') return;
+		const [callee, args] = node.children;
+		if (callee.kind !== 'typeident' || callee.symbol === BufferSymbol) return;
+		const type = callee.symbol.type;
+		if (type.kind !== 'type' || type.family !== 'buffer') return;
 		if (!args || args.kind === ',') {
 			error(`Buffer<T>(capacity) takes a single Int32 capacity`, node);
 			return;
 		}
-		const at = resolver(args);
-		if (at.kind === 'type' && at.family !== 'unknown' && !isIntType(at))
+		const at = resolve(args);
+		if (at.kind === 'type' && at.family === 'unknown') return;
+		if (at.kind !== 'type' || at.family !== 'int' || at.size !== 4)
 			error(`Buffer capacity must be an Int32`, node);
 	}
 
@@ -499,6 +502,7 @@ export function checker({
 			if (node.kind === 'fn' && node.typeParameters?.length) return;
 			for (const child of childNodes(node))
 				if (child) visit(child, isThreadStage(node, child));
+			checkBufferCtorArg(node, resolve);
 			if (!stage) checkSpecializedCalls(node, resolve);
 			switch (node.kind) {
 				case '?':
@@ -608,7 +612,7 @@ export function checker({
 						`Buffer requires a type argument: Buffer<T>(capacity)`,
 						node,
 					);
-				} else if (fn.family === 'buffer') checkBufferCtorArg(node);
+				} else if (fn.family === 'buffer') return;
 				else if (fn.family === 'vector') checkVectorCtorArg(fn, node);
 				else if (fn.family === 'data') checkDataCtorArg(fn, node);
 				else checkScalarCtorArg(fn, node);
@@ -2356,6 +2360,7 @@ export function checker({
 		if (seen.has(node)) return;
 		seen.add(node);
 		if (node.kind === 'fn' && node.typeParameters?.length) template = true;
+		checkBufferCtorArg(node);
 		if (!template && !stage && isCallSite(node))
 			callSites.push(node);
 		for (const child of childNodes(node))
