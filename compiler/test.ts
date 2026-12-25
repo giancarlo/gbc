@@ -238,6 +238,8 @@ const borrowingBufferResults = spec('Borrowing calls returning owned buffers', s
 		['Buffer<Int32>', 'Int32'],
 		['String', 'Int32'],
 		['Buffer<Int32>', 'Bool'],
+		['Buffer<Int32>', 'Int32 | String'],
+		['Buffer<Int32>', 'Int32 | Bool'],
 		['Buffer<Int32>', 'Buffer<Int32>'],
 		['Buffer<Int32>', 'Uint8'],
 		['Buffer<Int32>', 'Float32'],
@@ -266,6 +268,21 @@ main { spin(0, 0, make(1)) >> out }`);
 				a.ok(runtime.pages <= 3);
 			});
 		}
+	}
+
+	for (const elem of ['Int32 | String', 'Int32 | Bool']) {
+		s.test(`borrowing own Buffer<${elem}> call evaluates the choice once and preserves both buffers`, (a: TestApi) => {
+			checkBorrowedCall(a, `mark = (i: Int32): Int32 { i >> out; next i };
+wrap = (x: Buffer<Int32>): own Buffer<${elem}> { Buffer<${elem}>(capacity(x)) };
+check = (b: Buffer<Int32>, i: Int32) {
+	r = wrap(mark(i) == 0 ? b : Buffer<Int32>(mark(5)));
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	capacity(r) >> out;
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`, ['0', '4', '7', '1', '5', '5', '7']);
+		});
 	}
 
 	for (const field of [undefined, 'Int32', 'String']) {

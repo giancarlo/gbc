@@ -7047,12 +7047,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const ownedResult = ownArgs && ret && (
 			isInlineData(ret) ||
 			isStringType(ret) ||
-			(ret.kind === 'type' && ret.family === 'buffer' && (
-				isNumericType(ret.elem) ||
-				(ret.elem.kind === 'type' && (ret.elem.family === 'bool' || ret.elem.family === 'buffer')) ||
-				isStringType(ret.elem) ||
-				isInlineData(ret.elem)
-			))
+			(ret.kind === 'type' && ret.family === 'buffer')
 		);
 		const ownedUnion = ownArgs && ret && isUnionType(ret);
 		const argumentDrops = (i: number) => {
