@@ -949,18 +949,20 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
-	s.test('Thread arguments are checked after generic specialization', (a: TestApi) => {
+	s.test('Thread and nested call arguments are checked after generic specialization', (a: TestApi) => {
 		const program = Program();
 		const g = 'g = (y: Bool): Bool { !y }';
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
 			for (const [definitions, chain] of [
 				[g, 'x -> g()'],
+				['g = <U>(y: Bool, z: U): Bool { !y }', 'g(x, 1)'],
 				['h = (b: Bool, y: Bool): Bool { b && y }', 'true -> h(x)'],
 				[`${g}; id = <U>(v: U): U { v }`, 'x -> id() -> g()'],
 			]) {
 				const source = `${definitions}; f = <T>(x: T) { ${chain} >> out }`;
 				const bad = program.compile(`${source}; main { f(Int64(1)); f(Int64(1)) }`, { target });
 				a.equal(bad.errors.length, 1);
+				if (chain === 'g(x, 1)') a.equal(bad.errors[0]?.position.start, source.indexOf('x, 1'));
 				a.equal(bad.errors[0]?.message, 'Argument of type "Int64" is not assignable to parameter of type "Bool".');
 				a.equal(bad.bytes, undefined);
 				a.equal(bad.ir, undefined);

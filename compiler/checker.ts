@@ -567,7 +567,7 @@ export function checker({
 		const ordinaryCall = !resolveThreadArg && !genericFunction(chosen);
 		if (ordinaryCall && (resolve === resolver || chosen.definition?.kind !== 'fn')) return;
 		let argTypes: Type[];
-		if (resolve !== resolver && (ordinaryCall || resolveThreadArg)) {
+		if (resolve !== resolver) {
 			const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(actual));
 			if (bound.errors.length) return;
 			argTypes = bound.arguments.map(arg => arg ? resolveArg(arg) : BT.Unknown);
