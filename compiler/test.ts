@@ -734,6 +734,47 @@ main { divide(1, 0) >> out }`;
 			a.equal(output, 'DivByZero at divide:1');
 		}
 	});
+	s.test('direct Wasm compares Float32 operands at their common width', (a: TestApi) => {
+		const program = Program();
+		for (const [op, less, equal, greater] of [
+			['==', false, true, false],
+			['!=', true, false, true],
+			['<', true, false, false],
+			['<=', true, true, false],
+			['>', false, false, true],
+			['>=', false, true, true],
+		] as const) {
+			const expressions: string[] = [];
+			const expected: boolean[] = [];
+			for (const [x, y, value] of [[1, 2, less], [1, 1, equal], [2, 1, greater]] as const) {
+				const left = `Float32(${x}.0)`;
+				const right = `Float32(${y}.0)`;
+				for (const expr of [
+					`${left} ${op} ${right}`,
+					`compare(${left}, ${right})`,
+					`${left} ${op} ${y}.0`,
+					`${x}.0 ${op} ${right}`,
+					`${left} ${op} ${y}`,
+					`${x} ${op} ${right}`,
+					`${x}.0 ${op} ${y}.0`,
+				]) {
+					expressions.push(expr);
+					expected.push(value);
+				}
+			}
+			expressions.push(`Float32(1.0) ${op} 1.00000001`);
+			expected.push(less);
+			const result = program.compile(`
+compare = (x: Float32, y: Float32): Bool { x ${op} y };
+main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes), op);
+			let output = '';
+			runWasm(result.bytes, value => output += value);
+			a.equal(output, expected.join(''), op);
+		}
+	});
 	s.test('integer literals respect the Int64 minimum and Uint64 maximum', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {

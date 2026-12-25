@@ -180,6 +180,13 @@ const OP_I32_LE_U = 0x4d;
 const OP_I32_GE_S = 0x4e;
 const OP_I32_GE_U = 0x4f;
 
+const OP_F32_EQ = 0x5b;
+const OP_F32_NE = 0x5c;
+const OP_F32_LT = 0x5d;
+const OP_F32_GT = 0x5e;
+const OP_F32_LE = 0x5f;
+const OP_F32_GE = 0x60;
+
 const OP_F64_EQ = 0x61;
 const OP_F64_NE = 0x62;
 const OP_F64_LT = 0x63;
@@ -2608,18 +2615,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	type CompareKind = '==' | '!=' | '<' | '>' | '<=' | '>=';
-	function floatCompareOp(kind: CompareKind): number {
-		return kind === '=='
-			? OP_F64_EQ
-			: kind === '!='
-				? OP_F64_NE
-				: kind === '<'
-					? OP_F64_LT
-					: kind === '>'
-						? OP_F64_GT
-						: kind === '<='
-							? OP_F64_LE
-							: OP_F64_GE;
+	function floatCompareOp(kind: CompareKind, f32: boolean): number {
+		switch (kind) {
+			case '==': return f32 ? OP_F32_EQ : OP_F64_EQ;
+			case '!=': return f32 ? OP_F32_NE : OP_F64_NE;
+			case '<': return f32 ? OP_F32_LT : OP_F64_LT;
+			case '>': return f32 ? OP_F32_GT : OP_F64_GT;
+			case '<=': return f32 ? OP_F32_LE : OP_F64_LE;
+			case '>=': return f32 ? OP_F32_GE : OP_F64_GE;
+		}
 	}
 	function wideCompareOp(kind: CompareKind, unsigned: boolean): number {
 		return kind === '=='
@@ -2649,17 +2653,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 	function compareOpcode(
 		kind: CompareKind,
-		useFloat: boolean,
-		useWide: boolean,
+		wasmType: number,
 		unsigned = false,
 	): number {
-		if (useFloat) return floatCompareOp(kind);
-		if (useWide) return wideCompareOp(kind, unsigned);
+		if (wasmType === F32 || wasmType === F64) return floatCompareOp(kind, wasmType === F32);
+		if (wasmType === I64) return wideCompareOp(kind, unsigned);
 		return intCompareOp(kind, unsigned);
 	}
 
 	function compileCompare(
-		kind: '==' | '!=' | '<' | '>' | '<=' | '>=',
+		kind: CompareKind,
 		lhs: Node,
 		rhs: Node,
 		fn: FuncBuilder,
@@ -2667,14 +2670,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const lt = inferType(lhs, fn);
 		const rt = inferType(rhs, fn);
 		const facts = numericOperands(lt, rt);
-		const useFloat = !!facts.floatType;
+		const { floatType } = facts;
 		const useWide = facts.wide;
 
 		const actualLt = compileExpr(lhs, fn);
-		if (useFloat && !isFloatType(actualLt)) coerceToFloat(actualLt, fn);
+		if (floatType) coerceToFloat(actualLt, fn, floatType);
 		else if (useWide) coerceToInt64(actualLt, fn);
 		const actualRt = compileExpr(rhs, fn);
-		if (useFloat && !isFloatType(actualRt)) coerceToFloat(actualRt, fn);
+		if (floatType) coerceToFloat(actualRt, fn, floatType);
 		else if (useWide) coerceToInt64(actualRt, fn);
 
 		if (
@@ -2687,11 +2690,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return BaseTypes.Bool;
 		}
 
-		if (useFloat) {
-			fn.body.push(compareOpcode(kind, true, false));
-			return BaseTypes.Bool;
-		}
-		fn.body.push(compareOpcode(kind, false, useWide, facts.unsigned));
+		const wasmType = floatType ? gbcToWasm(floatType) : useWide ? I64 : I32;
+		fn.body.push(compareOpcode(kind, wasmType, facts.unsigned));
 		return BaseTypes.Bool;
 	}
 
@@ -3308,8 +3308,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.body.push(
 			compareOpcode(
 				operation === 'min' ? '<' : '>',
-				false,
-				wasmType === I64,
+				wasmType,
 				isUintType(type),
 			),
 			OP_SELECT,
