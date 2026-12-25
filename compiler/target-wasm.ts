@@ -2734,7 +2734,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function emitHeaderLength(args: Node, fn: FuncBuilder): Type {
 		// Runtime-length collection: the count is the header word.
 		const value = literalFieldValue(args);
-		compileExpr(value, fn);
+		const type = compileExpr(value, fn);
 		if (ownableExpr(value, fn)) {
 			const scratch = allocLocal(fn, I32);
 			fn.body.push(OP_LOCAL_TEE);
@@ -2742,6 +2742,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_I32_LOAD);
 			uleb128(2, fn.body);
 			uleb128(0, fn.body);
+			emitDataMemberFrees(() => emitLoadLocal(scratch, fn), type, fn);
 			emitLoadLocal(scratch, fn);
 			emitFixedCall(fn, freeBuilderIdx);
 			return BaseTypes.Int32;

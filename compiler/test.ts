@@ -366,6 +366,47 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b) }`);
 		a.equalValues(output, ['5', '5', '4', '7']);
 	});
 
+	const makeStrings = `make = (i: Int32): own Buffer<String> {
+	b = Buffer<String>(1);
+	set(b, 0, 'v\${i}');
+	next b
+};`;
+	['make(i)', field('make(i)')].forEach(value => {
+		s.test(`length releases owned buffer elements: ${value}`, (a: TestApi) => {
+			const result = Program().compile(`${makeStrings}
+spin = (i: Int32, total: Int32): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + length(${value}))
+};
+main { spin(0, 0) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['100000']);
+			a.ok(runtime.pages <= 3);
+		});
+	});
+
+	s.test('length preserves borrowed buffer elements', (a: TestApi) => {
+		const result = Program().compile(`${makeStrings}
+check = (b: Buffer<String>) {
+	length(b) >> out;
+	other = make(2);
+	get(b, 0) >> out;
+	get(other, 0) >> out
+};
+main { check(make(1)) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['1', 'v1', 'v2']);
+	});
+
 	const fieldPairs = (value: string, other: string) =>
 		[field(value), field(field(value))].flatMap(selected => [
 			[selected, other],
