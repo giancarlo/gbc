@@ -7058,7 +7058,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const argumentDrops = (i: number) => {
 			if (!emitCall || calleeSym.flags & Flags.External) return;
 			const type = params[i]?.type;
-			if (!supportsArgumentDrops(type) || takesOwnership(i)) return;
+			if (takesOwnership(i)) return;
+			if (type && isUnionType(type))
+				return scalarOrVoid && ret?.kind === 'type' && ret.family !== 'void' && typeOwnsHeap(type) ? drops : undefined;
+			if (!supportsArgumentDrops(type)) return;
 			return scalarOrVoid || ownedResult || ownedUnion ? drops : undefined;
 		};
 		withBoundArguments(params, bindCallArguments(params, argListFromCall(args)), fn, resolved => {
