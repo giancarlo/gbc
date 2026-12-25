@@ -733,6 +733,29 @@ main { divide(1, 0) >> out }`;
 			a.equal(output, 'DivByZero at divide:1');
 		}
 	});
+	s.test('Unicode escapes require a complete scalar value', (a: TestApi) => {
+		const program = Program();
+		for (const payload of ['41xyz', '+41', '41.9', '', 'D800', 'DFFF', '110000']) {
+			for (const prefix of ['', '${1}']) {
+				const source = `main { '${prefix}\\u{${payload}}' >> out }`;
+				for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+					const result = program.compile(source, { target });
+					const error = result.errors[0];
+					a.equal(error?.message, 'Invalid Unicode escape');
+					a.equal(error?.position.source, source);
+					a.equal(error?.position.start, source.indexOf("'"));
+					a.equal(result.bytes, undefined);
+					a.equal(result.ir, undefined);
+				}
+			}
+		}
+		const valid = program.compile("main { '\\u{41}\\u{D7FF}\\u{E000}\\u{FFFD}\\u{1F600}\\u{10FFFF}' >> out }");
+		a.equalValues(valid.errors, []);
+		a.assert(valid.bytes);
+		let output = '';
+		runWasm(valid.bytes, value => output += value);
+		a.equal(output, 'A\uD7FF\uE000\uFFFD\u{1F600}\u{10FFFF}');
+	});
 	s.test('LLVM checked conversions require an OutOfMemory arm', (a: TestApi) => {
 		const source = `convert = (value: Float64): Int8 | NumericOverflow | OutOfMemory { Int8(value) };
 main { convert(128.0) >> Int8 { $ } | Error { Int8(0) } >> out }`;

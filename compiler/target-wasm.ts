@@ -1407,7 +1407,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileString(node: NodeMap['string'], fn: FuncBuilder): Type {
 		const raw = node.value ?? text(node);
-		const decoded = decodeEscapes(raw.slice(1, -1));
+		const decoded = decodeEscapes(raw.slice(1, -1), node);
 		emitDataConst(decoded, fn);
 		return BaseTypes.String;
 	}
@@ -3455,7 +3455,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		for (let i = 0; i < strings.length; i++) {
 			const chunk = strings[i];
 			if (chunk) {
-				emitDataConst(decodeEscapes(chunk), fn);
+				emitDataConst(decodeEscapes(chunk, node), fn);
 				const local = allocLocal(fn, I32);
 				emitStoreLocal(local, fn);
 				parts.push(local);
@@ -7737,7 +7737,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			needsRuntimeInit = false;
 		} else if (value.kind === 'string') {
 			const raw = value.value ?? text(value);
-			const decoded = decodeEscapes(raw.slice(1, -1));
+			const decoded = decodeEscapes(raw.slice(1, -1), value);
 			const ptr = intern(decoded);
 			initBuf = [OP_I32_CONST];
 			sleb128(ptr, initBuf);

@@ -962,12 +962,8 @@ export function prepareCheckedProgram(
 
 		function literalFacts(node: NodeMap['string' | 'interp']): Type {
 			const chunks = node.kind === 'string' ? [(node.value ?? text(node)).slice(1, -1)] : node.strings;
-			try {
-				(literals ??= new Map<Node, readonly string[]>()).set(node, chunks.map(decodeEscapes));
-			} catch (error) {
-				if (error instanceof Error) throw new CompilerError(error.message, node);
-				throw error;
-			}
+			const decoded = chunks.map(chunk => decodeEscapes(chunk, node));
+			(literals ??= new Map<Node, readonly string[]>()).set(node, decoded);
 			if (node.kind === 'interp') for (const child of node.children) {
 				const type = resolve(child);
 				if (type.kind === 'type' && (type.family === 'string' || (type.family === 'literal' && typeof type.value === 'string'))) continue;
