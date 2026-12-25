@@ -1379,6 +1379,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (m.kind !== 'type') return;
 			if (
 				composes(m, dt) ||
+				(m.family === 'literal' && typeof m.value === 'string' && isStringType(dt)) ||
 				(dt.kind === 'type' && m.family === dt.family && m.name === dt.name)
 			)
 				tags.push(memberTag(m));

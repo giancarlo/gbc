@@ -205,6 +205,29 @@ main { f(true) >> out; f(false) >> out }`);
 		});
 	});
 
+	['', ': own String | Int32'].forEach(signature => {
+		for (const [expression, expected] of [
+			["b ? 'hello' : 1", ['2', '3', '99']],
+			["b ? 1 : 'hello'", ['3', '2', '99']],
+		] satisfies [string, string[]][]) {
+			s.test(`ternary dispatch ${signature || 'inferred'}: ${expression}`, (a: TestApi) => {
+				const result = Program().compile(`f = (b: Bool)${signature} { ${expression} };
+main {
+	f(true) >> String { 2 } | Int32 { 3 } >> out;
+	f(false) >> String { 2 } | Int32 { 3 } >> out;
+	99 >> out
+}`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, expected);
+			});
+		}
+	});
+
 	for (const expression of [
 		'n > 1 ? Int64(5) : pick(n)',
 		'n <= 1 ? pick(n) : Int64(5)',
