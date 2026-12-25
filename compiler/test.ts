@@ -1066,9 +1066,10 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
-	s.test('equality rejects String, data and Buffer comparisons with numbers before emission', (a: TestApi) => {
+	s.test('equality rejects String, data, Buffer and function comparisons with numbers before emission', (a: TestApi) => {
 		const program = Program();
-		const main = (expr: string) => `main { (${expr}) >> out }`;
+		const fn = '(x: Int32) { x }';
+		const main = (expr: string, prefix = '') => `${prefix}main { (${expr}) >> out }`;
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
 			const reject = (source: string, expr: string, message: string) => {
 				const result = program.compile(source, { target });
@@ -1083,18 +1084,29 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			for (const op of ['==', '!=']) {
 				for (const type of ['Float32', 'Int32']) {
 					const number = type === 'Int32' ? '1' : 'Float32(1)';
-					for (const [operand, name] of [
+					for (const [operand, name, prefix] of [
 						["'hi'", 'String'],
 						['[1,2]', '__data'],
 						['Buffer<Int32>(4)', 'Buffer<Int32>'],
+						[`(${fn})`, 'function'],
+						['f', 'function', `f = ${fn}; `],
 					]) {
 						const left = `${operand} ${op} ${number}`;
 						const right = `${number} ${op} ${operand}`;
-						reject(main(left), left, `Operator "${op}" cannot be applied to types "${name}" and "${type}".`);
-						reject(main(right), right, `Operator "${op}" cannot be applied to types "${type}" and "${name}".`);
+						reject(main(left, prefix), left.replace(/^[(]/, ''), `Operator "${op}" cannot be applied to types "${name}" and "${type}".`);
+						reject(main(right, prefix), right, `Operator "${op}" cannot be applied to types "${type}" and "${name}".`);
 					}
 				}
 			}
+			const called = program.compile(main('f(1) == 1', `f = ${fn}; `), { target });
+			a.equalValues(called.errors, []);
+			if (target === 'wasm') {
+				a.assert(called.bytes);
+				a.ok(WebAssembly.validate(called.bytes));
+				let output = '';
+				runWasm(called.bytes, value => output += value);
+				a.equal(output, 'true');
+			} else a.assert(called.ir);
 			reject('same = <T>(x: T): Bool { x == 1 }; main { same([1,2]) >> out }',
 				'x == 1', 'Operator "==" cannot be applied to types "__data" and "Int32".');
 			for (const expr of ['Float32(1) == 1', 'Float32(1) != 1', '1 == 1', '[1,2] == [1,2]']) {

@@ -113,6 +113,14 @@ export function checker({
 			: t;
 	}
 
+	function rejectsNumericEquality(t: Type) {
+		return t.kind === 'function' || t.family === 'string' || t.family === 'data' || t.family === 'buffer';
+	}
+
+	function equalityTypeName(t: Type) {
+		return t.kind === 'function' ? 'function' : typeToStr(t);
+	}
+
 	function checkEquality(node: NodeMap['==' | '!='], resolve = resolver) {
 		const lt = equalityType(resolve(node.children[0]));
 		const rt = equalityType(resolve(node.children[1]));
@@ -130,11 +138,11 @@ export function checker({
 				node,
 			);
 		if (
-			((lf === 'string' || lf === 'data' || lf === 'buffer') && isNumericType(rt)) ||
-			((rf === 'string' || rf === 'data' || rf === 'buffer') && isNumericType(lt))
+			(rejectsNumericEquality(lt) && isNumericType(rt)) ||
+			(rejectsNumericEquality(rt) && isNumericType(lt))
 		)
 			error(
-				`Operator "${node.kind}" cannot be applied to types "${typeToStr(lt)}" and "${typeToStr(rt)}".`,
+				`Operator "${node.kind}" cannot be applied to types "${equalityTypeName(lt)}" and "${equalityTypeName(rt)}".`,
 				node,
 			);
 	}
