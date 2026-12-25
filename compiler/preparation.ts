@@ -372,7 +372,8 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 				return BaseTypes.Bool;
 			case 'negate': {
 				const t = expressionType(node.children[0], context);
-				return isFloatType(t) ? BaseTypes.Float64 : BaseTypes.Int32;
+				if (isFloatType(t)) return t;
+				return isInt64Type(t) ? BaseTypes.Int64 : BaseTypes.Int32;
 			}
 			case '==':
 			case '!=':

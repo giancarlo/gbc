@@ -734,6 +734,28 @@ main { divide(1, 0) >> out }`;
 			a.equal(output, 'DivByZero at divide:1');
 		}
 	});
+	for (const [type, value, expected] of [
+		['Float32', '1.5', '-1.5'],
+		['Int64', '4294967296', '-4294967296'],
+		['Float64', '1.5', '-1.5'],
+		['Int32', '1', '-1'],
+	]) {
+		const input = `${type}(${value})`;
+		for (const source of [
+			`main { (-${input}) >> out }`,
+			`neg = (x: ${type}): ${type} { -x }; main { neg(${input}) >> out }`,
+		]) {
+			s.test(`direct Wasm unary minus: ${source}`, (a: TestApi) => {
+				const result = Program().compile(source);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				let output = '';
+				runWasm(result.bytes, value => output += value);
+				a.equal(output, expected);
+			});
+		}
+	}
 	s.test('direct Wasm compares Float32 operands at their common width', (a: TestApi) => {
 		const program = Program();
 		for (const [op, less, equal, greater] of [

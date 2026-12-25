@@ -195,6 +195,7 @@ const OP_F64_LE = 0x65;
 const OP_F64_GE = 0x66;
 
 const OP_F32_ABS = 0x8b;
+const OP_F32_NEG = 0x8c;
 const OP_F32_CEIL = 0x8d;
 const OP_F32_FLOOR = 0x8e;
 const OP_F32_TRUNC = 0x8f;
@@ -1875,18 +1876,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const child = node.children[0];
 		const t = compileExpr(child, fn);
 		if (isFloatType(t)) {
-			fn.body.push(OP_F64_NEG);
+			fn.body.push(gbcToWasm(t) === F32 ? OP_F32_NEG : OP_F64_NEG);
 			return t;
 		}
-		const tmp = allocLocal(fn, I32);
+		const wide = isInt64Type(t);
+		const tmp = allocLocal(fn, wide ? I64 : I32);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(tmp, fn.body);
-		fn.body.push(OP_I32_CONST);
+		fn.body.push(wide ? OP_I64_CONST : OP_I32_CONST);
 		sleb128(0, fn.body);
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(tmp, fn.body);
-		fn.body.push(OP_I32_SUB);
-		return BaseTypes.Int32;
+		fn.body.push(wide ? OP_I64_SUB : OP_I32_SUB);
+		return wide ? BaseTypes.Int64 : BaseTypes.Int32;
 	}
 
 	function bitwiseOpcode(
