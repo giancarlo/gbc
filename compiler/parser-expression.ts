@@ -856,7 +856,9 @@ export function parseExpression(
 					prefixNumber(n => {
 						if (n.float)
 							throw error('Operator "~" requires an integer operand', n);
-						return typeof n.value === 'bigint' ? ~n.value : -n.value - 1;
+						if (typeof n.value === 'bigint' || n.value === Number.MAX_SAFE_INTEGER)
+							return ~BigInt(n.value);
+						return -n.value - 1;
 					}),
 				),
 			},

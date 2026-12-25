@@ -879,16 +879,37 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			a.equal(output, expected.join(''), op);
 		}
 	});
+	s.test('integer complement folds exactly at the safe integer boundary', (a: TestApi) => {
+		const program = Program();
+		for (const [operand, expected] of [
+			['9007199254740990', '-9007199254740991'],
+			['9007199254740991', '-9007199254740992'],
+		] as const) {
+			const source = `main { ~${operand} >> out }`;
+			const wasm = program.compile(source);
+			a.equalValues(wasm.errors, []);
+			a.assert(wasm.bytes);
+			let output = '';
+			runWasm(wasm.bytes, value => output += value);
+			a.equal(output, expected);
+			for (const target of ['llvm', 'llvm-wasm'] as const) {
+				const result = program.compile(source, { target });
+				a.equalValues(result.errors, []);
+				a.assert(result.ir);
+				a.ok(result.ir.includes(`@gb.out.integer(i64 ${expected}, i1 true)`), target);
+			}
+		}
+	});
 	s.test('integer literals respect the Int64 minimum and Uint64 maximum', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
-			for (const literal of ['-9223372036854775809', '-18446744073709551615']) {
+			for (const literal of ['-9223372036854775809', '-18446744073709551615', '~9223372036854775808']) {
 				const source = `main { ${literal} >> out }`;
 				const result = program.compile(source, { target });
 				const error = result.errors[0];
 				a.equal(error?.message, 'Integer literal is too small');
 				a.equal(error?.position.source, source);
-				a.equal(error?.position.start, source.indexOf('-'));
+				a.equal(error?.position.start, source.indexOf(literal));
 				a.equal(result.bytes, undefined);
 				a.equal(result.ir, undefined);
 			}
