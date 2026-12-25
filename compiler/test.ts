@@ -267,22 +267,28 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`);
 		'i % 2 == 0 ? make(i) : s',
 		'[x = (i % 2 == 0 ? s : make(i)), y = 1].x',
 	].forEach(choice => {
-		s.test(`borrowing call releases the owned String branch: ${choice}`, (a: TestApi) => {
-			const result = Program().compile(`make = (i: Int32): own String { 'v\${i}' };
-size = (x: String): Int32 { length(x) };
+		for (const ret of ['Int32', 'own String']) {
+			const consumer = ret === 'Int32'
+				? 'size = (x: String): Int32 { length(x) };'
+				: "wrap = (x: String): own String { 'n${x}' };";
+			const call = ret === 'Int32' ? `size(${choice})` : `length(wrap(${choice}))`;
+			s.test(`borrowing ${ret} call releases the owned String branch: ${choice}`, (a: TestApi) => {
+				const result = Program().compile(`make = (i: Int32): own String { 'v\${i}' };
+${consumer}
 spin = (i: Int32, total: Int32, s: String): Int32 {
-	i >= 100000 ? total : spin(i + 1, total + size(${choice}), s)
+	i >= 100000 ? total : spin(i + 1, total + ${call}, s)
 };
 main { spin(0, 0, 'ok') >> out }`);
-			a.equalValues(result.errors, []);
-			a.assert(result.bytes);
-			a.ok(WebAssembly.validate(result.bytes));
-			const output: string[] = [];
-			const runtime = runWasm(result.bytes, text => output.push(text));
-			a.equal(runtime.exitCode, 0);
-			a.equalValues(output, ['394445']);
-			a.ok(runtime.pages <= 3);
-		});
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [ret === 'Int32' ? '394445' : '494445']);
+				a.ok(runtime.pages <= 3);
+			});
+		}
 	});
 
 	for (const ret of ['Int32', 'Void']) {
@@ -307,6 +313,28 @@ main { s = borrow(7); check(s, 0); check(s, 1) }`);
 			a.equalValues(output, ['0', '2', 'z0', 'b7', '1', 'made', '4', 'z1', 'b7']);
 		});
 	}
+
+	s.test('own String result and borrowed input survive allocation after a single choice', (a: TestApi) => {
+		const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
+borrow = (s: String): String { 'borrow' >> out; next s };
+make = (i: Int32): own String { 'v\${i}' };
+wrap = (x: String): own String { 'n\${x}' };
+check = (s: String, i: Int32) {
+	result = wrap(mark(i) == 0 ? borrow(s) : make(mark(5)));
+	other = make(9);
+	result >> out;
+	s >> out;
+	other >> out
+};
+main { s = make(7); check(s, 0); check(s, 1) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['0', 'borrow', 'nv7', 'v7', 'v9', '1', '5', 'nv5', 'v7', 'v9']);
+	});
 });
 
 /*

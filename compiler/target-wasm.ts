@@ -7005,16 +7005,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const ownedIn = ownership.ownedParameters(calleeSym, environment);
 		const takesOwnership = (i: number) => params[i]?.ownership === 'own' || ownedIn?.[i];
 		const ret = abiReturnType(calleeSym);
-		const scalarOrVoidCall = emitCall && !(calleeSym.flags & Flags.External) &&
-			scalarOrVoidReturn(ret);
+		const ownArgs = !noArgFrees && calleeCannotRetain(calleeSym);
+		const scalarOrVoid = scalarOrVoidReturn(ret);
+		const ownedString = ownArgs && ret && isStringType(ret);
 		const argumentDrops = (i: number) => {
-			if (!scalarOrVoidCall) return;
+			if (!emitCall || calleeSym.flags & Flags.External) return;
 			const type = params[i]?.type;
 			if (!type || takesOwnership(i)) return;
-			if (isStringType(type) || isInlineData(type) || (type.kind === 'type' && type.family === 'buffer')) return drops;
+			if (isStringType(type)) return scalarOrVoid || ownedString ? drops : undefined;
+			if (scalarOrVoid && (isInlineData(type) || (type.kind === 'type' && type.family === 'buffer'))) return drops;
 		};
 		withBoundArguments(params, bindCallArguments(params, argListFromCall(args)), fn, resolved => {
-			const ownArgs = !noArgFrees && calleeCannotRetain(calleeSym);
 			resolved.forEach((a, i) => {
 				const p = params[i];
 				if (!p || bindings?.has(p)) return;
