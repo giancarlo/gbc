@@ -209,6 +209,45 @@ main { owner = length('x') > 0 ? 'left\${1}' : 'right\${2}'; alias = id(owner); 
 		}
 	});
 
+	for (const op of ['==', '!=']) {
+		const temp = 'Buffer<Int32>(4)';
+		for (const [left, right] of [[temp, temp], [temp, 'b'], ['b', temp]]) {
+			const comparison = `${left} ${op} ${right}`;
+			s.test(`Buffer comparison reclaims temporaries: ${comparison}`, (a: TestApi) => {
+				const result = Program().compile(`spin = (i: Int32, total: Int32, b: Buffer<Int32>): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + ((${comparison}) ? 1 : 0), b)
+};
+main { spin(0, 0, Buffer<Int32>(4)) >> out }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [op === '!=' ? '100000' : '0']);
+				a.ok(runtime.pages <= 3);
+			});
+		}
+	}
+
+	s.test('Buffer comparison preserves borrowed operands', (a: TestApi) => {
+		const result = Program().compile(`inspect = (b: Buffer<Int32>) {
+	(b == b ? 1 : 0) >> out;
+	(b != Buffer<Int32>(4) ? 1 : 0) >> out;
+	(Buffer<Int32>(4) != b ? 1 : 0) >> out;
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 7); inspect(b) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['1', '1', '1', '7']);
+	});
+
 	for (const comparison of ["'v${i}' == 'v${i}'", "'v${i}' != 'z'", "'z' != 'v${i}'"]) {
 		s.test(`String comparison reclaims temporaries: ${comparison}`, (a: TestApi) => {
 			const result = Program().compile(`spin = (i: Int32, total: Int32): Int32 { i >= 100000 ? total : spin(i + 1, total + ((${comparison}) ? 1 : 0)) };
