@@ -788,7 +788,7 @@ main { ${calls.join('; ')} }`;
 			['Float32(x)', 'Float32', value, 'float'],
 			['Float64(x)', 'Float64', value, 'double'],
 			['x + Float32(0.0)', 'Float32', value, 'float'],
-			['x > Float32(0.0)', 'Bool', positive, '(float|double)'],
+			['x > Float32(0.0)', 'Bool', positive, 'float'],
 		] as const) {
 			s.test(`Wasm and LLVM preserve ${type} signedness in ${expr}`, (a: TestApi) => {
 				const source = `check = (x: ${type}): ${resultType} { ${expr} };
@@ -805,6 +805,36 @@ main { check(${type}(${value})) >> out }`;
 				a.equalValues(native.errors, []);
 				a.assert(native.ir);
 				a.ok(new RegExp(`${conversion} i32 %[^ ]+ to ${width}`).test(native.ir));
+			});
+		}
+	}
+	for (const [type, width, equal] of [
+		['Float32', 'float', true],
+		['Float64', 'double', false],
+	] as const) {
+		for (const [expr, predicate, expected] of [
+			['x == y', 'oeq', equal],
+			['y == x', 'oeq', equal],
+			['x < y', 'olt', !equal],
+			['y > x', 'ogt', !equal],
+		] as const) {
+			s.test(`Wasm and LLVM compare ${type} and Int32 at 2^24: ${expr}`, (a: TestApi) => {
+				const source = `check = (x: ${type}, y: Int32): Bool { ${expr} };
+main { check(${type}(16777216), 16777217) >> out }`;
+				const wasm = Program().compile(source);
+				a.equalValues(wasm.errors, []);
+				a.assert(wasm.bytes);
+				let output = '';
+				runWasm(wasm.bytes, text => output += text);
+				a.equal(output, String(expected));
+
+				for (const target of ['llvm', 'llvm-wasm'] as const) {
+					const result = Program().compile(source, { target });
+					a.equalValues(result.errors, []);
+					a.assert(result.ir);
+					a.ok(result.ir.includes(`sitofp i32 %arg1 to ${width}`), target);
+					a.ok(result.ir.includes(`fcmp ${predicate} ${width} `), target);
+				}
 			});
 		}
 	}

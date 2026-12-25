@@ -1170,8 +1170,9 @@ ${members.join('\n')}
 			if (lhs.type === 'i1' && (opcode === 'eq' || opcode === 'ne'))
 				return value('i1', `icmp ${opcode} i1 ${lhs.operand}, ${operand(rhs, 'i1', right)}`);
 			const numeric = facts?.comparisons.get(node) ?? node.comparison;
-			const useFloat = numeric?.floatType || isFloat(lhs.type) || isFloat(rhs.type);
-			const type = useFloat ? 'double' : numeric?.wide ? 'i64' : integerType(lhs, rhs, node);
+			const type = scalar(numeric?.floatType) ?? (isFloat(lhs.type) || isFloat(rhs.type)
+				? 'double' : numeric?.wide ? 'i64' : integerType(lhs, rhs, node));
+			const useFloat = isFloat(type);
 			const first = coerce(lhs, type, left), second = coerce(rhs, type, right);
 			const prefix = useFloat ? (opcode === 'ne' ? 'u' : 'o')
 				: opcode === 'eq' || opcode === 'ne' ? ''
