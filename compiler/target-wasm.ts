@@ -2257,7 +2257,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	const evaluatedArguments = new Map<FuncBuilder, Map<Node, { type: Type; locals: number[] }>>();
 
-	function withBoundArguments<T>(params: readonly GbcSymbol[], facts: ReturnType<typeof bindCallArguments>, fn: FuncBuilder, emit: (bound: Node[]) => T): T {
+	function withBoundArguments<T>(
+		params: readonly GbcSymbol[],
+		facts: ReturnType<typeof bindCallArguments>,
+		fn: FuncBuilder,
+		emit: (bound: Node[]) => T,
+		argumentDrops?: (slot: number) => ComparisonDrops | undefined,
+	): T {
 		const diagnostic = facts.errors[0];
 		if (diagnostic) throw new Error(diagnostic.message);
 		const bound = facts.arguments.filter((arg): arg is Node => !!arg);
@@ -2273,7 +2279,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				if (!arg || inferType(arg, fn).kind === 'function') continue;
 				const compile = () => {
 					stampErrorData(arg, params[slot]?.type);
-					return compileExpr(arg, fn);
+					return compileComparisonValue(arg, fn, argumentDrops?.(slot));
 				};
 				const type = facts.defaulted.includes(slot)
 					? inlineEnvironment(fn, preparation.createEnvironment(environment), () => {
@@ -4510,8 +4516,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		});
 		const argTypes = collectArgTypes(args, fn, fnSym);
 		const builderIdx = getOrCreateSpec(templateNode, argTypes, bindings);
-		compileCallArgs(args, fnSym, fn, bindings);
-		emitFixedCall(fn, builderIdx);
+		compileCallArgs(args, fnSym, fn, () => emitFixedCall(fn, builderIdx), bindings);
 		return specReturn.get(builderIdx) ?? abiReturnType(fnSym) ?? BaseTypes.Void;
 	}
 
@@ -4528,8 +4533,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			throw new Error(
 				`"${calleeSym.name ?? '?'}" has no function type`,
 			);
-		compileCallArgs(args, fnSym, fn);
-		emitFixedCall(fn, builderIdx);
+		compileCallArgs(args, fnSym, fn, () => emitFixedCall(fn, builderIdx));
 		return abiReturnType(fnSym) ?? BaseTypes.Void;
 	}
 
@@ -4631,8 +4635,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (!innerFn) throw new Error('Indirect call not yet supported');
 			const argTypes = collectArgTypes(args, fn, innerFn.symbol);
 			const idx = getOrCreateSpec(innerFn, argTypes);
-			compileCallArgs(args, innerFn.symbol, fn);
-			emitFixedCall(fn, idx);
+			compileCallArgs(args, innerFn.symbol, fn, () => emitFixedCall(fn, idx));
 			return specReturn.get(idx) ?? abiReturnType(innerFn.symbol) ?? BaseTypes.Void;
 		}
 		if (callee.kind === '.') return compileMemberCall(callee, args, fn);
@@ -4736,8 +4739,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (tmpl) return compileTemplateCall(tmpl, args, fn);
 		if (arm.flags & Flags.Intrinsic)
 			return compileBoundIntrinsic(arm, args, fn);
-		compileCallArgs(args, arm, fn);
-		emitArmCall(arm, calleeSym.name, fn);
+		compileCallArgs(args, arm, fn, () => emitArmCall(arm, calleeSym.name, fn));
 		return abiReturnType(arm) ?? BaseTypes.Void;
 	}
 
@@ -6994,30 +6996,38 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		args: Node | undefined,
 		calleeSym: SymbolMap['function'],
 		fn: FuncBuilder,
+		emitCall?: () => void,
 		bindings?: Map<GbcSymbol, SymbolMap['function']>,
 		noArgFrees?: boolean,
 	) {
 		const params = calleeSym.parameters ?? [];
+		const drops: ComparisonDrops = [];
+		const ownedIn = ownership.ownedParameters(calleeSym, environment);
+		const takesOwnership = (i: number) => params[i]?.ownership === 'own' || ownedIn?.[i];
+		const ret = abiReturnType(calleeSym);
+		const scalarCall = emitCall && !(calleeSym.flags & Flags.External) &&
+			ret?.kind === 'type' && ret.family !== 'void' && scalarOrVoidReturn(ret);
+		const argumentDrops = (i: number) => {
+			if (!scalarCall) return;
+			const type = params[i]?.type;
+			if (type && isStringType(type) && !takesOwnership(i)) return drops;
+		};
 		withBoundArguments(params, bindCallArguments(params, argListFromCall(args)), fn, resolved => {
 			const ownArgs = !noArgFrees && calleeCannotRetain(calleeSym);
-			const ownedIn = ownership.ownedParameters(calleeSym, environment);
 			resolved.forEach((a, i) => {
 				const p = params[i];
 				if (!p || bindings?.has(p)) return;
 				stampErrorData(a, p.type);
-				const at = compileExpr(a, fn);
-				trackCallArgOwned(
-					a,
-					at,
-					p.ownership === 'own' || ownedIn?.[i],
-					ownArgs,
-					noArgFrees,
-					fn,
-				);
+				const cleanup = argumentDrops(i);
+				const at = compileComparisonValue(a, fn, cleanup);
+				if (!cleanup)
+					trackCallArgOwned(a, at, takesOwnership(i), ownArgs, noArgFrees, fn);
 				coerceIntWidth(at, p.type, fn);
 				maybeUpcastAdjust(at, p.type, fn);
 			});
-		});
+		}, argumentDrops);
+		emitCall?.();
+		for (const drop of drops) drop();
 	}
 
 	function trackCallArgOwned(
@@ -7309,7 +7319,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		// this path (it exits via return_call, skipping body-end frees).
 		// After arg compilation, so temps born in nested calls inside the
 		// args are included; the pending args sit beneath on the stack.
-		compileCallArgs(node.children[1], fnSym, fn, undefined, true);
+		compileCallArgs(node.children[1], fnSym, fn, undefined, undefined, true);
 		if (fn.owned?.length) emitOwnedFrees(fn);
 		emitFixedCall(fn, builderIdx, true);
 		return true;

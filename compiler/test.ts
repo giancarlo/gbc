@@ -470,6 +470,49 @@ main { check(Buffer<Int32>(4)) }`);
 		)));
 	});
 
+	[
+		'i % 2 == 0 ? s : make(i)',
+		'i % 2 == 0 ? make(i) : s',
+		'[x = (i % 2 == 0 ? s : make(i)), y = 1].x',
+	].forEach(choice => {
+		s.test(`borrowing call releases the owned String branch: ${choice}`, (a: TestApi) => {
+			const result = Program().compile(`make = (i: Int32): own String { 'v\${i}' };
+size = (x: String): Int32 { length(x) };
+spin = (i: Int32, total: Int32, s: String): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + size(${choice}), s)
+};
+main { spin(0, 0, 'ok') >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['394445']);
+			a.ok(runtime.pages <= 3);
+		});
+	});
+
+	s.test('borrowing call evaluates the choice once and preserves the borrowed String', (a: TestApi) => {
+		const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
+make = (i: Int32): own String { 'made' >> out; next 'val\${i}' };
+size = (x: String): Int32 { length(x) };
+check = (s: String, i: Int32) {
+	size(mark(i) == 0 ? s : make(i)) >> out;
+	'z\${i}' >> out;
+	s >> out
+};
+borrow = (n: Int32): own String { 'b\${n}' };
+main { s = borrow(7); check(s, 0); check(s, 1) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['0', '2', 'z0', 'b7', '1', 'made', '4', 'z1', 'b7']);
+	});
+
 	['s : make(i)', 'make(i) : s'].forEach(choice => {
 		s.test(`interpolation releases the owned String branch: ${choice}`, (a: TestApi) => {
 			const result = Program().compile(`make = (i: Int32): own String { 'v\${i}' };
