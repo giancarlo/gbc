@@ -1152,6 +1152,42 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('Inline stages check the incoming type in each specialization', (a: TestApi) => {
+		const program = Program();
+		const source = (body: string, calls: string, identity = '{ $ }') =>
+			`f = <T>(x: T) { x >> ${identity} >> { ${body} } >> out }; main { ${calls} }`;
+		const splat = 'simd.sum(Vector<Float32>($))';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const [src, message] of [
+				['pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false }; ' + source('$ == 1', 'f(pick(1))'),
+					'Operator "==" cannot compare union values. Dispatch on the alternatives first.'],
+				[source('!$', 'f(Int32(1))'), 'Operator "!" requires a Bool operand'],
+				[source('!$', 'f(Int32(1))', '(y: T): T { y }'), 'Operator "!" requires a Bool operand'],
+				[source(splat, 'f(true)'), 'Vector<Float32> splat requires a numeric scalar'],
+			] as const) {
+				const result = program.compile(src, { target });
+				a.equalValues(result.errors.map(error => error.message), [message]);
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			}
+			for (const [src, expected] of [
+				[source(splat, 'f(Int32(1))'), ['4']],
+				[source(splat, 'f(Int32(1))', '(y: T): T { y }'), ['4']],
+				[source('$ == $', 'f(true); f(Int32(1))'), ['true', 'true']],
+				[source('$ == $', 'f(Int32(1)); f(true)'), ['true', 'true']],
+			] as const) {
+				const result = program.compile(src, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					a.ok(WebAssembly.validate(result.bytes));
+					const output: string[] = [];
+					runWasm(result.bytes, text => output.push(text));
+					a.equalValues(output, [...expected]);
+				} else a.assert(result.ir);
+			}
+		}
+	});
 	s.test('Buffer capacity requires Int32 before emission', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {

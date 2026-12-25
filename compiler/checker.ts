@@ -380,7 +380,7 @@ export function checker({
 			);
 	}
 
-	function checkCtorOperands(node: Node, resolve = resolver) {
+	function checkCtorOperands(node: Node, resolve = resolver, template = false) {
 		if (node.kind !== 'call') return;
 		const [callee, args] = node.children;
 		if (callee.kind !== 'typeident' || callee.symbol === BufferSymbol) return;
@@ -392,7 +392,7 @@ export function checker({
 				return;
 			}
 			requireInt32(resolve(args), 'Buffer capacity', node);
-		} else if (type.family === 'vector') checkVectorCtorArg(type, node, resolve);
+		} else if (type.family === 'vector') checkVectorCtorArg(type, node, resolve, template);
 	}
 
 	function requireInt32(type: Type, label: string, node: Node) {
@@ -433,12 +433,14 @@ export function checker({
 		target: Extract<ResolvedType, { family: 'vector' }>,
 		node: NodeMap['call'],
 		resolve: typeof resolver,
+		template: boolean,
 	): void {
 		validateVectorType(target, node.children[0]);
 		const args = argumentNodes(node.children[1]);
 		if (args.length === 1) {
 			const argument = args[0];
 			const actual = argument ? resolve(argument) : BT.Unknown;
+			if (template && hasUnresolvedType(actual)) return;
 			if (!isTypeParam(actual) && !isNumericType(actual))
 				error(
 					`Vector<${typeToStr(target.elem)}> splat requires a numeric scalar`,
@@ -450,7 +452,7 @@ export function checker({
 			const [buffer, index] = args;
 			if (index) requireInt32(resolve(index), 'Vector load index', index);
 			const bufferType = buffer ? resolve(buffer) : BT.Unknown;
-			if (isTypeParam(bufferType)) return;
+			if (isTypeParam(bufferType) || (template && hasUnresolvedType(bufferType))) return;
 			if (
 				bufferType.kind !== 'type' ||
 				bufferType.family !== 'buffer' ||
@@ -528,12 +530,18 @@ export function checker({
 		const concrete = createSemanticContext(true, bindings);
 		const { resolver: resolve, setNodeType: setConcreteType } = concrete;
 
-		function visit(node: Node, stage = false) {
+		function visit(node: Node, stage = false, dollar?: Type) {
 			if (node.kind === '$')
-				return setConcreteType(node, reduceType(resolver(node), bindings));
+				return setConcreteType(node, dollar ?? reduceType(resolver(node), bindings));
 			if (node.kind === 'fn' && node.typeParameters?.length) return;
+			if (node.kind === '>>') {
+				const source = node.children[0];
+				if (source) visit(source, false, dollar);
+				return checkSpecializedCalls(node, concrete, (stage, input) =>
+					visit(stage, false, stage.kind === 'fn' && !stageAcceptType(stage) ? input : undefined));
+			}
 			for (const child of childNodes(node))
-				if (child) visit(child, isThreadStage(node, child));
+				if (child) visit(child, isThreadStage(node, child), child.kind === 'fn' ? undefined : dollar);
 			checkCtorOperands(node, resolve);
 			if (!stage) checkSpecializedCalls(node, concrete);
 			checkLogicalAndEqualityOperands(node, resolve);
@@ -600,7 +608,11 @@ export function checker({
 		return { chosen, argTypes };
 	}
 
-	function checkSpecializedCalls(node: Node, context: typeof semantic) {
+	function checkSpecializedCalls(
+		node: Node,
+		context: typeof semantic,
+		visitStage?: (stage: Node, input: Type) => void,
+	) {
 		const resolve = context.resolver;
 		if (node.kind === 'call') {
 			specializeCall(node, resolve);
@@ -611,12 +623,14 @@ export function checker({
 			if (!source) return;
 			let input = resolve(source);
 			for (const stage of stages) {
+				visitStage?.(stage, input);
 				const chosen = pipeStageFn(stage);
 				if (chosen && genericFunction(chosen))
 					specialize(chosen, semantic.pipeArgumentTypes(input, chosen));
 				else if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
 					checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input);
 				input = stageEmitType(stage, input, context);
+				if (context !== semantic) input = context.reduceType(input);
 			}
 		}
 	}
@@ -2128,7 +2142,6 @@ export function checker({
 		if (stage.kind === 'fn') {
 			if (context !== semantic && input && !stageAcceptType(stage) &&
 				!stage.returnType && !stage.returnTypes && !stage.returnVariants) {
-				for (const statement of stage.statements ?? []) context.annotateDollar(statement, input);
 				const emission = context.inferFnEmission(stage, true);
 				if (emission && !emission.rest && emission.elements.length)
 					return unionOf(emission.elements);
@@ -2774,7 +2787,7 @@ export function checker({
 		if (seen.has(node)) return;
 		seen.add(node);
 		if (node.kind === 'fn' && node.typeParameters?.length) template = true;
-		checkCtorOperands(node);
+		checkCtorOperands(node, resolver, template);
 		if (!template && !stage && isCallSite(node))
 			callSites.push(node);
 		for (const child of childNodes(node))

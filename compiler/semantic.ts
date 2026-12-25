@@ -1965,7 +1965,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 
 	// Reduce a type under type-variable bindings: substitute bound vars, evaluate
 	// applications. Identity for ordinary types when there is nothing to do.
-	function reduceType(t: Type, bindings: Map<string, Type>, depth = 0): Type {
+	function reduceType(t: Type, bindings = typeArguments, depth = 0): Type {
 		if (t.kind !== 'type') return t;
 		if (depth > MAX_REDUCE) return BT.Unknown;
 		if (t.application) return reduceApply(t, bindings, depth);
