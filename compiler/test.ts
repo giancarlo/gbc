@@ -307,6 +307,13 @@ main { item: Item = [text = 'v\${1}']; inspect(item) }`);
 		a.equalValues(output, ['1', '1', '1', 'v4', 'v1']);
 	});
 
+	const field = (value: string) => `[x = ${value}, y = 1].x`;
+	const fieldPairs = (value: string, other: string) =>
+		[field(value), field(field(value))].flatMap(selected => [
+			[selected, other],
+			[other, selected],
+		]);
+
 	for (const op of ['==', '!=']) {
 		for (const [member, prelude] of [
 			['i', ''],
@@ -342,7 +349,7 @@ main { spin(0, 0) >> out }`);
 		}
 
 		const temp = 'Buffer<Int32>(4)';
-		for (const [left, right] of [[temp, temp], [temp, 'b'], ['b', temp]]) {
+		for (const [left, right] of [[temp, temp], [temp, 'b'], ['b', temp], ...fieldPairs(temp, temp)]) {
 			const comparison = `${left} ${op} ${right}`;
 			s.test(`Buffer comparison reclaims temporaries: ${comparison}`, (a: TestApi) => {
 				const result = Program().compile(`spin = (i: Int32, total: Int32, b: Buffer<Int32>): Int32 {
@@ -379,19 +386,51 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); inspect(b) }`);
 		a.equalValues(output, ['1', '1', '1', '7']);
 	});
 
-	for (const comparison of ["'v${i}' == 'v${i}'", "'v${i}' != 'z'", "'z' != 'v${i}'"]) {
+	const text = "'v${i}'";
+	for (const [comparison, expected] of [
+		[`${text} == ${text}`, '100000'],
+		[`${text} != 'z'`, '100000'],
+		[`'z' != ${text}`, '100000'],
+		...fieldPairs(text, "'z'").flatMap(([left, right]) => [
+			[`${left} == ${right}`, '0'],
+			[`${left} != ${right}`, '100000'],
+		]),
+	]) {
 		s.test(`String comparison reclaims temporaries: ${comparison}`, (a: TestApi) => {
 			const result = Program().compile(`spin = (i: Int32, total: Int32): Int32 { i >= 100000 ? total : spin(i + 1, total + ((${comparison}) ? 1 : 0)) };
 main { spin(0, 0) >> out }`);
 			a.equalValues(result.errors, []);
 			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
 			const output: string[] = [];
 			const runtime = runWasm(result.bytes, text => output.push(text));
 			a.equal(runtime.exitCode, 0);
-			a.equalValues(output, ['100000']);
+			a.equalValues(output, [expected]);
 			a.ok(runtime.pages <= 3);
 		});
 	}
+
+	s.test('Comparisons evaluate selected initializers once and preserve borrowed fields', (a: TestApi) => {
+		const result = Program().compile(`make = (i: Int32): own String { i >> out; next 'v\${i}' };
+size = (i: Int32): Int32 { i >> out; next i };
+check = (s: String, b: Buffer<Int32>) {
+	([x = make(7), y = 1].x == [x = s, y = 1].x ? 1 : 0) >> out;
+	([x = b, y = 1].x != [x = Buffer<Int32>(size(4)), y = 1].x ? 1 : 0) >> out;
+	other = Buffer<Int32>(4);
+	set(other, 0, 9);
+	'x\${1}' >> out;
+	s >> out;
+	get(b, 0) >> out
+};
+main { b = Buffer<Int32>(4); set(b, 0, 8); check('v\${7}', b) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['7', '1', '4', '1', 'x1', 'v7', '8']);
+	});
 
 	s.test('String comparisons preserve false results and borrowed operands', (a: TestApi) => {
 		const result = Program().compile(`check = (value: String, i: Int32) {

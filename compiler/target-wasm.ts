@@ -2669,7 +2669,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function saveComparisonTemporary(node: Node, type: Type, fn: FuncBuilder) {
-		if (!isHeapType(type) || !ownableExpr(node, fn)) return;
+		if (!isHeapType(type)) return;
+		if (isStringType(type) || (type.kind === 'type' && type.family === 'buffer'))
+			node = literalFieldValue(node);
+		if (!ownableExpr(node, fn)) return;
 		const local = allocLocal(fn, I32);
 		fn.body.push(OP_LOCAL_TEE);
 		uleb128(local, fn.body);
@@ -2715,11 +2718,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Bool;
 	}
 
-	function emitHeaderLength(args: Node, fn: FuncBuilder): Type {
-		// Runtime-length collection: the count is the header word.
-		let value = args;
+	function literalFieldValue(value: Node): Node {
 		while (value.kind === '.' && value.children[0].kind === 'data')
 			value = memberDataTarget(value.children[0], value.children[1]);
+		return value;
+	}
+
+	function emitHeaderLength(args: Node, fn: FuncBuilder): Type {
+		// Runtime-length collection: the count is the header word.
+		const value = literalFieldValue(args);
 		compileExpr(value, fn);
 		if (ownableExpr(value, fn)) {
 			const scratch = allocLocal(fn, I32);
