@@ -2093,6 +2093,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return unionOfTypes(inferType(yes, fn), inferType(no, fn));
 	}
 
+	function compileTernaryBranch(branch: Node, fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops): Type {
+		if (drops) return compileComparisonValue(branch, fn, drops);
+		const type = compileExpr(branch, fn, target);
+		if (branch.kind === 'string' && target?.family === 'union') {
+			const literal = literalType(branch);
+			if (literal && target.members.some(m => memberKey(m) === memberKey(literal)))
+				return literal;
+		}
+		return type;
+	}
+
 	function compileTernary(node: NodeMap['?'], fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops): Type {
 		const cond = node.children[0];
 		const thenBranch = node.children[1];
@@ -2101,7 +2112,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (known !== undefined) {
 			const taken = known ? thenBranch : elseBranch;
 			if (!taken) return BaseTypes.Void;
-			return compileComparisonValue(taken, fn, drops);
+			return compileTernaryBranch(taken, fn, target, drops);
 		}
 		compileExpr(cond, fn);
 		const branches = comparisonBranches(fn, drops);
@@ -2116,7 +2127,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.blockDepth--;
 			return BaseTypes.Void;
 		}
-		const effective = ternaryType(thenBranch, elseBranch, fn);
+		const inferred = ternaryType(thenBranch, elseBranch, fn);
+		const effective = isStringType(inferred) && target?.family === 'union' &&
+			target.members.some(m => m.kind === 'type' && m.family === 'literal' && typeof m.value === 'string')
+			? target : inferred;
 		const savedPipeValue = fn.pipeValue;
 		fn.pipeValue = true;
 		try {
@@ -2147,13 +2161,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const payloadLocal = allocLocal(fn, unionPayloadWasm(effective));
 			const tagLocal = allocLocal(fn, I32);
 			const emitBranch = (branch: Node, drops?: ComparisonDrops) => {
-				let t = drops ? compileComparisonValue(branch, fn, drops) : compileExpr(branch, fn, target);
+				const t = compileTernaryBranch(branch, fn, target, drops);
 				if (isBottom(branch)) return;
-				if (branch.kind === 'string' && target?.family === 'union') {
-					const literal = literalType(branch);
-					if (literal && target.members.some(m => memberKey(m) === memberKey(literal)))
-						t = literal;
-				}
 				coerceFallbackValue(t, effective, fn);
 				fn.body.push(OP_LOCAL_SET);
 				uleb128(tagLocal, fn.body);

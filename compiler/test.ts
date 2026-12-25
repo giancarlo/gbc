@@ -187,6 +187,37 @@ ${body}`);
 		}
 	});
 
+	s.test('folded nested String ternaries retain inferred return tags', (a: TestApi) => {
+		const result = Program().compile(`n = 1;
+f = (b: Bool, c: Bool) { b ? (n == 1 ? (c ? 'hello' : 'world') : 'other') : (n == 2 ? 1 : 'last') };
+main { f(true,true) >> out; f(true,false) >> out; f(false,false) >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		a.ok(WebAssembly.validate(result.bytes));
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['hello', 'world', 'last']);
+	});
+
+	[true, false].forEach(stringsFirst => {
+		const choice = "(c ? 'hello' : 'world')";
+		const expression = stringsFirst ? `b ? ${choice} : 1` : `b ? 1 : ${choice}`;
+		for (const signature of ['', ': own String | Int32']) {
+			s.test(`nested String ternary ${signature || 'inferred'}: ${expression}`, (a: TestApi) => {
+				const result = Program().compile(`f = (b: Bool, c: Bool)${signature} { ${expression} };
+main { f(${stringsFirst},true) >> out; f(${stringsFirst},false) >> out; f(${!stringsFirst},false) >> out }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, ['hello', 'world', '1']);
+			});
+		}
+	});
+
 	([
 		["b ? 'hello' : 1", ['hello', '1']],
 		["b ? 1 : 'hello'", ['1', 'hello']],
