@@ -609,6 +609,7 @@ export function checker({
 		const resolveArg = resolveThreadArg ?? resolve;
 		const chosen = selectCallFunction(fn, actual, resolveArg);
 		if (!chosen) return;
+		if (resolveThreadArg && rejectZeroArityArguments(chosen, actual)) return 'rejected' as const;
 		const ordinaryCall = !resolveThreadArg && !genericFunction(chosen);
 		if (ordinaryCall && (resolve === resolver || chosen.definition?.kind !== 'fn')) return;
 		let argTypes: Type[];
@@ -632,7 +633,7 @@ export function checker({
 		if (node.kind === 'call') {
 			specializeCall(node, resolve);
 		} else if (node.kind === '->') {
-			if (resolve !== resolver || node.children.some(genericStage)) checkThread(node, resolve);
+			if (resolve !== resolver || node.children.some(genericStage)) checkThreadStages(node, resolve);
 		} else if (node.kind === '>>') {
 			const [source, ...stages] = node.children;
 			if (!source) return;
@@ -685,7 +686,7 @@ export function checker({
 	function checkCall(
 		node: NodeMap['call'],
 		threadArgCount = 0,
-	): CheckedCall | undefined {
+	): CheckedCall | 'rejected' | undefined {
 		const calleeNode = node.children[0];
 		const fn = resolveType(calleeNode);
 		if (calleeNode.kind === 'typeident') {
@@ -713,13 +714,21 @@ export function checker({
 			error(`This expression is not callable`, node);
 			return;
 		}
+		return checkFunctionCall(node, fn, threadArgCount);
+	}
 
+	function checkFunctionCall(
+		node: NodeMap['call'],
+		fn: SymbolMap['function'],
+		threadArgCount: number,
+	): CheckedCall | 'rejected' | undefined {
 		const args = node.children[1];
 		const chosen = selectCallFunction(fn, args);
 		if (!chosen) {
 			error(`No matching overload for ${fn.name ?? '?'}(${argumentNodes(args).map(arg => typeToStr(resolver(arg))).join(', ')})`, node);
 			return;
 		}
+		if (threadArgCount && rejectZeroArityArguments(chosen, args)) return 'rejected' as const;
 		const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(args));
 		for (const diagnostic of bound.errors) error(diagnostic.message, diagnostic.position ?? node);
 		if (bound.errors.length) return;
@@ -733,9 +742,17 @@ export function checker({
 		return { chosen, argTypes };
 	}
 
-	function checkThread(node: NodeMap['->'], resolve?: typeof resolver): void {
+	const checkedThreads = new Set<NodeMap['->']>();
+
+	function checkThread(node: NodeMap['->']): void {
+		if (checkedThreads.has(node)) return;
+		checkedThreads.add(node);
+		check(node.children[0]);
+		checkThreadStages(node);
+	}
+
+	function checkThreadStages(node: NodeMap['->'], resolve?: typeof resolver): void {
 		let carrier: Node = node.children[0];
-		if (!resolve) check(carrier);
 		let carrierType: Type | undefined =
 			carrier.kind === ',' ? undefined : (resolve ?? resolver)(carrier);
 		for (let i = 1; i < node.children.length; i++) {
@@ -748,6 +765,7 @@ export function checker({
 			const resolved = resolve
 				? specializeCall(call, resolve, arg => arg === carrier && carrierType ? carrierType : resolve(arg))
 				: checkCall(call, threadArgCount);
+			if (resolved === 'rejected') return;
 			if (!resolved) continue;
 			const emission = specializedCallEmission(
 				resolved.chosen,
@@ -2922,10 +2940,16 @@ export function checker({
 		if (!args || callee.kind === 'typeident') return;
 		const fn = resolveType(callee);
 		if (fn?.kind !== 'function') return;
-		const definition = selectCallFunction(fn, args)?.definition;
+		rejectZeroArityArguments(selectCallFunction(fn, args), args);
+	}
+
+	function rejectZeroArityArguments(fn: SymbolMap['function'] | undefined, args: Node | undefined) {
+		const definition = fn?.definition;
 		if (definition?.kind !== 'fn' || definition.parameters?.length !== 0) return;
 		const first = argumentNodes(args)[0];
-		if (first && first.kind !== 'propdef') error('too many arguments', first);
+		if (!first || first.kind === 'propdef') return;
+		error('too many arguments', first);
+		return true;
 	}
 
 	const callSites: Node[] = [];
@@ -2939,7 +2963,8 @@ export function checker({
 		seen.add(node);
 		if (node.kind === 'fn' && node.typeParameters?.length) template = true;
 		checkCtorOperands(node, resolver, template);
-		checkZeroArityCall(node, stage);
+		if (node.kind === '->') checkThread(node);
+		else checkZeroArityCall(node, stage);
 		if (!template && !stage && isCallSite(node))
 			callSites.push(node);
 		for (const child of childNodes(node))
