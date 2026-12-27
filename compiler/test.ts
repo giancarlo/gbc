@@ -3328,16 +3328,24 @@ main { pick(${n}) >> { ${stage} } >> out }`,
 		a.equalValues(unchanged(), []);
 	});
 
-	s.test('threaded implicit blocks evaluate the carrier once and forward the result', (a: TestApi) => {
+	s.test('implicit blocks evaluate the input once and forward the result', (a: TestApi) => {
 		const program = Program();
 		const bad = program.compile('f = (): Int32 { 42 }; main { 7 -> f() >> out }');
 		a.equalValues(bad.errors.map(error => error.message), ['too many arguments']);
 		a.equal(bad.bytes, undefined);
+		const sourceFn = 'source = (): Float64 { 8 >> out; next 1.5 }; id = { $ };';
 		const prefix = `f = (): Int32 { 42 };
 mark = (i: Int32): Int32 { i >> out; next i };
 id = { $ };`;
 		for (const [source, expected] of [
 			[`${prefix} main { f() -> mark() -> id() >> out }`, ['42', '42']],
+			['id = { $ }; main { id(1.5) >> out }', ['1.5']],
+			['id = { $ }; main { 1.5 >> id >> out }', ['1.5']],
+			['id = { $ }; main { id(1.5) >> id >> id >> out }', ['1.5']],
+			['id = { $ }; main { id(7) >> out; 7 >> id >> out }', ['7', '7']],
+			[`${sourceFn} main { source() >> id >> out }`, ['8', '1.5']],
+			[`${sourceFn} main { id(source()) >> out }`, ['8', '1.5']],
+			[`${sourceFn} main { source() -> id() >> out }`, ['8', '1.5']],
 			['id = { $ }; main { 7 -> id() >> out }', ['7']],
 			['id = { $ }; main { 1.5 -> id() -> id() >> out }', ['1.5']],
 			['tap = { 8 >> out }; main { 42 -> tap() >> out }', ['8', '42']],

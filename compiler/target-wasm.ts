@@ -1175,7 +1175,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	// slot re-derivation / scalar-lift in driveFnStage so non-generic stages
 	// keep the checker's slot types.
 	let inTemplateInline = 0;
-	const inliningStages = new Set<GbcSymbol>();
+	const inliningStages = new Set<GbcSymbol | NodeMap['ident']>();
 	// A spec's actual return type after type-param and return reduction,
 	// keyed by builder index — used so a template call reports the concrete
 	// result type, not the template's abstract one.
@@ -5846,7 +5846,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const savedDollarType = fn.dollarType;
 			if (params.length === 0) {
 				const dataType = buildCallDataBlock(callNode.children[1], fn);
-				const dollarLocal = allocLocal(fn, I32);
+				const dollarLocal = allocLocal(fn, hasRuntimeValue(dataType) ? gbcToWasm(dataType) : I32);
 				fn.body.push(OP_LOCAL_SET);
 				uleb128(dollarLocal, fn.body);
 				fn.dollarLocal = dollarLocal;
@@ -6536,6 +6536,29 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}, names);
 	}
 
+	function tryInlineIdentStage(
+		site: NodeMap['ident'],
+		stage: NodeMap['fn'],
+		inputType: Type,
+		rest: Node[],
+		fn: FuncBuilder,
+	): Type | undefined {
+		const sequence = hasNonScalarEmission(stage.symbol);
+		const implicit = !stage.parameters?.length;
+		if (!sequence && !(implicit && hasRuntimeValue(inputType) && gbcToWasm(inputType) !== I32))
+			return;
+		const key = sequence ? stage.symbol : site;
+		if (inliningStages.has(key)) return;
+		inliningStages.add(key);
+		try {
+			return sequence && implicit
+				? driveNoParamSequenceStage(stage, inputType, rest, fn)
+				: driveFnStage(stage, inputType, rest, fn);
+		} finally {
+			inliningStages.delete(key);
+		}
+	}
+
 	function driveIdentStage(
 		stage: NodeMap['ident'],
 		inputType: Type,
@@ -6555,21 +6578,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			def?.kind === 'def' && def.value.kind === 'fn'
 				? def.value
 				: undefined;
-		if (
-			fnValue &&
-			hasNonScalarEmission(fnValue.symbol) &&
-			!inliningStages.has(fnValue.symbol)
-		) {
-			inliningStages.add(fnValue.symbol);
-			try {
-				const params = fnValue.parameters ?? [];
-				return params.length > 0
-					? driveFnStage(fnValue, inputType, rest, fn)
-					: driveNoParamSequenceStage(fnValue, inputType, rest, fn);
-			} finally {
-				inliningStages.delete(fnValue.symbol);
-			}
-		}
+		const inlined = fnValue && tryInlineIdentStage(stage, fnValue, inputType, rest, fn);
+		if (inlined) return inlined;
 		const builderIdx = fnDefBuilderIdx.get(sym);
 		if (builderIdx !== undefined)
 			return driveDirectCallStage(sym, builderIdx, inputType, rest, fn);
