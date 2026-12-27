@@ -689,8 +689,14 @@ main { lib.value() >> out }`);
 	loop >> (i: Int32) { i >= length(a) ? break : get(a, i) }
 };
 printItem = (s: String): Void { s >> out };
+wrap = <T>(a: Buffer<T>) { values(a) };
+strings = (a: Buffer<String>) { values(a) };
+chain = (a: Buffer<String>) { wrap(a) };
+effect = (s: String) { printItem(s) };
 main {
 	a = Array<String>(2);
+	wrap(a) >> out;
+	strings(a) >> out;
 	values(a) >> out;
 	set(a, 0, 'hello');
 	values(a) >> out;
@@ -699,9 +705,17 @@ main {
 	values(a) >> (s: String) { s >> out; break };
 	'!' >> out;
 	items(a) >> printItem;
-	values(a) >> (s: String) { s >> out; values(a) >> out }
+	values(a) >> (s: String) { s >> out; values(a) >> out };
+	wrap(a) >> out;
+	strings(a) >> out;
+	chain(a) >> (s: String) { s >> out; break };
+	effect('!');
+	b = Array<Int32>(1);
+	set(b, 0, 7);
+	wrap(b) >> out
 }`;
-		const expected = ['hello', 'helloworld', 'hello!', 'helloworld', 'hellohelloworld', 'worldhelloworld'].join('');
+		const expected = ['hello', 'helloworld', 'hello!', 'helloworld', 'hellohelloworld', 'worldhelloworld',
+			'helloworld', 'helloworld', 'hello!', '7'].join('');
 		try {
 			const file = join(directory, 'values.gb');
 			writeFileSync(file, source);

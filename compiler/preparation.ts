@@ -573,7 +573,7 @@ export function prepareCheckedProgram(
 	type InstanceScope = {
 		readonly requested: Set<Node>;
 		visit?: (node: Node) => Type;
-		inferStream?: boolean;
+		streamOutput?: Node;
 		stream?: readonly Type[];
 	};
 	const preparation = createPreparationContext(checkedSemantic);
@@ -631,12 +631,12 @@ export function prepareCheckedProgram(
 		return result.emission?.elements[0] ?? result.type;
 	}
 
-	function inferLoopStream(statements: readonly Node[], emissions: ReadonlyMap<Node, readonly Type[]>) {
-		const outputs = statements.filter(statement => statement.kind === 'next');
-		const value = outputs.length === 1 ? outputs[0]?.children?.[0] : undefined;
-		if (value?.kind !== '>>' || value.children[0]?.kind !== 'loop') return;
-		const elements = emissions.get(value);
-		return elements?.length && !elements.includes(BaseTypes.Unknown) ? elements : undefined;
+	function inferredOutput(node: NodeMap['fn']): Node | undefined {
+		if (node.returnType || node.returnTypes || node.returnRestType || node.returnVariants) return;
+		const outputs = node.statements?.filter(statement => statement.kind === 'next');
+		let value = outputs?.length === 1 ? outputs[0]?.children?.[0] : undefined;
+		while (value?.kind === '(') value = value.children[0];
+		return value;
 	}
 
 	function prepareBody(
@@ -730,7 +730,7 @@ export function prepareCheckedProgram(
 			position: Node,
 			carrier?: Type,
 			spread?: readonly Type[],
-		): { call: CheckedCall<Node>; result: Type; emitted: readonly Type[] } {
+		): { call: CheckedCall<Node>; result: Type; emitted: readonly Type[]; stream?: readonly Type[] } {
 			const parameters = target.parameters ?? [];
 			const { errors, ...bound } = bindCallArguments(parameters, raw);
 			const error = errors[0];
@@ -765,7 +765,7 @@ export function prepareCheckedProgram(
 			const call = { ...bound, target: id };
 			return input
 				? { call: { ...call, arguments: raw, evaluationOrder: [0] }, result: input, emitted: [input] }
-				: { call, result: resultType, emitted: instanceScope.stream ?? emitted };
+				: { call, result: resultType, emitted: instanceScope.stream ?? emitted, stream: instanceScope.stream };
 		}
 
 		function instantiate(
@@ -801,7 +801,12 @@ export function prepareCheckedProgram(
 				const ownedParameters = node.parameters?.map((parameter, index) =>
 					parameter.symbol.ownership === 'own' || !!inferred?.[index]);
 				const statements = node.statements ?? [];
-				instanceScope.inferStream = !result.emission && result.type === BaseTypes.Void && typeArguments.size > 0;
+				if (result.type === BaseTypes.Void) {
+					const output = inferredOutput(node);
+					if (output?.kind === 'call' || (!result.emission && typeArguments.size &&
+						output?.kind === '>>' && output.children[0]?.kind === 'loop'))
+						instanceScope.streamOutput = output;
+				}
 				const body = prepareBody(statements, scope, instanceScope, input, false, resultType);
 				const element = instanceScope.stream?.[0];
 				const classification = classifyEmission(element ? restEmissionType([], [], element) : result.emission ?? result.type);
@@ -869,7 +874,8 @@ export function prepareCheckedProgram(
 					return BaseTypes.Int32;
 				}
 			}
-			const { call, result, emitted } = bind(chosen, argumentNodes(args), node);
+			const { call, result, emitted, stream } = bind(chosen, argumentNodes(args), node);
+			if (instance?.streamOutput === node) instance.stream = stream;
 			calls.set(node, call);
 			emissions.set(node, emitted);
 			return result;
@@ -1079,7 +1085,10 @@ export function prepareCheckedProgram(
 		for (const statement of statements)
 			if (statement.kind === 'next') preparation.stampErrorData(statement, returnType, environment);
 		visitStatements(statements);
-		if (instance?.inferStream) instance.stream = inferLoopStream(statements, emissions);
+		if (instance?.streamOutput?.kind === '>>') {
+			const elements = emissions.get(instance.streamOutput);
+			if (elements?.length && !elements.includes(BaseTypes.Unknown)) instance.stream = elements;
+		}
 		if (entry) {
 			for (const { definition } of globals) resolve(definition);
 			for (const list of entryStatements) visitStatements(list);
