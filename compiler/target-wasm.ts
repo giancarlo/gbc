@@ -4600,6 +4600,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 	): void {
 		const actual = compileExpr(expression, fn);
+		if (isUnknownType(carrierType)) {
+			carrierType = actual;
+			environment.types.set(reference.symbol, actual);
+		}
 		if (isUnionType(carrierType) && !isUnionType(actual))
 			coerceToUnion(actual, carrierType, fn);
 		const symbol = reference.symbol;
@@ -4633,6 +4637,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileCallInner(node: NodeMap['call'], fn: FuncBuilder): Type {
 		const callee = node.children[0];
 		const args = node.children[1];
+		if (args) {
+			const block = getCallableFn(node);
+			if (block && !block.parameters) {
+				const input = callDataBlock(args);
+				if (input) return compileValueExpr({ ...node, kind: '>>', children: [input, block] }, fn);
+			}
+		}
 		if (callee.kind === 'typeident') {
 			const calleeType = typeOf(callee.symbol);
 			if (isVectorType(calleeType))
@@ -5873,27 +5884,20 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		});
 	}
 
+	function callDataBlock(args: Node): NodeMap['data'] | undefined {
+		const first = args.kind === ',' ? args.children[0] : args;
+		if (first) return { ...first, kind: 'data', children: [args] };
+	}
+
 	function buildCallDataBlock(
 		args: Node | undefined,
 		fn: FuncBuilder,
 	): Type {
-		if (!args) {
-			fn.body.push(OP_I32_CONST);
-			sleb128(0, fn.body);
-			return BaseTypes.Unknown;
-		}
-		const first = args.kind === ',' ? args.children[0] : args;
-		if (!first) {
-			fn.body.push(OP_I32_CONST);
-			sleb128(0, fn.body);
-			return BaseTypes.Unknown;
-		}
-		const dataNode: NodeMap['data'] = {
-			...first,
-			kind: 'data',
-			children: [args],
-		};
-		return compileData(dataNode, fn);
+		const input = args && callDataBlock(args);
+		if (input) return compileData(input, fn);
+		fn.body.push(OP_I32_CONST);
+		sleb128(0, fn.body);
+		return BaseTypes.Unknown;
 	}
 
 	function tryInlineStreamCall(

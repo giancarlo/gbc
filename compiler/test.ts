@@ -3328,6 +3328,33 @@ main { pick(${n}) >> { ${stage} } >> out }`,
 		a.equalValues(unchanged(), []);
 	});
 
+	s.test('threaded implicit blocks evaluate the carrier once and forward the result', (a: TestApi) => {
+		const program = Program();
+		const bad = program.compile('f = (): Int32 { 42 }; main { 7 -> f() >> out }');
+		a.equalValues(bad.errors.map(error => error.message), ['too many arguments']);
+		a.equal(bad.bytes, undefined);
+		const prefix = `f = (): Int32 { 42 };
+mark = (i: Int32): Int32 { i >> out; next i };
+id = { $ };`;
+		for (const [source, expected] of [
+			[`${prefix} main { f() -> mark() -> id() >> out }`, ['42', '42']],
+			['id = { $ }; main { 7 -> id() >> out }', ['7']],
+			['id = { $ }; main { 1.5 -> id() -> id() >> out }', ['1.5']],
+			['tap = { 8 >> out }; main { 42 -> tap() >> out }', ['8', '42']],
+			['id = { $ }; tap = { 8 >> out }; main { 1.5 -> id() -> tap() >> out }', ['8', '1.5']],
+			['id = { $ }; main { 42 -> id(7) >> out }', ['42', '7']],
+			[`${prefix} nine = { 9 }; main { f() -> mark() -> id() -> nine() -> id() >> out }`, ['42', '9']],
+		] as const) {
+			const result = program.compile(source);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			const output: string[] = [];
+			a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+			a.equalValues(output, [...expected]);
+		}
+	});
+
 	s.test('thread preparation preserves effect ordering and evaluates retained carriers once', (a: TestApi) => {
 		const source = `mark = (n: Int32): Int32 { n >> out; next n };
 touch = (n: Int32, extra: Int32): Void { (n + extra) >> out };
