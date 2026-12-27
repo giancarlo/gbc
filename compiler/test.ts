@@ -3377,6 +3377,38 @@ main {
 			}
 		}
 	});
+	s.test('Static length releases discarded heap temporaries', (a: TestApi) => {
+		a.equalValues(runBorrowedCall(a, `spin = (i: Int32, total: Int32): Int32 {
+	i >= 100000 ? total : spin(i + 1, total + length([Buffer<Int32>(4), i]))
+};
+main { spin(0, 0) >> out }`), ['200000']);
+	});
+
+	s.test('Static length evaluates arguments once in source order', (a: TestApi) => {
+		for (const [expression, marks, count, result] of [
+			['length(mark(7))', [7], 1, 1],
+			['length(s = mark(7))', [7], 1, 1],
+			['(length(s = [mark(7), mark(8)]) == 2 ? 3 : 4)', [7, 8], 2, 3],
+			['x = mark(7); length(x)', [7], 1, 1],
+			['length([mark(7), mark(8)])', [7, 8], 2, 2],
+			['(length(mark(7)) == 1 ? 3 : 4)', [7], 1, 3],
+		] as const) {
+			const source = `mark = (i: Int32): Int32 { i >> out; next i }; main { ${expression} >> out }`;
+			a.equalValues(runBorrowedCall(a, source), [...marks, result].map(String));
+			for (const target of ['llvm', 'llvm-wasm'] as const) {
+				const compiled = Program().compile(source, { target });
+				a.equalValues(compiled.errors, []);
+				const ir = compiled.ir;
+				a.assert(ir);
+				const calls = [...ir.matchAll(/call i32 @gb\.fn\.\d+\(i32 (\d+)\)/g)];
+				a.equalValues(calls.map(call => Number(call[1])), [...marks]);
+				const output = ir.indexOf(`sext i32 ${result} to i64`);
+				const use = count === result ? output : ir.indexOf(`icmp eq i32 ${count}, ${count}`);
+				a.ok(use > (calls.at(-1)?.index ?? -1) && output >= use);
+			}
+		}
+	});
+
 	s.test('LLVM target validates its bounded native subset', (a: TestApi) => {
 		const program = Program();
 		const source = 'main { 42 >> out; -2147483648 >> out; 2147483647 >> out; 0 >> out }';

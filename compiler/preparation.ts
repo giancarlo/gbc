@@ -5,7 +5,7 @@ import { decodeEscapes } from './literals.js';
 import { createOwnershipAnalysis } from './ownership.js';
 import { childNodes } from './node.js';
 import type { CompilerAstContext, Node, NodeMap } from './node.js';
-import { argumentNodes, bindCallArguments, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, itemValue, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
+import { argumentNodes, bindCallArguments, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType } from './symbol-table.js';
@@ -847,9 +847,12 @@ export function prepareCheckedProgram(
 				return BaseTypes.Void;
 			}
 			if (chosen.flags & Flags.Intrinsic && chosen.name === 'length' && args && args.kind !== ',') {
-				const count = staticLength(preparation.expressionType(args, context));
+				const argument = itemValue(args);
+				const count = staticLength(preparation.expressionType(argument, context));
 				if (count !== undefined) {
-					calls.set(node, { arguments: [], evaluationOrder: [], defaulted: [], constant: count });
+					const effects = lengthEffects(argument);
+					for (const effect of effects) resolve(effect);
+					calls.set(node, { arguments: effects, evaluationOrder: effects.map((_, index) => index), defaulted: [], constant: count });
 					return BaseTypes.Int32;
 				}
 			}

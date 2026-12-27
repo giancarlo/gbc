@@ -15,6 +15,7 @@ import {
 	dataItems,
 	dataMemberValue,
 	staticLength,
+	lengthEffects,
 	itemValue,
 	resolveArgNodes,
 	bindCallArguments,
@@ -2049,6 +2050,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		node: Node,
 		fn: FuncBuilder,
 		seen?: Set<GbcSymbol>,
+		effects?: Node[],
 	): number | undefined {
 		if (node.kind === 'number' && !node.float && typeof node.value === 'number')
 			return node.value;
@@ -2071,20 +2073,29 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				callee.symbol.name === 'length' &&
 				arg
 			) {
-				return staticLength(inferType(arg, fn));
+				const argument = itemValue(arg);
+				effects?.push(...lengthEffects(argument));
+				return staticLength(inferType(argument, fn));
 			}
 		}
 		return undefined;
 	}
 
-	function constEvalBool(node: Node, fn: FuncBuilder): boolean | undefined {
+	function constEvalBool(node: Node, fn: FuncBuilder, effects?: Node[]): boolean | undefined {
 		if (node.kind === '==' || node.kind === '!=') {
-			const a = constEvalInt(node.children[0], fn);
-			const b = constEvalInt(node.children[1], fn);
+			const a = constEvalInt(node.children[0], fn, undefined, effects);
+			const b = constEvalInt(node.children[1], fn, undefined, effects);
 			if (a === undefined || b === undefined) return undefined;
 			return node.kind === '==' ? a === b : a !== b;
 		}
 		return undefined;
+	}
+
+	function compileKnownCondition(node: Node, fn: FuncBuilder) {
+		const effects: Node[] = [];
+		const known = constEvalBool(node, fn, effects);
+		if (known !== undefined) compileLengthEffects(effects, fn);
+		return known;
 	}
 
 	function isBottom(n: Node) {
@@ -2112,7 +2123,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const cond = node.children[0];
 		const thenBranch = node.children[1];
 		const elseBranch = node.children[2];
-		const known = constEvalBool(cond, fn);
+		const known = compileKnownCondition(cond, fn);
 		if (known !== undefined) {
 			const taken = known ? thenBranch : elseBranch;
 			if (!taken) return BaseTypes.Void;
@@ -2800,10 +2811,24 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Int32;
 	}
 
+	function compileLengthEffects(effects: Node[], fn: FuncBuilder) {
+		const drops: ComparisonDrops = [];
+		for (const effect of effects) {
+			const type = compileComparisonValue(effect, fn, drops);
+			if (hasRuntimeValue(type)) {
+				fn.body.push(OP_DROP);
+				if (isUnionType(type)) fn.body.push(OP_DROP);
+			}
+		}
+		for (const drop of drops) drop();
+	}
+
 	function compileLength(args: Node | undefined, fn: FuncBuilder): Type {
 		if (!args) throw new Error('length() requires an argument');
-		const size = staticLength(inferType(args, fn));
-		if (size === undefined) return emitCollectionHeader(args, 0, fn);
+		const argument = itemValue(args);
+		const size = staticLength(inferType(argument, fn));
+		if (size === undefined) return emitCollectionHeader(argument, 0, fn);
+		compileLengthEffects(lengthEffects(argument), fn);
 		emitConst(size, fn);
 		return BaseTypes.Int32;
 	}
@@ -5589,7 +5614,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			compileExpr(node, fn);
 			return;
 		}
-		const known = constEvalBool(condition, fn);
+		const known = compileKnownCondition(condition, fn);
 		if (known !== undefined) {
 			emitOne(known ? truthy : falsy, fn);
 			return;

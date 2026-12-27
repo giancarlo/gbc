@@ -1639,7 +1639,7 @@ main {
 	length([mark(1), mark(2)]) >> out; length(void) >> out; [mark(3), mark(4)].1 >> out;
 	loop >> (i: Int32) { i >= 20000 ? break; step(i) > 100 ? break }; 'done' >> out
 }`,
-					output: 'leftright28value1error204:record4:recorditem:43 0.125 🙂2044done',
+					output: 'leftright28value1error204:record4:recorditem:43 0.125 🙂122044done',
 				},
 				{
 					name: 'vectors',

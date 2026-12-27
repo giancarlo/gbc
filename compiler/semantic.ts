@@ -263,6 +263,19 @@ function bufferCtorType(node: NodeMap['call']): Type | undefined {
 	return isCollection(sym.type) ? sym.type : undefined;
 }
 
+export function lengthEffects(node: Node): Node[] {
+	switch (node.kind) {
+		case 'ident': case 'number': case 'string': case 'fn': case '$':
+			return [];
+		case '(':
+			return lengthEffects(node.children[0]);
+		case 'data':
+			return dataItems(node).flatMap(item => lengthEffects(itemValue(item)));
+		default:
+			return [node];
+	}
+}
+
 export function staticLength(type: Type): number | undefined {
 	if (type.kind !== 'type' || type.family === 'buffer' || type.family === 'string' ||
 		(type.family === 'literal' && typeof type.value === 'string')) return;

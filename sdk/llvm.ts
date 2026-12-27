@@ -1404,12 +1404,15 @@ ${members.join('\n')}
 			}
 		}
 
+		function argumentAt(bound: CheckedCall<Node>, index: number, node: Node): Node {
+			return bound.arguments[index] ?? unsupported(node);
+		}
+
 		function argumentsFor(bound: CheckedCall<Node>, target: Function<Context> | undefined, node: Node, order = bound.evaluationOrder): Value[] {
 			const values: Value[] = [];
 			for (const index of order) {
 				if (target && !target.parameters[index]?.[1]) continue;
-				const expression = bound.arguments[index];
-				if (!expression) return unsupported(node);
+				const expression = argumentAt(bound, index, node);
 				values[index] = target && bound.defaulted.includes(index)
 					? inScope(target, values, () => expr(expression)) : expr(expression);
 			}
@@ -1427,7 +1430,10 @@ ${members.join('\n')}
 			carrier?: Value,
 			yieldValue?: (input: Value) => void,
 		): Value | undefined {
-			if (bound.constant !== undefined) return { type: 'i32', operand: String(bound.constant) };
+			if (bound.constant !== undefined) {
+				for (const index of bound.evaluationOrder) evaluate(argumentAt(bound, index, node));
+				return { type: 'i32', operand: String(bound.constant) };
+			}
 			const target = bound.target === undefined ? undefined : prepared?.[bound.target];
 			const name = bound.intrinsic?.name;
 			const delayed = !carrier && (name === 'set' || name === 'simd.store') && !bound.defaulted.length &&
