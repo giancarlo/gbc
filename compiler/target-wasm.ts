@@ -5846,6 +5846,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (inliningStages.has(fnNode.symbol)) return false;
 			const stmts = fnNode.statements ?? [];
 
+			if (fnNode.typeParameters?.length) {
+				const argTypes = collectArgTypes(callNode.children[1], fn, fnNode.symbol);
+				environment.typeArguments = preparation.semantic.callTypeBindings(fnNode.symbol, argTypes);
+			}
 			const argList = argListFromCall(callNode.children[1]);
 			const scalarEmissions = resolvedEmissionType(fnNode.symbol)?.elements.every(scalarOrVoidReturn);
 			if (params.length > 0 && !bindInlineParams(params, argList, fn, scalarEmissions)) return false;

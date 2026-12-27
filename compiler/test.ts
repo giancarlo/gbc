@@ -1208,6 +1208,14 @@ main { check(Buffer<Int32>(4)) }`);
 
 	s.addSpec(borrowingUnionInputs);
 	s.addSpec(borrowingCalls);
+	s.test('Generic loop with explicit sequence output specializes each call', (a: TestApi) => {
+		const f = 'f = <T>(a: Buffer<T>): { ...T } { loop >> (i: Int32) { i >= length(a) ? break : get(a,i) } };';
+		const hello = "a = Array<String>(1); set(a,0,'hello'); f(a) >> out";
+		checkBorrowedCall(a, `${f} main { ${hello} }`, ['hello']);
+		checkBorrowedCall(a, `${f} main { a = Array<String>(0); f(a) >> out }`, []);
+		checkBorrowedCall(a, `${f} main { ${hello};
+			b = Array<Int32>(2); set(b,0,7); set(b,1,9); f(b) >> out }`, ['hello', '7', '9']);
+	});
 	s.addSpec(borrowingUnionResults);
 	s.addSpec(borrowingBufferResults);
 	s.addSpec(borrowingRecordResults(''));
