@@ -2046,9 +2046,11 @@ ${members.join('\n')}
 				inScope(target, concrete, () => streamBody(target.body, input => {
 					const callee = { locals, facts, dollar, completion, frame };
 					({ locals, facts, dollar, completion, frame } = caller);
+					activeStreams.delete(target);
 					try {
 						yieldValue(input);
 					} finally {
+						activeStreams.add(target);
 						({ locals, facts, dollar, completion, frame } = callee);
 					}
 				}));

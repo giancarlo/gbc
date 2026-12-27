@@ -8,7 +8,7 @@ import type { CompilerAstContext, Node, NodeMap } from './node.js';
 import { argumentNodes, bindCallArguments, carriedPipeArguments, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
-import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType } from './symbol-table.js';
+import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType, restEmissionType } from './symbol-table.js';
 import type { ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
 function isFileHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['file']> {
@@ -570,7 +570,12 @@ export function prepareCheckedProgram(
 	type Program = CheckedProgram<CompilerAstContext>;
 	type Signature = Program['instances'][number]['signature'];
 	type Body = Program['main'];
-	type Defaults = { readonly requested: Set<Node>; visit?: (node: Node) => Type };
+	type InstanceScope = {
+		readonly requested: Set<Node>;
+		visit?: (node: Node) => Type;
+		inferStream?: boolean;
+		stream?: readonly Type[];
+	};
 	const preparation = createPreparationContext(checkedSemantic);
 	const { semantic } = preparation;
 	const resolveCheckedType = semantic.resolver;
@@ -586,8 +591,8 @@ export function prepareCheckedProgram(
 		prepareProgram(root, [...standardDefinitions, ...definitions]).linkedRoot,
 	);
 	let ownershipInitialized = false;
-	const defaultsByInstance = new Map<string, Defaults>();
-	const pendingDefaults: { scope: Defaults; expression: Node }[] = [];
+	const instanceScopes = new Map<string, InstanceScope>();
+	const pendingDefaults: { scope: InstanceScope; expression: Node }[] = [];
 	const standard = standardGlobals(standardDefinitions);
 	const globals = [...standard.runtime, ...runtimeGlobals([...definitions, ...root.children])];
 	const usedInitial = new Set<RuntimeGlobal>();
@@ -622,10 +627,22 @@ export function prepareCheckedProgram(
 		});
 	}
 
+	function firstResult(result: ReturnType<typeof preparation.functionResult>): Type {
+		return result.emission?.elements[0] ?? result.type;
+	}
+
+	function inferLoopStream(statements: readonly Node[], emissions: ReadonlyMap<Node, readonly Type[]>) {
+		const outputs = statements.filter(statement => statement.kind === 'next');
+		const value = outputs.length === 1 ? outputs[0]?.children?.[0] : undefined;
+		if (value?.kind !== '>>' || value.children[0]?.kind !== 'loop') return;
+		const elements = emissions.get(value);
+		return elements?.length && !elements.includes(BaseTypes.Unknown) ? elements : undefined;
+	}
+
 	function prepareBody(
 		statements: readonly Node[],
 		environment: SpecializationEnvironment,
-		defaults?: Defaults,
+		instance?: InstanceScope,
 		inputType?: Type,
 		entry = false,
 		returnType?: Type,
@@ -679,12 +696,12 @@ export function prepareCheckedProgram(
 		const select: ResolutionContext['selectOverload'] = (arms, types, _catchAll, argumentsFor) =>
 			preparation.resolveOverload(arms, types, templates, argumentsFor);
 
-		function requestDefaults(bound: CheckedCall<Node>, defaultScope: Defaults): void {
+		function requestDefaults(bound: CheckedCall<Node>, instanceScope: InstanceScope): void {
 			for (const slot of bound.defaulted) {
 				const expression = bound.arguments[slot];
-				if (!expression || defaultScope.requested.has(expression)) continue;
-				defaultScope.requested.add(expression);
-				pendingDefaults.push({ scope: defaultScope, expression });
+				if (!expression || instanceScope.requested.has(expression)) continue;
+				instanceScope.requested.add(expression);
+				pendingDefaults.push({ scope: instanceScope, expression });
 			}
 		}
 
@@ -742,13 +759,13 @@ export function prepareCheckedProgram(
 			const node = templates.get(target) ?? (target.definition?.kind === 'fn' ? target.definition : undefined);
 			if (!node) return { call: bound, result: result.type, emitted };
 			const input = implicitInput(node, raw, carrier);
-			const resultType = input ?? result.emission?.elements[0] ?? result.type;
-			const { id, defaultScope } = instantiate(target, node, argTypes, typeArguments, fnArguments, result, resultType, input);
-			requestDefaults(bound, defaultScope);
+			const resultType = input ?? firstResult(result);
+			const { id, instanceScope } = instantiate(target, node, argTypes, typeArguments, fnArguments, result, resultType, input);
+			requestDefaults(bound, instanceScope);
 			const call = { ...bound, target: id };
 			return input
 				? { call: { ...call, arguments: raw, evaluationOrder: [0] }, result: input, emitted: [input] }
-				: { call, result: resultType, emitted };
+				: { call, result: resultType, emitted: instanceScope.stream ?? emitted };
 		}
 
 		function instantiate(
@@ -763,8 +780,8 @@ export function prepareCheckedProgram(
 		) {
 			const parameters = target.parameters ?? [];
 			const key = specializationKey(node, input ? [input] : typeArguments.size ? argTypes : [], fnArguments);
-			const defaultScope = defaultsByInstance.get(key) ?? { requested: new Set<Node>() };
-			defaultsByInstance.set(key, defaultScope);
+			const instanceScope: InstanceScope = instanceScopes.get(key) ?? { requested: new Set<Node>() };
+			instanceScopes.set(key, instanceScope);
 			const id = specializations.instantiate(key, () => {
 				const scope = preparation.createEnvironment(mainEnvironment, typeArguments);
 				const concrete = (node.parameters ?? []).map((parameter, index) => {
@@ -776,7 +793,6 @@ export function prepareCheckedProgram(
 					scope.types.set(parameter.symbol, resolved);
 					return resolved;
 				});
-				const classification = classifyEmission(result.emission ?? result.type);
 				if (!ownershipInitialized && concrete.some(type => isHeapType(type))) {
 					ownership().initialize({ environment: mainEnvironment, templates });
 					ownershipInitialized = true;
@@ -784,10 +800,15 @@ export function prepareCheckedProgram(
 				const inferred = analysis?.ownedParameters(target, mainEnvironment);
 				const ownedParameters = node.parameters?.map((parameter, index) =>
 					parameter.symbol.ownership === 'own' || !!inferred?.[index]);
+				const statements = node.statements ?? [];
+				instanceScope.inferStream = !result.emission && result.type === BaseTypes.Void && typeArguments.size > 0;
+				const body = prepareBody(statements, scope, instanceScope, input, false, resultType);
+				const element = instanceScope.stream?.[0];
+				const classification = classifyEmission(element ? restEmissionType([], [], element) : result.emission ?? result.type);
 				const signature: Signature = { node, name: names.get(node) ?? target.name, parameters: concrete, ownedParameters, result: resultType, input, ...classification };
-				return { signature, body: prepareBody(node.statements ?? [], scope, defaultScope, input, false, resultType) };
+				return { signature, body };
 			});
-			return { id, defaultScope };
+			return { id, instanceScope };
 		}
 
 		function constructorType(node: NodeMap['call'], callee: NodeMap['typeident'], args: Node | undefined): Type {
@@ -1054,17 +1075,18 @@ export function prepareCheckedProgram(
 			}
 		}
 
-		if (defaults) defaults.visit = resolve;
+		if (instance) instance.visit = resolve;
 		for (const statement of statements)
 			if (statement.kind === 'next') preparation.stampErrorData(statement, returnType, environment);
 		visitStatements(statements);
+		if (instance?.inferStream) instance.stream = inferLoopStream(statements, emissions);
 		if (entry) {
 			for (const { definition } of globals) resolve(definition);
 			for (const list of entryStatements) visitStatements(list);
 			for (const { name, node, fn } of hostExports ?? []) {
 				const result = preparation.functionResult(fn.symbol, noTypeArguments, BaseTypes.Void);
 				const { id } = instantiate(fn.symbol, fn, [], noTypeArguments, noFunctionArguments,
-					result, result.emission?.elements[0] ?? result.type);
+					result, firstResult(result));
 				exports.push({ name, node, target: id });
 			}
 			for (const { scope, expression } of pendingDefaults) scope.visit?.(expression);

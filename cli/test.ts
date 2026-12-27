@@ -683,6 +683,42 @@ main { lib.value() >> out }`);
 	if (hasLinker)
 		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
 
+	s.test('forwards inferred generic array streams across targets', a => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-values-'));
+		const source = `items = <T>(a: Buffer<T>) {
+	loop >> (i: Int32) { i >= length(a) ? break : get(a, i) }
+};
+printItem = (s: String): Void { s >> out };
+main {
+	a = Array<String>(2);
+	values(a) >> out;
+	set(a, 0, 'hello');
+	values(a) >> out;
+	set(a, 1, 'world');
+	values(a) >> out;
+	values(a) >> (s: String) { s >> out; break };
+	'!' >> out;
+	items(a) >> printItem;
+	values(a) >> (s: String) { s >> out; values(a) >> out }
+}`;
+		const expected = ['hello', 'helloworld', 'hello!', 'helloworld', 'hellohelloworld', 'worldhelloworld'].join('');
+		try {
+			const file = join(directory, 'values.gb');
+			writeFileSync(file, source);
+			for (const target of ['', '--native', '--llvm-wasm']) {
+				if (target === '--llvm-wasm' && !hasLinker) continue;
+				const flags = target ? [target] : [];
+				execFileSync(process.execPath, [executable, 'build', ...flags, '--outdir', directory, file]);
+				const output = target === '--native'
+					? execFileSync(join(directory, 'values'), { encoding: 'utf8' })
+					: execFileSync(process.execPath, [executable, 'run', join(directory, 'values.wasm')], { encoding: 'utf8' });
+				a.equal(output, expected, target || 'direct Wasm');
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('copies bounded files with direct calls and pipes across targets', (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-files-'));
 		const source = `copy = (path: String, limit: Int32, dest: String): Void {
