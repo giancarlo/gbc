@@ -454,6 +454,32 @@ check = (b: String, n: Int32) {
 main { spin('abc', 10) >> out; check('v42', 0); check('v42', 7) }`, ['3', '3', 'v42', '7', 'v42']);
 		});
 	}
+	s.test('self-tail calls swap borrowed tagged unions without growing the stack', (a: TestApi) => {
+		checkBorrowedCall(a, `spin = (a: Int32 | String, b: Int32 | String, i: Int32): Int32 {
+	i == 0 ? (a >> Int32 { $ } | String { length($) }) : spin(b, a, i - 1)
+};
+make = (n: Int32): own Int32 | String { n == 42 ? 'v\${n}' : n };
+check = (depth: Int32) {
+	a = make(7);
+	b = make(42);
+	spin(a, b, depth) >> out;
+	a >> Int32 { $ >> out } | String { $ >> out };
+	b >> Int32 { $ >> out } | String { $ >> out }
+};
+main { check(100000); check(100001) }`, ['7', '7', 'v42', '3', '7', 'v42']);
+	});
+	s.test('self-tail swaps match separately declared buffer union members', (a: TestApi) => {
+		checkBorrowedCall(a, `spin = (a: Buffer<Int32> | String, b: Buffer<Int32> | String, i: Int32): Int32 {
+	i == 0 ? (a >> Buffer<Int32> { capacity($) } | String { length($) }) : spin(b, a, i - 1)
+};
+make = (n: Int32): own Buffer<Int32> | String { n > 0 ? Buffer<Int32>(n) : 'abc' };
+main {
+	a = make(7);
+	b = make(0);
+	spin(a, b, 100001) >> out;
+	a >> Buffer<Int32> { capacity($) >> out } | String { $ >> out }
+}`, ['3', '7']);
+	});
 	s.test('self-tail calls forward borrowed String and tagged union inputs', (a: TestApi) => {
 		checkBorrowedCall(a, `spin = (b: Int32 | String, i: Int32): Int32 {
 	i == 0 ? (b >> Int32 { $ } | String { length($) }) : spin(b, i - 1)

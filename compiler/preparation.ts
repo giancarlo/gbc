@@ -25,7 +25,7 @@ export type BackendNodeMap = {
 export type BackendNode = BackendNodeMap[keyof BackendNodeMap];
 
 type ResolutionContext = Pick<ReturnType<typeof createSemanticContext>,
-	| 'reduceType' | 'selectOverload'
+	| 'reduceType' | 'selectOverload' | 'sameType'
 	| 'scalarCtorType' | 'bufferCtorType' | 'resolveMemberType'
 	| 'numericValueType' | 'resolveCallReturn' | 'callArgumentTypes'
 	| 'pipeArgumentTypes' | 'threadCall' | 'fallbackResultType'

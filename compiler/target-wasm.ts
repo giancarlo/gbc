@@ -7383,6 +7383,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return isUnionType(t) || isStringType(t) || isInlineData(t) || (t.kind === 'type' && t.family === 'buffer');
 	}
 
+	function sameUnion(a: Type, b: Type | undefined): boolean {
+		return a.kind === 'type' && a.family === 'union' &&
+			b?.kind === 'type' && b.family === 'union' &&
+			a.members.length === b.members.length &&
+			a.members.every((member, i) => {
+				const other = b.members[i];
+				return other && preparation.semantic.sameType(member, other);
+			});
+	}
+
 	function trySelfLoopArgs(
 		args: readonly Node[],
 		params: GbcSymbol[],
@@ -7394,7 +7404,31 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (depth === undefined) return false;
 		const facts = bindCallArguments(params, args);
 		const ownedIn = ownership.ownedParameters(fnSym, environment);
+		const moves: [number, number][] = [];
 		const slots: { arg: Node; param: number; type: number; target: Type; owned: boolean }[] = [];
+
+		function forwardBorrowed(i: number, p: GbcSymbol, param: number, target: Type, arg: Node, owned: boolean) {
+			if (!canForwardUnchanged(target)) return false;
+			if (owned || arg.kind !== 'ident') return false;
+			const source = arg.symbol;
+			if (source === p) return true;
+			if (!isUnionType(target) || !sameUnion(target, source.type)) return false;
+			const j = params.indexOf(source);
+			const back = facts.arguments[j];
+			if (
+				back?.kind !== 'ident' ||
+				back.symbol !== p ||
+				facts.defaulted.includes(i) ||
+				!sameUnion(typeOf(p), typeOf(source))
+			) return false;
+			const payload = fn.paramMap.get(source);
+			const tag = fn.tagMap?.get(source);
+			const destTag = fn.tagMap?.get(p);
+			if (payload === undefined || tag === undefined || destTag === undefined) return false;
+			moves.push([payload, param], [tag, destTag]);
+			return true;
+		}
+
 		for (const [i, p] of params.entries()) {
 			const target = p.type;
 			const param = fn.paramMap.get(p);
@@ -7404,8 +7438,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const union = isUnionType(target);
 			if (unionTemplate && !union && !sameWasmShape(target, typeOf(p))) return false;
 			if (union || (unionTemplate && !scalarOrVoidReturn(target))) {
-				if (!canForwardUnchanged(target)) return false;
-				if (owned || arg.kind !== 'ident' || arg.symbol !== p) return false;
+				if (!forwardBorrowed(i, p, param, target, arg, owned)) return false;
 				continue;
 			}
 			const wasm = wasmTypesOf(target);
@@ -7424,6 +7457,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				uleb128(temps[i] ?? 0, fn.body);
 			}
 			if (fn.owned?.length) emitOwnedFrees(fn);
+			for (const [from] of moves) emitLoadLocal(from, fn);
+			moves.reverse();
+			for (const [, to] of moves) emitStoreLocal(to, fn);
 			for (const [i, slot] of slots.entries()) {
 				fn.body.push(OP_LOCAL_GET);
 				uleb128(temps[i] ?? 0, fn.body);
