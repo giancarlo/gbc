@@ -6112,6 +6112,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			environment.types.set(p.symbol, isUnknownType(declared) ? inputType : declared);
 		}
 		const pType = p ? typeOf(p.symbol) : inputType;
+		if (isUnionType(pType)) coerceFallbackValue(inputType, pType, fn);
 		const { localIdx, tagIdx } = bindStageLocal(p, pType, fn);
 		if (!p?.label) {
 			fn.dollarLocal = localIdx;

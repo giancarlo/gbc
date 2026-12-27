@@ -1024,6 +1024,23 @@ main { f(2) >> out; f(1) >> out; f(0) >> out }`);
 
 	for (const type of ['Int32 | Bool | Int64', 'Int32 | Bool | Float64', 'Int32 | Bool']) {
 		const pick = 'pick = (n: Int32): Int32 | Bool { n > 0 ? 42 : false };';
+		const inline = `(x: ${type}) { x } >> out`;
+		([
+			['scalar', '', '1', 'true', ['1', 'true', '99']],
+			['union', pick, 'pick(1)', 'pick(0)', ['42', 'false', '99']],
+		] satisfies [string, string, string, string, string[]][]).forEach(([kind, setup, first, second, expected]) => {
+			s.test(`inline stage preserves ${kind} inputs as ${type}`, (a: TestApi) => {
+				const result = Program().compile(`${setup}
+main { ${first} >> ${inline}; ${second} >> ${inline}; 99 >> out }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, expected);
+			});
+		});
 		[
 			['call', pick, 'pass(pick(1)) >> out; pass(pick(0)) >> out', ['42', 'false']],
 			['named stage', pick, 'pick(1) >> pass >> out; pick(0) >> pass >> out', ['42', 'false']],
