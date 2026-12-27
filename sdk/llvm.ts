@@ -260,6 +260,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 	output?: CheckedSymbol,
 	target: 'native' | 'wasm32' = 'native',
 	nativeOS?: 'linux' | 'darwin',
+	linuxX64 = false,
 ): string {
 	type Node = AstNode<Context>;
 	type Nodes = AstNodeMap<Context>;
@@ -928,21 +929,26 @@ ${members.join('\n')}
 			storeMember(constantString(operation), field, fieldAddress(layout, data, index), node);
 		}
 
-		function conversionError(node: Nodes['call'], overflow: CheckedAstType, result: Shape, operation: string): Value {
+		function staticOom(node: Node, oom: CheckedAstType): Value {
 			const owner = logicalOrigin(node);
-			const oom = result.variants?.find(variant => variant.heap?.name === 'OutOfMemory')?.heap;
-			if (!oom) return errorRecord(overflow, node, owner, operation);
 			const origin = staticFrame('OutOfMemory', owner, node.line + 1, entry?.sourcePaths?.get(node.source));
 			const fallback = `${origin}.error`;
 			runtime.add(`${fallback} = private constant { %gb.heap, ptr } { ${staticHeap(0)}, ptr ${staticTrace(origin)} }`);
-			const failed = (): Value => ({ type: 'ptr', heap: oom, operand: fallback });
-			const record = allocateRecord(overflow, node, true);
+			return { type: 'ptr', heap: oom, operand: fallback };
+		}
+
+		function fallibleError(node: Node, type: CheckedAstType, result: Shape, operation?: string): Value {
+			const owner = logicalOrigin(node);
+			const oom = result.variants?.find(variant => variant.heap?.name === 'OutOfMemory')?.heap;
+			if (!oom) return errorRecord(type, node, owner, operation);
+			const failed = () => staticOom(node, oom);
+			const record = allocateRecord(type, node, true);
 			const box = record.result;
 			return branch(register(`icmp eq ptr ${box.operand}, null`), failed, () => {
-				const trace = captureTrace(overflow, node, owner, true);
+				const trace = captureTrace(type, node, owner, true);
 				const finish = () => {
-					storeTrace(record, overflow, node, owner, trace);
-					storeOperation(record, operation, node);
+					storeTrace(record, type, node, owner, trace);
+					if (operation !== undefined) storeOperation(record, operation, node);
 					return track(box);
 				};
 				if (!entry?.debug) return finish();
@@ -1210,7 +1216,7 @@ ${members.join('\n')}
 			}
 			const result = shape(facts?.types.get(node), node);
 			const overflow = result.variants?.find(variant => variant.heap?.name === 'NumericOverflow')?.heap ?? unsupported(node);
-			return branch(valid, success, () => conversionError(node, overflow, result, `${target.name} conversion`), node, result);
+			return branch(valid, success, () => fallibleError(node, overflow, result, `${target.name} conversion`), node, result);
 		}
 
 		function narrow(input: Value, type: Representation, target: CheckedAstType): Value {
@@ -1464,6 +1470,79 @@ ${members.join('\n')}
 			return value('double', `call double @gb.clock(i32 ${id})`);
 		}
 
+		function emitPipe(node: Node, enabled: boolean): Value {
+			const result = shape(facts?.types.get(node), node);
+			const variant = (name: string) => result.variants?.find(item => item.heap?.name === name)?.heap ?? unsupported(node);
+			const oom = variant('OutOfMemory');
+			if (!enabled) return fallibleError(node, variant('Unsupported'), result);
+			const pair = variant('Pair');
+			const members = recordFields(pair);
+			const handle = members.reader?.type ?? unsupported(node);
+			if (!recordFields(handle).__handle || !recordFields(members.writer?.type).__handle) return unsupported(node);
+			runtime.add(nativeHandle);
+			runtime.add('declare i32 @pipe2(ptr, i32)');
+
+			function acquire(box: Value, previous: Value[], success: () => Value): Value {
+				return branch(register(`icmp eq ptr ${box.operand}, null`), () => {
+					for (const cell of previous) instruction(`call void @gb.release(ptr ${cell.operand})`);
+					return staticOom(node, oom);
+				}, success, node, result);
+			}
+
+			function endpoint(previous: Value[], next: (cell: Value) => Value): Value {
+				const cell = allocate(handle, 4, 0, 0, '@gb.drop.handle', true);
+				return acquire(cell, previous, () => {
+					instruction(`store i32 -1, ptr ${payload(cell.operand)}`);
+					return next(cell);
+				});
+			}
+
+			function open(box: Value, cells: Value[]): Value {
+				const fds = storage('[2 x i32]');
+				const closeOnExec = 0o2000000;
+				const status = register(`call i32 @pipe2(ptr ${fds}, i32 ${closeOnExec})`);
+				return branch(register(`icmp ne i32 ${status}, 0`), () => {
+					instruction(`call void @gb.release(ptr ${box.operand})`);
+					return fallibleError(node, variant('IoError'), result);
+				}, () => {
+					for (const [index, cell] of cells.entries()) {
+						const slot = register(`getelementptr i32, ptr ${fds}, i32 ${index}`);
+						const fd = register(`load i32, ptr ${slot}`);
+						instruction(`store i32 ${fd}, ptr ${payload(cell.operand)}`);
+					}
+					return track(box);
+				}, node, result);
+			}
+
+			function createPair(reader: Value, writer: Value): Value {
+				const { result: box, fields, layout, data } = allocateRecord(pair, node, true);
+				const cells = [reader, writer];
+				return acquire(box, cells, () => {
+					for (const [index, [key]] of fields.entries()) {
+						const cell = key === 'reader' ? reader : key === 'writer' ? writer : unsupported(node);
+						instruction(`store ptr ${cell.operand}, ptr ${fieldAddress(layout, data, index)}`);
+					}
+					return open(box, cells);
+				});
+			}
+
+			return endpoint([], reader => endpoint([reader], writer => createPair(reader, writer)));
+		}
+
+		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, handle?: Value): Value {
+			const enabled = target === 'native' && nativeOS === 'linux' && linuxX64;
+			if (name === 'pipeHost') return emitPipe(node, enabled);
+			if (!enabled) return { type: 'i32', operand: '-1' };
+			if (!handle) return unsupported(node);
+			runtime.add(referenceRuntime);
+			if (name === 'closeHost') {
+				runtime.add(nativeHandle);
+				return value('i32', `call i32 @gb.close(ptr ${handle.operand})`);
+			}
+			const fd = register(`load i32, ptr ${payload(handle.operand)}`);
+			return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
+		}
+
 		function emitFileHost(name: NonNullable<CheckedCall<Node>['file']>, path: Value, bytes: Value): Value {
 			const source = payload(path.operand);
 			if (target === 'native' && entry?.testMode) {
@@ -1522,6 +1601,7 @@ ${members.join('\n')}
 
 		function emitBuiltin(bound: CheckedCall<Node>, node: Node, args: readonly Value[], delayed?: Node): Value | undefined {
 			if (bound.clock) return emitClock(bound.clock);
+			if (bound.resource) return emitResource(bound.resource, node, args[0]);
 			if (bound.file) return emitFileHost(bound.file, args[0] ?? unsupported(node), args[1] ?? unsupported(node));
 			if (bound.stream) return emitByteHost(bound.stream, node, args[0]);
 			if (bound.output) {
@@ -2357,6 +2437,27 @@ function runtimeDefinitions(runtime: Set<string>): string[] {
 	const heapPrelude = runtime.delete(referenceRuntime) ? [referenceRuntime] : [];
 	return [...heapPrelude, ...runtime];
 }
+
+const nativeHandle = `declare i32 @close(i32)
+define internal i32 @gb.close(ptr %object) {
+entry:
+  %slot = getelementptr %gb.heap, ptr %object, i32 1
+  %fd = load i32, ptr %slot
+  %closed = icmp eq i32 %fd, -1
+  br i1 %closed, label %stale, label %close
+stale:
+  ret i32 -2
+close:
+  store i32 -1, ptr %slot
+  %status = call i32 @close(i32 %fd)
+  %ok = icmp eq i32 %status, 0
+  %result = select i1 %ok, i32 0, i32 -3
+  ret i32 %result
+}
+define internal void @gb.drop.handle(ptr %object) {
+  call i32 @gb.close(ptr %object)
+  ret void
+}`;
 
 const nativeClock = `declare i32 @clock_gettime(i32, ptr)
 define internal double @gb.clock(i32 %id) {

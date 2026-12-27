@@ -1,3 +1,4 @@
+import { testPipe } from './test-pipe.js';
 import { spec, type TestApi } from '@cxl/spec';
 import {
 	astChildNodes,
@@ -181,6 +182,7 @@ function moduleBytes(graphs: ModuleGraph[], objects: SerialObject[] = []) {
 }
 
 export default spec('sdk', s => {
+	s.test('owned LLVM pipe lifetime, rollback and unsupported targets', testPipe);
 	s.test('specialization reserves recursive identities and rolls back failed instances', a => {
 		const instances = createSpecializations<string, number>();
 		a.equal(instances.instantiate('root', () => ({
