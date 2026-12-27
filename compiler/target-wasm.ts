@@ -1338,8 +1338,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	/** Widen a 32-bit-or-narrower int on the stack when an Int64 is wanted. */
 	function coerceIntWidth(have: Type, want: Type | undefined, fn: FuncBuilder) {
-		if (isInt64Type(want) && isIntType(have) && !isInt64Type(have))
+		if (want && isInt64Type(want) && isIntType(have) && !isInt64Type(have)) {
 			coerceToInt64(have, fn);
+			return want;
+		}
+		return have;
 	}
 
 	const memberTagMap = new Map<string, number>();
@@ -6407,21 +6410,21 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		inputType: Type,
 		paramSyms: GbcSymbol[],
 		fn: FuncBuilder,
-	): { type: Type; offset: number }[] {
+		mode: 'call' | 'locals',
+	): Type[] {
 		const ptr = allocLocal(fn, I32);
 		emitStoreLocal(ptr, fn);
-		const fields = pipeArgFields(inputType, paramSyms);
-		for (const field of fields) {
-			if (isVoidType(field.type)) continue;
-			emitFieldRead(ptr, field.type, field.offset, fn);
-		}
-		return fields;
+		return pipeArgFields(inputType, paramSyms).map(({ type, offset }, i) => {
+			if (isVoidType(type)) return type;
+			emitFieldRead(ptr, type, offset, fn);
+			return mode === 'call' ? coerceIntWidth(type, paramSyms[i]?.type, fn) : type;
+		});
 	}
 
 	function prepareStageArguments(params: GbcSymbol[], inputType: Type, fn: FuncBuilder) {
 		if (params.length === 1 && params[0]?.ownership === 'own') releaseLoopBuffer(fn, inputType);
 		if (params.length > 1 && inputType.kind === 'type' && inputType.family === 'data')
-			spreadDataToStack(inputType, params, fn);
+			return spreadDataToStack(inputType, params, fn, 'call');
 	}
 
 	function driveDirectCallStage(
@@ -6460,7 +6463,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			inputType.kind === 'type' &&
 			inputType.family === 'data'
 		)
-			spreadDataToStack(inputType, params, fn);
+			spreadDataToStack(inputType, params, fn, 'call');
 		const sig = fnSignature(sym);
 		emitHostCall(fn, sym.name ?? '', sig.params, sig.results);
 		return driveStages(rest, abiReturnType(sym) ?? BaseTypes.Void, fn);
@@ -6494,7 +6497,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		names?: string[],
 	): Type {
 		const types = (names || params.length > 1) && inputType.kind === 'type' && inputType.family === 'data'
-			? spreadDataToStack(inputType, params, fn).map(field => field.type) : [inputType];
+			? spreadDataToStack(inputType, params, fn, 'locals') : [inputType];
 		const args = types.map((type, index): NodeMap['ident'] => ({
 			...position,
 			symbol: { kind: 'variable', name: params[index]?.name ?? '', flags: 0, type },
@@ -6645,13 +6648,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (!arm) return undefined;
 		const defaulted = driveDefaultedStage({ ...stage, symbol: arm }, inputType, rest, fn);
 		if (defaulted) return defaulted;
-		const argTypes = inferStageArgumentTypes(inputType, arm);
 		if (arm.flags & Flags.Intrinsic)
 			return driveIntrinsicStage(stage, arm, inputType, rest, fn);
-		prepareStageArguments(arm.parameters ?? [], inputType, fn);
+		const argTypes = prepareStageArguments(arm.parameters ?? [], inputType, fn);
 		const tmpl = fnTemplates.get(arm);
 		if (tmpl) {
-			const idx = getOrCreateSpec(tmpl, argTypes);
+			const idx = getOrCreateSpec(tmpl, argTypes ?? inferStageArgumentTypes(inputType, arm));
 			emitFixedCall(fn, idx);
 			const r = specReturn.get(idx) ?? armReturnOrVoid(abiReturnType(arm));
 			return driveStages(rest, r, fn);

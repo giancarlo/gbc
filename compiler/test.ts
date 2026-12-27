@@ -5406,6 +5406,18 @@ main { v = [1, 2, 8]; v >> f >> out; make() >> g >> out; w = [3, 7]; w >> min >>
 		}
 	});
 
+	s.test('direct Wasm widens tuple fields for the selected pipe overload', (a: TestApi) => {
+		const result = Program().compile(`f = (x: Int32, y: Int32, z: Int32): Int32 { x - y + z } | (x: Int64, y: Int32): Int32 { y };
+g = (x: Int64): Int64 { x } | (x: Int32, y: Int64): Int64 { y - x };
+h = (x: Int32, y: Int32, z: Int32): Int32 { z } | (x: Int64, y: Int32 | Bool): Int32 { 1 };
+main { [5,2] >> f >> out; v = [5,2]; v >> f >> out; [3,-5] >> g >> out; v >> h >> out }`, { target: 'wasm' });
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['2', '2', '-8', '1']);
+	});
+
 	s.test('overloaded tuple pipes bind trailing defaults only when needed', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = (x: Bool, y: Int32): Int32 { y } | (x: Int32, y: Int32, z: Int32 = 8): Int32 { x - y + z };';
