@@ -1790,8 +1790,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function loadPayload(local: number, type: Type, fn: FuncBuilder) {
 		emitLoadLocal(local, fn);
-		if (isUnionType(type) && unionPayloadWasm(type) === I64)
-			fn.body.push(OP_I32_WRAP_I64);
+		if (isUnionType(type)) bitcast(unionPayloadWasm(type), I32, fn);
 	}
 
 	function matchAlias(type: Type, value: number, tag: number, alias: DispatchAliases[number], fn: FuncBuilder) {
@@ -2285,6 +2284,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 		emit: (bound: Node[]) => T,
 		argumentDrops?: (slot: number) => ComparisonDrops | undefined,
+		projections?: ReadonlyMap<number, RecordType>,
 	): T {
 		const diagnostic = facts.errors[0];
 		if (diagnostic) throw new Error(diagnostic.message);
@@ -2300,7 +2300,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				const arg = facts.arguments[slot];
 				if (!arg || inferType(arg, fn).kind === 'function') continue;
 				const compile = () => {
-					stampErrorData(arg, params[slot]?.type);
+					if (!projections?.has(slot)) stampErrorData(arg, params[slot]?.type);
 					return compileComparisonValue(arg, fn, argumentDrops?.(slot));
 				};
 				const type = facts.defaulted.includes(slot)
@@ -4549,8 +4549,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (fa) bindings.set(p.symbol, fa);
 		});
 		const argTypes = collectArgTypes(args, fn, fnSym);
+		let projections: Map<number, RecordType> | undefined;
+		argTypes.forEach((actual, i) => {
+			const member = recordMember(params[i]?.symbol.type, actual);
+			if (!member) return;
+			(projections ??= new Map()).set(i, member);
+			argTypes[i] = member;
+		});
 		const builderIdx = getOrCreateSpec(templateNode, argTypes, bindings);
-		compileCallArgs(args, fnSym, fn, () => emitFixedCall(fn, builderIdx), bindings);
+		compileCallArgs(args, fnSym, fn, () => emitFixedCall(fn, builderIdx), bindings, false, projections);
 		return specReturn.get(builderIdx) ?? abiReturnType(fnSym) ?? BaseTypes.Void;
 	}
 
@@ -4797,21 +4804,20 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function stampNominalTrace(
-		node: NodeMap['data'],
+		node: Node,
 		nominal: Type,
-		nomLayout: ReturnType<typeof fieldLayout>,
+		off: number,
 		bufLocal: number,
 		fn: FuncBuilder,
 	) {
 		relocTaint(fn);
-		const traceIdx = nomLayout.keys.indexOf('__trace');
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(bufLocal, fn.body);
 		fn.body.push(OP_I32_CONST);
 		sleb128(
 			staticFramePtr(
 				nominal.name ?? '',
-				originOf(node) ?? fn.name ?? 'main',
+				(node.kind === 'data' || node.kind === 'call' ? originOf(node) : undefined) ?? fn.name ?? 'main',
 				node.line + 1,
 				sourceFileOf(node),
 			),
@@ -4820,9 +4826,21 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (debugBuild) emitFixedCall(fn, captureBuilderIdx);
 		fn.body.push(OP_I32_STORE);
 		uleb128(2, fn.body);
-		const off = nomLayout.offs[traceIdx] ?? 0;
 		uleb128(off, fn.body);
-		return off;
+	}
+
+	function storeUnionField(ft: Type, off: number, bufLocal: number, fn: FuncBuilder) {
+		const payWasm = unionPayloadWasm(ft);
+		const tagTmp = allocLocal(fn, I32);
+		const payTmp = allocLocal(fn, payWasm);
+		emitStoreLocal(tagTmp, fn);
+		emitStoreLocal(payTmp, fn);
+		emitLoadLocal(bufLocal, fn);
+		emitLoadLocal(payTmp, fn);
+		emitFieldStore(ft, off, fn, fieldAlign(ft));
+		emitLoadLocal(bufLocal, fn);
+		emitLoadLocal(tagTmp, fn);
+		emitFieldStore(BaseTypes.Int32, off + fieldAlign(ft), fn);
 	}
 
 	function storeMember(
@@ -4834,29 +4852,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		comparison?: ComparisonDrops,
 	) {
 		if (isUnionType(ft)) {
-			const payWasm = unionPayloadWasm(ft);
-			const payBytes = payWasm === I64 ? 8 : 4;
 			compileComparisonValue(itemNode, fn, comparison);
-			const tagTmp = allocLocal(fn, I32);
-			const payTmp = allocLocal(fn, payWasm);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(tagTmp, fn.body);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(payTmp, fn.body);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(bufLocal, fn.body);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(payTmp, fn.body);
-			fn.body.push(payWasm === I64 ? OP_I64_STORE : OP_I32_STORE);
-			uleb128(payWasm === I64 ? 3 : 2, fn.body);
-			uleb128(off, fn.body);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(bufLocal, fn.body);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(tagTmp, fn.body);
-			fn.body.push(OP_I32_STORE);
-			uleb128(2, fn.body);
-			uleb128(off + payBytes, fn.body);
+			storeUnionField(ft, off, bufLocal, fn);
 			return;
 		}
 		if (isInlineData(ft)) {
@@ -4947,7 +4944,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(bufLocal, fn.body);
 		if (nominal && nomLayout) {
-			const off = stampNominalTrace(node, nominal, nomLayout, bufLocal, fn);
+			const off = nomLayout.offs[nomLayout.keys.indexOf('__trace')] ?? 0;
+			stampNominalTrace(node, nominal, off, bufLocal, fn);
 			comparison?.push(() => freeMemberAt(() => emitLoadLocal(bufLocal, fn), '__trace', nominal, off, fn));
 		}
 		for (let i = 0; i < items.length; i++) {
@@ -5006,9 +5004,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		uleb128(off, fn.body);
 	}
 
-	function emitFieldStore(ft: Type, off: number, fn: FuncBuilder) {
-		const b = fieldBytes(ft);
-		if (isVectorType(ft)) {
+	function emitFieldStore(ft: Type, off: number, fn: FuncBuilder, b = fieldBytes(ft)) {
+		if (b === 16) {
 			emitSimdOpcode(SIMD_V128_STORE, fn.body);
 			uleb128(4, fn.body);
 			uleb128(off, fn.body);
@@ -5031,9 +5028,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		uleb128(off, fn.body);
 	}
 
-	function emitFieldLoad(ft: Type, off: number, fn: FuncBuilder) {
-		const b = fieldBytes(ft);
-		if (isVectorType(ft)) {
+	function emitFieldLoad(ft: Type, off: number, fn: FuncBuilder, b = fieldBytes(ft)) {
+		if (b === 16) {
 			emitSimdOpcode(SIMD_V128_LOAD, fn.body);
 			uleb128(4, fn.body);
 			uleb128(off, fn.body);
@@ -5095,24 +5091,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			}
 			return ft;
 		}
+		emitLoadLocal(baseLocal, fn);
 		if (isUnionType(ft)) {
-			const payWasm = unionPayloadWasm(ft);
-			const payBytes = payWasm === I64 ? 8 : 4;
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(baseLocal, fn.body);
-			fn.body.push(payWasm === I64 ? OP_I64_LOAD : OP_I32_LOAD);
-			uleb128(payWasm === I64 ? 3 : 2, fn.body);
-			uleb128(off, fn.body);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(baseLocal, fn.body);
-			fn.body.push(OP_I32_LOAD);
-			uleb128(2, fn.body);
-			uleb128(off + payBytes, fn.body);
-			return ft;
-		}
-		fn.body.push(OP_LOCAL_GET);
-		uleb128(baseLocal, fn.body);
-		emitFieldLoad(ft, off, fn);
+			const width = fieldAlign(ft);
+			emitFieldLoad(ft, off, fn, width);
+			emitLoadLocal(baseLocal, fn);
+			emitFieldLoad(BaseTypes.Int32, off + width, fn);
+		} else emitFieldLoad(ft, off, fn);
 		return ft;
 	}
 
@@ -6171,23 +6156,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 		const bindUnionSlot = (pSym: GbcSymbol, sft: Type, sOff: number) => {
 			const payWasm = unionPayloadWasm(sft);
-			const payBytes = payWasm === I64 ? 8 : 4;
 			const payLoc = allocLocal(fn, payWasm);
 			const tagLoc = allocLocal(fn, I32);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(dataLocal, fn.body);
-			fn.body.push(payWasm === I64 ? OP_I64_LOAD : OP_I32_LOAD);
-			uleb128(payWasm === I64 ? 3 : 2, fn.body);
-			uleb128(sOff, fn.body);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(payLoc, fn.body);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(dataLocal, fn.body);
-			fn.body.push(OP_I32_LOAD);
-			uleb128(2, fn.body);
-			uleb128(sOff + payBytes, fn.body);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(tagLoc, fn.body);
+			emitFieldRead(dataLocal, sft, sOff, fn);
+			emitStoreLocal(tagLoc, fn);
+			emitStoreLocal(payLoc, fn);
 			fn.paramMap.set(pSym, payLoc);
 			(fn.tagMap ??= new Map()).set(pSym, tagLoc);
 		};
@@ -7100,6 +7073,177 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return node ? ownership.fnReturnsOwned(node, expressionContext()) : false;
 	}
 
+	type RecordType = Extract<ResolvedType, { family: 'data' }>;
+
+	function recordMember(union: Type | undefined, actual: Type): RecordType | undefined {
+		if (actual.kind !== 'type' || actual.family !== 'data' || actual.name !== '__data') return;
+		if (union?.kind !== 'type' || union.family !== 'union') return;
+		if (resolveUnionMember(union, actual) !== actual) return;
+		return union.members.find((m): m is RecordType =>
+			namedData(m) && preparation.semantic.canAssign(m, actual));
+	}
+
+	function projectedMember(union: Type, have: Type) {
+		return recordMember(union, have) ?? resolveUnionMember(union, have);
+	}
+
+	function reusableField(have: Type, want: Type) {
+		if (isUnionType(have) !== isUnionType(want) || fieldBytes(have) !== fieldBytes(want))
+			return false;
+		if (have.kind === 'type' && have.family === 'union')
+			return have.members.every(m => memberKey(m) === memberKey(projectedMember(want, m)));
+		return gbcToWasm(have) === gbcToWasm(want);
+	}
+
+	function projectRecordArgument(
+		node: Node,
+		actual: RecordType,
+		member: RecordType,
+		fn: FuncBuilder,
+		move: boolean,
+		drops: ComparisonDrops | undefined,
+		embedded = false,
+	) {
+		const fields: { from: number; to: number; have: Type; want: Type }[] = [];
+		const traces: { type: RecordType; to: number }[] = [];
+		const omitted: { key: string; type: Type | undefined; from: number }[] = [];
+		function collect(have: RecordType, want: RecordType, src: number, dst: number) {
+			const source = fieldLayout(have.members);
+			const target = fieldLayout(want.members);
+			const offsets = new Map<string, number>();
+			source.keys.forEach((key, i) => {
+				const from = src + (source.offs[i] ?? 0);
+				offsets.set(key, from);
+				if (move && !Object.hasOwn(want.members, key))
+					omitted.push({ key, type: have.members[key]?.type, from });
+			});
+			target.keys.forEach((key, i) => {
+				const to = dst + (target.offs[i] ?? 0);
+				const from = offsets.get(key);
+				if (from === undefined && key === '__trace') {
+					traces.push({ type: want, to });
+					return;
+				}
+				const a = have.members[key]?.type;
+				const b = want.members[key]?.type;
+				if (from === undefined || !a || !b) throw new Error(`Missing record field: ${key}`);
+				if (a.kind === 'type' && a.family === 'data' && b.kind === 'type' && b.family === 'data')
+					collect(a, b, from, to);
+				else fields.push({ from, to, have: a, want: b });
+			});
+			return target.total;
+		}
+		const total = collect(actual, member, 0, 0);
+		const first = fields[0];
+		const shift = first ? first.from - first.to : 0;
+		if (!traces.length && !omitted.length && (!move || (!shift && !embedded)) &&
+			fields.every(({ from, to, have, want }) => from === shift + to && reusableField(have, want))) {
+			if (shift) {
+				emitConst(shift, fn);
+				fn.body.push(OP_I32_ADD);
+			}
+			return;
+		}
+		const input = allocLocal(fn, I32);
+		const view = allocLocal(fn, I32);
+		emitStoreLocal(input, fn);
+		emitConst(total, fn);
+		emitFixedCall(fn, allocBuilderIdx);
+		emitStoreLocal(view, fn);
+		for (const { type, to } of traces)
+			stampNominalTrace(node, type, to, view, fn);
+		function storePayload(have: Type, want: Type, to: number, inline: boolean, cleanup?: ComparisonDrops) {
+			const selected = isUnionType(want) ? projectedMember(want, have) : want;
+			if (have.kind === 'type' && have.family === 'data' &&
+				selected.kind === 'type' && selected.family === 'data')
+				projectRecordArgument(node, have, selected, fn, move, cleanup, inline);
+			if (isUnionType(want)) {
+				coerceToUnion(selected, want, fn);
+				storeUnionField(want, to, view, fn);
+			} else if (isInlineData(want)) {
+				const source = allocLocal(fn, I32);
+				emitStoreLocal(source, fn);
+				emitFieldRead(view, want, to, fn);
+				emitLoadLocal(source, fn);
+				emitConst(fieldBytes(want), fn);
+				fn.body.push(0xfc, 0x0a, 0x00, 0x00);
+				if (move) {
+					emitLoadLocal(source, fn);
+					emitFixedCall(fn, freeBuilderIdx);
+				}
+			} else {
+				if (isFloatType(want) && gbcToWasm(have) !== gbcToWasm(want))
+					coerceToFloat(have, fn, want);
+				else coerceIntWidth(have, want, fn);
+				emitFieldStore(want, to, fn);
+			}
+		}
+		function emitField(from: number, to: number, have: Type, want: Type) {
+			const scalar = !isUnionType(want) && !isInlineData(want);
+			if (!isUnionType(have) || have.kind !== 'type' || have.family !== 'union') {
+				if (scalar) emitLoadLocal(view, fn);
+				emitFieldRead(input, have, from, fn);
+				return storePayload(have, want, to, true, drops);
+			}
+			emitFieldRead(input, have, from, fn);
+			const tag = allocLocal(fn, I32);
+			const payload = allocLocal(fn, unionPayloadWasm(have));
+			emitStoreLocal(tag, fn);
+			emitStoreLocal(payload, fn);
+			if (isUnionType(want)) {
+				emitLoadLocal(payload, fn);
+				bitcast(unionPayloadWasm(have), unionPayloadWasm(want), fn);
+				emitLoadLocal(tag, fn);
+				storeUnionField(want, to, view, fn);
+			}
+			for (const m of have.members) {
+				if (isUnionType(want) && memberKey(m) === memberKey(projectedMember(want, m))) continue;
+				emitLoadLocal(tag, fn);
+				emitTagConst(memberTag(m), memberKey(m), fn);
+				fn.body.push(OP_I32_EQ);
+				const branch = comparisonBranches(fn, drops);
+				fn.body.push(OP_IF, 0x40);
+				if (scalar) emitLoadLocal(view, fn);
+				emitLoadLocal(payload, fn);
+				bitcast(unionPayloadWasm(have), gbcToWasm(m), fn);
+				storePayload(m, want, to, false, branch?.yes);
+				fn.body.push(OP_END);
+			}
+		}
+		for (const { from, to, have, want } of fields) emitField(from, to, have, want);
+		if (move) {
+			const loadInput = () => emitLoadLocal(input, fn);
+			for (const { key, type, from } of omitted)
+				freeMemberAt(loadInput, key, type, from, fn);
+			if (!embedded) {
+				loadInput();
+				emitFixedCall(fn, freeBuilderIdx);
+			}
+		} else if (drops) {
+			drops.push(() => {
+				for (const { type, to } of traces)
+					freeMemberAt(() => emitLoadLocal(view, fn), '__trace', type, to, fn);
+				emitLoadLocal(view, fn);
+				emitFixedCall(fn, freeBuilderIdx);
+			});
+		} else {
+			const owner = {
+				sym: fn.bindingSym ?? { kind: 'variable' as const, name: '', flags: 0 },
+				temp: !fn.bindingSym,
+				borrowedOrigins: preparation.borrowOrigins(node, expressionContext(fn)),
+			};
+			(fn.owned ??= []).push({ ...owner, localIdx: view });
+			if (debugBuild) for (const { to } of traces) {
+				const localIdx = allocLocal(fn, I32);
+				emitLoadLocal(view, fn);
+				emitElemLoad(4, to, fn);
+				emitStoreLocal(localIdx, fn);
+				fn.owned.push({ ...owner, localIdx });
+			}
+		}
+		emitLoadLocal(view, fn);
+	}
+
 	function compileCallArgs(
 		args: Node | undefined,
 		calleeSym: SymbolMap['function'],
@@ -7107,6 +7251,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitCall?: () => void,
 		bindings?: Map<GbcSymbol, SymbolMap['function']>,
 		noArgFrees?: boolean,
+		projections?: ReadonlyMap<number, RecordType>,
 	) {
 		const params = calleeSym.parameters ?? [];
 		const drops: ComparisonDrops = [];
@@ -7133,15 +7278,18 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			resolved.forEach((a, i) => {
 				const p = params[i];
 				if (!p || bindings?.has(p)) return;
-				stampErrorData(a, p.type);
+				const record = projections?.get(i);
+				if (!record) stampErrorData(a, p.type);
 				const cleanup = argumentDrops(i);
 				const at = compileComparisonValue(a, fn, cleanup);
 				if (!cleanup)
 					trackCallArgOwned(a, at, takesOwnership(i), ownArgs, noArgFrees, fn);
+				if (record && at.kind === 'type' && at.family === 'data' && at.name === '__data')
+					projectRecordArgument(a, at, record, fn, !!takesOwnership(i), ownArgs ? drops : undefined);
 				coerceIntWidth(at, p.type, fn);
 				maybeUpcastAdjust(at, p.type, fn);
 			});
-		}, argumentDrops);
+		}, argumentDrops, projections);
 		emitCall?.();
 		for (const drop of drops) drop();
 	}

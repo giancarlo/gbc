@@ -442,6 +442,100 @@ main { b = Buffer<Int32>(4); set(b, 0, 7); check(b, 0); check(b, 1) }`, ['0', '4
 });
 
 const borrowingUnionInputs = spec('Borrowing union arguments', s => {
+	s.test('projected record fields unpack both union arms into the declared layout', (a: TestApi) => {
+		checkBorrowedCall(a, `type Tag = [ id: Int32 ];
+type Point = [ x: Int32 ];
+type Wide = Tag & Point;
+type Item = [ value: Point ];
+makeWide = (): own Wide { [ id = 3, x = 7 ] };
+makePoint = (): own Point { [ x = 9 ] };
+choose = (n: Int32): own Point | Wide { n > 0 ? makeWide() : makePoint() };
+read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value.x } };
+main {
+	read([ value = choose(1) ]) >> out;
+	read([ value = choose(0) ]) >> out
+}`, ['7', '9']);
+	});
+
+	s.test('projected union fields adjust composed record payloads', (a: TestApi) => {
+		checkBorrowedCall(a, `type Tag = [ id: Int32 ];
+type Point = [ x: Int32 ];
+type Wide = Tag & Point;
+type Item = [ value: Int32 | Point ];
+makeWide = (): own Wide { [ id = 3, x = 7 ] };
+choose = (n: Int32): own Int32 | Wide { n > 0 ? makeWide() : 42 };
+read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value >> Int32 { $ } | Point { $.x } } };
+main {
+	read([ value = makeWide() ]) >> out;
+	read([ value = choose(1) ]) >> out;
+	read([ value = choose(0) ]) >> out
+}`, ['7', '7', '42']);
+	});
+
+	s.test('projected union fields use the full vector payload width', (a: TestApi) => {
+		checkBorrowedCall(a, `type Item = [ value: Int32 | Vector<Float32> ];
+read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value >> Int32 { $ } | Vector<Float32> { 0 } } };
+main { read([ value = 7 ]) >> out }`, ['7']);
+	});
+
+	s.test('direct union calls tag projected union fields', (a: TestApi) => {
+		checkBorrowedCall(a, `type Item = [ value: Int32 | String ];
+read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value >> Int32 { $ } | String { length($) } } };
+main { read([ value = 7, extra = 999 ]) >> out; read([ value = 'foo', extra = 999 ]) >> out }`, ['7', '3']);
+	});
+
+	s.test('direct union calls project error literals before stamping in either argument order', (a: TestApi) => {
+		checkBorrowedCall(a, `type Point = [ x: Int32, y: Int32 ];
+type Fail = Error & [ p: Point ];
+read = (x: Int32 | Fail, n: Int32): Int32 { x >> Int32 { $ } | Fail { $.p.x + n } };
+main { read([ p = [ y = 3, x = 7 ] ], 1) >> out; read(n = 2, x = [ p = [ y = 3, x = 7 ] ]) >> out }`, ['8', '9']);
+	});
+
+	s.test('direct union calls project nested record fields by name', (a: TestApi) => {
+		checkBorrowedCall(a, `type Point = [ x: Int32, y: Int32 ];
+type Item = [ p: Point ];
+read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.p.x } };
+main { read([ p = [ y = 3, x = 7 ] ]) >> out }`, ['7']);
+	});
+
+	s.test('direct union calls initialize a projected error trace', (a: TestApi) => {
+		checkBorrowedCall(a, `type Fail = Error & [ code: Int32 ];
+read = (x: Int32 | Fail): Int32 { x >> Int32 { $ } | Fail { length(String($)) + $.code } };
+main { r = [ code = 7 ]; read(r) >> out; r.code >> out }`, ['21', '7']);
+	});
+
+	for (const overload of ['', ' | (v: Int32): Int32 { v }']) {
+		s.test(`union arms forward records to score${overload}`, (a: TestApi) => {
+			checkBorrowedCall(a, `type Item = [ n: Int32, k: Int32 ];
+score = (v: Item): Int32 { v.n * 10 + v.k }${overload};
+read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { score($) } };
+main {
+	r = [ extra = 3, n = 7, k = 100 ];
+	read(r) >> out;
+	read([ k = 100, n = 7, extra = 3 ]) >> out;
+	r.n >> out
+}`, ['170', '170', '7']);
+		});
+	}
+
+	for (const union of ['Int32 | Item', 'Item | Int32']) {
+		for (const local of ['make()', '[ n = 7 ]', '[ extra = 3, n = 7 ]']) {
+			s.test(`direct ${union} calls dispatch literals and preserve ${local}`, (a: TestApi) => {
+				checkBorrowedCall(a, `type Item = [ n: Int32 ];
+${local === 'make()' ? 'make = (): own Item { [ n = 7 ] };' : ''}
+read = (x: ${union}): Int32 { x >> Int32 { $ } | Item { $.n + 100 } };
+main {
+	r = ${local};
+	r.n >> out;
+	read(r) >> out;
+	read([ n = 7 ]) >> out;
+	read(42) >> out;
+	r.n >> out
+}`, ['7', '107', '107', '42', '7']);
+			});
+		}
+	}
+
 	for (const arg of ['n == 0 ? b : n', 'n != 0 ? n : b', 'n < 0 ? b : (n == 0 ? b : n)', '1 == 0 ? n : (n == 0 ? b : n)']) {
 		s.test(`inline union argument ${arg} preserves borrowed strings`, (a: TestApi) => {
 			checkBorrowedCall(a, `spin = (b: Int32 | String, i: Int32): Int32 {
