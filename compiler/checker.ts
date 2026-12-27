@@ -2397,10 +2397,10 @@ export function checker({
 			const bound = params && params.length > 1 && source?.kind === 'data'
 				? bindCallArguments(params, [source]) : undefined;
 			const message = bound ? bound.errors[0]?.message : pipeArgumentError(fn, stage, input);
-			if (message || !params || params.length <= 1 || input.family !== 'data') return message;
+			if (message || !params || params.length <= 1) return message;
 			const types = bound
 				? bound.arguments.map(arg => arg ? resolve(arg) : BT.Unknown)
-				: semantic.pipeArgumentTypes(input, fn).slice(0, Object.keys(input.members).length);
+				: semantic.pipeArgumentTypes(input, fn);
 			if (!types.some(isTypeParam)) checkCallArgs(fn, types, stage, bound?.arguments ?? []);
 			return;
 		}
@@ -2803,6 +2803,8 @@ export function checker({
 		if (keys.length === 0) return; // unknown arity — leave slots uninferred
 		const headCount = params.length - 1;
 		if (keys.length < headCount) {
+			if (stage.kind === 'ident' && params.slice(keys.length).every(p =>
+				p.definition?.kind === 'parameter' && p.definition.value)) return;
 			error(
 				`no match: stage with ${params.length} slots needs at least ${headCount} input element(s), got ${keys.length}`,
 				stage,

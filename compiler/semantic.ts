@@ -342,7 +342,7 @@ function pipeArgumentTypes(
 	if (input.kind !== 'type' || input.family !== 'data')
 		return [input];
 	const keys = Object.keys(input.members);
-	return params.map((p, i) => {
+	return params.slice(0, keys.length).map((p, i) => {
 		const named = p.name ? keys.indexOf(p.name) : -1;
 		const key = keys[named >= 0 ? named : i];
 		return key === undefined

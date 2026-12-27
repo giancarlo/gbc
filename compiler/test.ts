@@ -5331,6 +5331,52 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 		a.equalValues(stored.errors, []);
 	});
 
+	s.test('bare pipe stages apply trailing defaults to carried values', (a: TestApi) => {
+		const program = Program();
+		const source = `f = (x: Int32, y: Int32 = 7): Int32 { x + y };
+g = (x: Int32, y: Int32, z: Int32 = x + y, w: Int32 = z + 1): Int32 { w };
+make = () { 9 >> out; next [2, 3] };
+main { v = [1]; v >> f >> out; [1] >> f >> out; r = [1, 2]; r >> g >> out; make() >> g >> out }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const bad = program.compile('f = (x: Int32, y: Int32): Int32 { x + y }; main { v = [1]; v >> f >> out }', { target });
+			a.assert(bad.errors.some(error => error.message.includes('missing argument')));
+			a.equal(bad.bytes, undefined);
+			a.equal(bad.ir, undefined);
+			const result = program.compile(source, { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['8', '8', '4', '9', '6']);
+			} else {
+				a.assert(result.ir);
+				a.equal(result.ir.match(/call i32 @gb\.fn\.\d+\(i32 1, i32 7\)/g)?.length, 2);
+				a.equal(result.ir.match(/call i32 @gb\.fn\.\d+\(i32 %\w+(, i32 %\w+){3}\)/g)?.length, 2);
+			}
+		}
+	});
+
+	s.test('bare pipe defaults bind before multiple emissions and release borrowed temporaries', (a: TestApi) => {
+		const program = Program();
+		const bad = program.compile('f = (x: Int32, y: Int32 = 2, z: Int32 = 3): Int32 { x + y + z }; main { true >> f >> out }');
+		a.assert(bad.errors.some(error => error.message.includes('not assignable')));
+		a.equal(bad.bytes, undefined);
+		const result = program.compile(`pair = (x: Int32, y: Int32 = 7): { Int32, Int32 } { next x; next y };
+size = (x: Int32, b: Buffer<Int32> = Buffer<Int32>(1)): Int32 { x + length(b) };
+sizes = (x: Int32, b: Buffer<Int32> = Buffer<Int32>(1)): { Int32, Int32 } { next x; next length(b) };
+main { v = [1]; v >> pair >> out; v >> size >> out; v >> sizes >> out; v >> sizes >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		const { exports: { main, memory } } = instantiateWasm(withAllocationProbe(result.bytes), value => output.push(value));
+		a.assert(typeof main === 'function');
+		main();
+		a.equalValues(output, ['1', '7', '2', '1', '1', '1', '1']);
+		const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+		a.equal(counters[1], counters[2]);
+	});
+
 	s.test('bare pipe stages reject excess stored and returned tuple fields and allow retry', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = (x: Int32, y: Int32): Int32 { x + y };';

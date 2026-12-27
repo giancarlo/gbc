@@ -1408,20 +1408,22 @@ ${members.join('\n')}
 			return bound.arguments[index] ?? unsupported(node);
 		}
 
-		function argumentsFor(bound: CheckedCall<Node>, target: Function<Context> | undefined, node: Node, order = bound.evaluationOrder): Value[] {
+		function argumentsFor(bound: CheckedCall<Node>, target: Function<Context> | undefined, node: Node, carrier?: Value, order = bound.evaluationOrder): Value[] {
+			if (carrier && !bound.spread && !bound.defaulted.length) return [carrier];
 			const values: Value[] = [];
 			for (const index of order) {
 				if (target && !target.parameters[index]?.[1]) continue;
-				const expression = argumentAt(bound, index, node);
-				values[index] = target && bound.defaulted.includes(index)
-					? inScope(target, values, () => expr(expression)) : expr(expression);
+				const defaulted = bound.defaulted.includes(index);
+				if (carrier && !defaulted) {
+					values[index] = target && bound.spread
+						? recordMember(carrier, target.parameters[index]?.[0]?.name, node, index) : carrier;
+				} else {
+					const expression = argumentAt(bound, index, node);
+					values[index] = target && defaulted
+						? inScope(target, values, () => expr(expression)) : expr(expression);
+				}
 			}
 			return values;
-		}
-
-		function carriedArguments(bound: CheckedCall<Node>, node: Node, carrier: Value, target: Function<Context> | undefined): Value[] {
-			return target && bound.spread ? target.parameters.map(([symbol], index) =>
-				recordMember(carrier, symbol?.name, node, index)) : [carrier];
 		}
 
 		function emitBound(
@@ -1438,9 +1440,7 @@ ${members.join('\n')}
 			const name = bound.intrinsic?.name;
 			const delayed = !carrier && (name === 'set' || name === 'simd.store') && !bound.defaulted.length &&
 				bound.evaluationOrder.every((slot, index) => slot === index) ? bound.arguments[2] : undefined;
-			const args = carrier
-				? carriedArguments(bound, node, carrier, target)
-				: argumentsFor(bound, target, node, delayed ? bound.evaluationOrder.slice(0, 2) : bound.evaluationOrder);
+			const args = argumentsFor(bound, target, node, carrier, delayed ? bound.evaluationOrder.slice(0, 2) : bound.evaluationOrder);
 			if (target && (target.stream || (yieldValue && facts?.inlinePipelines?.has(node) && !activeStreams.has(target)))) {
 				if (!yieldValue) return unsupported(node);
 				emitStream(target, args, yieldValue, node);
@@ -2212,7 +2212,7 @@ ${members.join('\n')}
 			if (!bound || !target || !safeTailCall(target, result, bound)) return false;
 			if (target !== fn && node.kind === 'call' && node.children[0].kind !== 'ident') return false;
 			const source = pipe?.[0];
-			const args = source ? [expr(source)] : argumentsFor(bound, target, node);
+			const args = argumentsFor(bound, target, node, source ? expr(source) : undefined);
 			call(target, args, node, true);
 			return true;
 		}

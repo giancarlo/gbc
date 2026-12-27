@@ -5840,7 +5840,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const stmts = fnNode.statements ?? [];
 
 			const argList = argListFromCall(callNode.children[1]);
-			if (params.length > 0 && !bindInlineParams(params, argList, fn)) return false;
+			const scalarEmissions = resolvedEmissionType(fnNode.symbol)?.elements.every(scalarOrVoidReturn);
+			if (params.length > 0 && !bindInlineParams(params, argList, fn, scalarEmissions)) return false;
 
 			const savedDollarLocal = fn.dollarLocal;
 			const savedDollarTagLocal = fn.dollarTagLocal;
@@ -6388,7 +6389,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			throw new Error('A multi-parameter pipe stage requires a data block');
 		const layout = fieldLayout(data.members);
 		const keys = layout.keys;
-		return paramSyms.map((_, i) => {
+		return paramSyms.slice(0, keys.length).map((_, i) => {
 			const pname = paramSyms[i]?.name;
 			const named = pname ? keys.indexOf(pname) : -1;
 			const idx = named >= 0 ? named : i;
@@ -6473,47 +6474,62 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const result = compileBoundIntrinsic(intrinsic, undefined, fn);
 			return driveStages(rest, result, fn);
 		}
-		const argTypes =
-			params.length === 1
-				? [inputType]
-				: spreadDataToStack(inputType, params, fn).map(
-						field => field.type,
-					);
-		const locals = argTypes.map(type => allocLocal(fn, gbcToWasm(type)));
-		for (let i = locals.length - 1; i >= 0; i--) {
-			const local = locals[i];
-			if (local !== undefined) emitStoreLocal(local, fn);
-		}
-		const args = argTypes.map((type, i): NodeMap['ident'] => {
-			const local = locals[i];
-			if (local === undefined)
-				throw new Error('Intrinsic stage argument has no local');
-			const argSym: GbcSymbol = {
-				kind: 'variable',
-				name: params[i]?.name ?? '',
-				flags: 0,
-				type,
-			};
-			fn.paramMap.set(argSym, local);
-			return { ...position, symbol: argSym };
-		});
-		const spreadArgs: NodeMap[','] = {
-			...position,
-			kind: ',',
-			children: args,
-		};
-		const argNode: Node | undefined =
-			args.length === 0
-				? undefined
-				: args.length === 1
-					? args[0]
-					: spreadArgs;
-		try {
-			const result = compileBoundIntrinsic(intrinsic, argNode, fn);
+		return withStageArguments(position, params, inputType, fn, args => {
+			const result = compileBoundIntrinsic(intrinsic, args, fn);
 			return driveStages(rest, result, fn);
-		} finally {
-			for (const arg of args) fn.paramMap.delete(arg.symbol);
+		});
+	}
+
+	function withStageArguments(
+		position: NodeMap['ident'],
+		params: GbcSymbol[],
+		inputType: Type,
+		fn: FuncBuilder,
+		emit: (args: Node | undefined) => Type,
+	): Type {
+		const types = params.length > 1 && inputType.kind === 'type' && inputType.family === 'data'
+			? spreadDataToStack(inputType, params, fn).map(field => field.type) : [inputType];
+		const args = types.map((type, index): NodeMap['ident'] => ({
+			...position,
+			symbol: { kind: 'variable', name: params[index]?.name ?? '', flags: 0, type },
+		}));
+		for (let i = args.length - 1; i >= 0; i--) {
+			const arg = args[i];
+			const type = types[i];
+			if (!arg || !type) continue;
+			const { localIdx, tagIdx } = bindStageLocal(undefined, type, fn);
+			fn.paramMap.set(arg.symbol, localIdx);
+			if (tagIdx !== undefined) (fn.tagMap ??= new Map()).set(arg.symbol, tagIdx);
 		}
+		try {
+			return emit(args.length > 1 ? { ...position, kind: ',', children: args } : args[0]);
+		} finally {
+			for (const arg of args) {
+				fn.paramMap.delete(arg.symbol);
+				fn.tagMap?.delete(arg.symbol);
+			}
+		}
+	}
+
+	function driveDefaultedStage(
+		stage: NodeMap['ident'],
+		inputType: Type,
+		rest: Node[],
+		fn: FuncBuilder,
+	): Type | undefined {
+		const target = functionTypeOf(stage.symbol);
+		const params = target?.parameters;
+		if (!target || !params || params.length <= 1) return;
+		const count = inputType.kind === 'type' && inputType.family === 'data'
+			? Object.keys(inputType.members).length : 1;
+		if (count >= params.length || !params.slice(count).every(p =>
+			p.definition?.kind === 'parameter' && p.definition.value)) return;
+		return withStageArguments(stage, params, inputType, fn, args => {
+			const call: NodeMap['call'] = { ...stage, kind: 'call', children: [stage, args] };
+			return hasNonScalarEmission(target)
+				? consumingExpression(fn, () => compilePipeSource([call, ...rest], fn))
+				: drivePipeValue(call, rest, callReturnUnion(call), call, fn);
+		});
 	}
 
 	function driveIdentStage(
@@ -6525,6 +6541,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const sym = stage.symbol;
 		if (sym.kind === 'function' && sym.flags & Flags.Intrinsic)
 			return driveIntrinsicStage(stage, sym, inputType, rest, fn);
+		const defaulted = driveDefaultedStage(stage, inputType, rest, fn);
+		if (defaulted) return defaulted;
 		const template = fnTemplates.get(sym);
 		if (template && templateHasNonScalarEmission(template))
 			return driveSequenceTemplate(template, sym, inputType, rest, fn);
