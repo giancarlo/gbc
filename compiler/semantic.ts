@@ -333,6 +333,22 @@ function callTypeBindings(fn: SymbolMap['function'], args: Type[]): Map<string, 
 	return bindings;
 }
 
+export function namedPipeFields(keys: string[], params: readonly Symbol[]) {
+	return keys.length < params.length && keys.some(key => Number.isNaN(Number(key)))
+		? keys : undefined;
+}
+
+export function pipeArgumentNodes(args: Node[], names?: string[]): Node[] {
+	if (!names) return args;
+	return args.map((value, index): NodeMap['propdef'] => {
+		const label: NodeMap['label'] = { ...value, kind: 'label' };
+		return {
+			...value, kind: 'propdef', label, value, children: [label, undefined, value],
+			symbol: { kind: 'variable', name: names[index] ?? '', flags: 0 },
+		};
+	});
+}
+
 function pipeArgumentTypes(
 	input: Type,
 	fnSym: SymbolMap['function'],
@@ -342,6 +358,9 @@ function pipeArgumentTypes(
 	if (input.kind !== 'type' || input.family !== 'data')
 		return [input];
 	const keys = Object.keys(input.members);
+	if (namedPipeFields(keys, params))
+		return params.map(param => (param.name && Object.hasOwn(input.members, param.name)
+			? input.members[param.name]?.type : param.type) ?? BT.Unknown);
 	return params.slice(0, keys.length).map((p, i) => {
 		const named = p.name ? keys.indexOf(p.name) : -1;
 		const key = keys[named >= 0 ? named : i];

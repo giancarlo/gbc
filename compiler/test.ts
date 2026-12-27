@@ -5472,6 +5472,33 @@ main { v = [1]; v >> pair >> out; v >> size >> out; v >> sizes >> out; v >> size
 		a.equalValues(output, ['1', '2']);
 	});
 
+	s.test('bare pipe stages preserve named fields across omitted middle defaults', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = (x: Int32, y: Int32 = 3, z: Int32 = 4): Int32 { x - y + z };';
+		const record = '[x = 7, z = 9]';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const body of ['[y = 2]', 'v = [y = 2]; v', 'make()']) {
+				const bad = program.compile(`${f} make = () { [y = 2] }; main { ${body} >> f >> out }`, { target });
+				a.assert(bad.errors.some(error => error.message.includes('missing argument for parameter "x"')));
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+			}
+			const result = program.compile(`${f} make = () { ${record} };
+main { ${record} >> f >> out; v = ${record}; v >> f >> out; make() >> f >> out }`, { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['13', '13', '13']);
+			} else {
+				a.assert(result.ir);
+				a.assert(/call i32 @gb\.fn\.\d+\(i32 7, i32 3, i32 9\)/.test(result.ir));
+				a.equal(result.ir.match(/call i32 @gb\.fn\.\d+\(i32 %\w+, i32 3, i32 %\w+\)/g)?.length, 2);
+			}
+		}
+	});
+
 	s.test('bare pipe stages bind named fields before applying defaults', (a: TestApi) => {
 		const result = Program().compile('f = (x: Int32 = 2, y: Int32): Int32 { x + y }; main { [y = 1] >> f >> out }');
 		a.equalValues(result.errors, []);

@@ -19,6 +19,8 @@ import {
 	itemValue,
 	resolveArgNodes,
 	bindCallArguments,
+	namedPipeFields,
+	pipeArgumentNodes,
 	type BorrowOrigin,
 } from './semantic.js';
 import {
@@ -6486,8 +6488,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		inputType: Type,
 		fn: FuncBuilder,
 		emit: (args: Node | undefined) => Type,
+		names?: string[],
 	): Type {
-		const types = params.length > 1 && inputType.kind === 'type' && inputType.family === 'data'
+		const types = (names || params.length > 1) && inputType.kind === 'type' && inputType.family === 'data'
 			? spreadDataToStack(inputType, params, fn).map(field => field.type) : [inputType];
 		const args = types.map((type, index): NodeMap['ident'] => ({
 			...position,
@@ -6502,7 +6505,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (tagIdx !== undefined) (fn.tagMap ??= new Map()).set(arg.symbol, tagIdx);
 		}
 		try {
-			return emit(args.length > 1 ? { ...position, kind: ',', children: args } : args[0]);
+			const nodes = pipeArgumentNodes(args, names);
+			return emit(nodes.length > 1 ? { ...position, kind: ',', children: nodes } : nodes[0]);
 		} finally {
 			for (const arg of args) {
 				fn.paramMap.delete(arg.symbol);
@@ -6520,16 +6524,20 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const target = functionTypeOf(stage.symbol);
 		const params = target?.parameters;
 		if (!target || !params || params.length <= 1) return;
-		const count = inputType.kind === 'type' && inputType.family === 'data'
-			? Object.keys(inputType.members).length : 1;
-		if (count >= params.length || !params.slice(count).every(p =>
-			p.definition?.kind === 'parameter' && p.definition.value)) return;
-		return withStageArguments(stage, params, inputType, fn, args => {
+		const data = inputType.kind === 'type' && inputType.family === 'data' ? inputType : undefined;
+		const keys = data && Object.keys(data.members);
+		const count = keys?.length ?? 1;
+		if (count >= params.length) return;
+		const names = keys && namedPipeFields(keys, params);
+		const missing = names ? params.filter(p => !p.name || !names.includes(p.name)) : params.slice(count);
+		if (!missing.every(p => p.definition?.kind === 'parameter' && p.definition.value)) return;
+		const fields = data && names ? Object.values(data.members) : params;
+		return withStageArguments(stage, fields, inputType, fn, args => {
 			const call: NodeMap['call'] = { ...stage, kind: 'call', children: [stage, args] };
 			return hasNonScalarEmission(target)
 				? consumingExpression(fn, () => compilePipeSource([call, ...rest], fn))
 				: drivePipeValue(call, rest, callReturnUnion(call), call, fn);
-		});
+		}, names);
 	}
 
 	function driveIdentStage(

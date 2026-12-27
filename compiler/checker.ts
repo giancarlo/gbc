@@ -26,7 +26,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, bindCallArguments, createSemanticContext, dispatchArgType, isUnaryCatchAll, mergeValueTypes, type BorrowOrigin } from './semantic.js';
+import { argumentNodes, bindCallArguments, namedPipeFields, pipeArgumentNodes, createSemanticContext, dispatchArgType, isUnaryCatchAll, mergeValueTypes, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
@@ -2385,10 +2385,12 @@ export function checker({
 		}
 		if (params.length === 1) return {};
 		const literal = source?.kind === 'data';
-		const count = input.family === 'data' ? Object.keys(input.members).length : 1;
+		const keys = input.family === 'data' ? Object.keys(input.members) : undefined;
+		const count = keys?.length ?? 1;
 		if (!literal && count > params.length) return { message: 'too many arguments' };
 		if (!literal && count === params.length) return {};
-		const bound = bindCallArguments(params, literal ? [source] : Array<Node>(count).fill(stage));
+		const args = literal ? [source] : pipeArgumentNodes(Array<Node>(count).fill(stage), keys && namedPipeFields(keys, params));
+		const bound = bindCallArguments(params, args);
 		const message = bound.errors[0]?.message ?? (dispatch ? `No matching overload — expected ${params.length} argument(s)` : undefined);
 		return { bound, message };
 	}
@@ -2405,7 +2407,7 @@ export function checker({
 			}
 			const supplied = source?.kind === 'data' ? [] : semantic.pipeArgumentTypes(input, fn);
 			const types = bound
-				? bound.arguments.map((arg, i) => supplied[i] ?? (arg ? resolve(arg) : BT.Unknown))
+				? bound.arguments.map((arg, i) => arg && (bound.defaulted.includes(i) || !supplied[i]) ? resolve(arg) : supplied[i] ?? BT.Unknown)
 				: supplied;
 			if (!types.some(isTypeParam)) checkCallArgs(fn, types, stage, bound?.arguments ?? []);
 			return;
