@@ -126,6 +126,12 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 		return { target, classification: classifyEmission(emission), output: specialized?.elements[0] ?? output };
 	}
 
+	function needsCarrierBinding(stage: NodeMap['call'], resolved: ThreadResolution, type: Type) {
+		const { cardinality, mayEmitVoid } = resolved.classification;
+		return cardinality === 'zero' || mayEmitVoid ||
+			(!!stage.children[1] && !resolved.target.parameters && type.kind === 'type' && type.family === 'unknown');
+	}
+
 	function prepareThread(
 		node: NodeMap['->'],
 		resolveType: (node: Node) => Type,
@@ -144,7 +150,7 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 			const { cardinality, mayEmitVoid } = resolved.classification;
 			if (cardinality === 'many') throw new CompilerError('`->` stage emits many values; use `>>` for a stream', stage);
 			if (cardinality === 'zero' && !type) throw new CompilerError('`->` cannot retain an argument pack', stage);
-			if (type && (cardinality === 'zero' || mayEmitVoid) && !materialized) {
+			if (type && !materialized && needsCarrierBinding(stage, resolved, type)) {
 				const reference: NodeMap['ident'] = {
 					...carrier, kind: 'ident',
 					symbol: { kind: 'variable', name: '__thread_carrier', flags: 0, type, ownership: 'own' },

@@ -3343,6 +3343,9 @@ id = { $ };`;
 			['tap = { 8 >> out }; main { 42 -> tap() >> out }', ['8', '42']],
 			['id = { $ }; tap = { 8 >> out }; main { 1.5 -> id() -> tap() >> out }', ['8', '1.5']],
 			['id = { $ }; main { 42 -> id(7) >> out }', ['42', '7']],
+			['id = { $ }; main { 1.5 -> id() -> id(7) >> out }', ['1.5', '7']],
+			['id = { $ }; main { true -> id() -> id(7) >> out }', ['true', '7']],
+			['id = { $ }; source = (): Float64 { 8 >> out; next 1.5 }; arg = (): Int32 { 9 >> out; next 7 }; main { source() -> id() -> id(arg()) >> out }', ['8', '9', '1.5', '7']],
 			[`${prefix} nine = { 9 }; main { f() -> mark() -> id() -> nine() -> id() >> out }`, ['42', '9']],
 		] as const) {
 			const result = program.compile(source);
