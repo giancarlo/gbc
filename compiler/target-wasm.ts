@@ -5565,7 +5565,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					fn.fusion = cur;
 				}
 			},
-			targetDepth: savedFusion?.targetDepth ?? fn.loop?.targetDepth ?? fn.blockDepth,
+			targetDepth: fn.loop?.targetDepth ?? savedFusion?.targetDepth ?? fn.blockDepth,
 		};
 		for (const stmt of stmts) {
 			if (stmt.kind === ',') {
@@ -5824,7 +5824,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				fn.fusion = cur;
 				return rt;
 			},
-			targetDepth: savedFusion?.targetDepth ?? fn.loop?.targetDepth ?? fn.blockDepth,
+			targetDepth: fn.loop?.targetDepth ?? savedFusion?.targetDepth ?? fn.blockDepth,
 		};
 	}
 

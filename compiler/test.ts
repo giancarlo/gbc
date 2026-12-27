@@ -1208,6 +1208,19 @@ main { check(Buffer<Int32>(4)) }`);
 
 	s.addSpec(borrowingUnionInputs);
 	s.addSpec(borrowingCalls);
+	s.test('break exits only the inner values pipeline', (a: TestApi) => {
+		checkBorrowedCall(a, `main {
+			a = Array<String>(2);
+			set(a, 0, 'x');
+			set(a, 1, 'y');
+			values(a) >> (s: String) {
+				s >> out;
+				values(a) >> (t: String) { t >> out; break };
+				'!' >> out
+			};
+			'#' >> out
+		}`, ['x', 'x', '!', 'y', 'x', '!', '#']);
+	});
 	s.test('Generic loop with explicit sequence output specializes each call', (a: TestApi) => {
 		const f = 'f = <T>(a: Buffer<T>): { ...T } { loop >> (i: Int32) { i >= length(a) ? break : get(a,i) } };';
 		const hello = "a = Array<String>(1); set(a,0,'hello'); f(a) >> out";
