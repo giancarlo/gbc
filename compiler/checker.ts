@@ -270,7 +270,7 @@ export function checker({
 	function checkCallArgs(
 		chosen: SymbolMap['function'],
 		argTypes: Type[],
-		node: NodeMap['call'],
+		node: Node,
 		argNodes: readonly (Node | undefined)[],
 		specialized = false,
 	) {
@@ -642,6 +642,8 @@ export function checker({
 				const input = inputs.length === 1 && inputs[0] ? inputs[0] : unionOf(inputs);
 				visitStage?.(stage, input);
 				const chosen = pipeStageFn(stage);
+				if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
+					checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input, stage === stages[0] ? source : undefined, resolve);
 				if (chosen && genericFunction(chosen)) {
 					inputs = [...new Set(inputs)].flatMap(value => {
 						const args = semantic.pipeArgumentTypes(value, chosen);
@@ -652,8 +654,6 @@ export function checker({
 						return emission ? emissionElements(emission) : [stageEmitType(stage, value, context)];
 					});
 				} else {
-					if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
-						checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input, stage === stages[0] ? source : undefined);
 					const emission = context.stageEmissionType(stage, true);
 					inputs = emission ? emissionElements(emission) : [stageEmitType(stage, input, context)];
 				}
@@ -2391,12 +2391,18 @@ export function checker({
 		return missing?.message ?? (dispatch ? `No matching overload — expected ${params.length} argument(s)` : undefined);
 	}
 
-	function pipeBindingError(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source?: Node) {
+	function checkPipeBinding(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver) {
 		if (!fn.overloads) {
 			const params = fn.parameters;
-			if (params && params.length > 1 && source?.kind === 'data')
-				return bindCallArguments(params, [source]).errors[0]?.message;
-			return pipeArgumentError(fn, stage, input);
+			const bound = params && params.length > 1 && source?.kind === 'data'
+				? bindCallArguments(params, [source]) : undefined;
+			const message = bound ? bound.errors[0]?.message : pipeArgumentError(fn, stage, input);
+			if (message || !params || params.length <= 1 || input.family !== 'data') return message;
+			const types = bound
+				? bound.arguments.map(arg => arg ? resolve(arg) : BT.Unknown)
+				: semantic.pipeArgumentTypes(input, fn).slice(0, Object.keys(input.members).length);
+			if (!types.some(isTypeParam)) checkCallArgs(fn, types, stage, bound?.arguments ?? []);
+			return;
 		}
 		let message: string | undefined;
 		const viable = fn.overloads.filter(candidate => {
@@ -2409,14 +2415,14 @@ export function checker({
 		if (!match) return message;
 	}
 
-	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node) {
+	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node, resolve = resolver) {
 		if (emit?.kind !== 'type' || emit.family === 'unknown' || emit.family === 'void') return;
 		const fn = stage.kind === 'ident' ? pipeStageFn(stage) : undefined;
 		const members = emit.family === 'union' ? emit.members : [emit];
 		if (fn) {
 			for (const input of members) {
 				if (input.kind !== 'type' || input.family === 'void') continue;
-				const message = pipeBindingError(fn, stage, input, source);
+				const message = checkPipeBinding(fn, stage, input, source, resolve);
 				if (message) {
 					error(message, stage);
 					return;

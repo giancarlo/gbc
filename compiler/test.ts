@@ -5251,6 +5251,59 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 		}
 	});
 
+	s.test('bare pipe stages check record field types and allow retry', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = (x: Int32, y: Int32): Int32 { x - y };';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const [input, type] of [
+				['[1, 2.5]', 'Float64'],
+				['[y = true, x = 1]', 'Bool'],
+				['r = [1, true]; r', 'Bool'],
+			] as const) {
+				const source = `${f} main { ${input} >> f >> out }`;
+				const bad = program.compile(source, { target });
+				a.equalValues(bad.errors.map(e => e.message), [
+					`Argument of type "${type}" is not assignable to parameter of type "Int32".`,
+				]);
+				a.equal(bad.errors[0]?.position.source, source);
+				a.equal(bad.errors[0]?.position.start, source.lastIndexOf('f'));
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+			}
+
+			const valid = program.compile(`${f} main { [y = 2, x = 5] >> f >> out }`, { target });
+			a.equalValues(valid.errors, []);
+			if (target === 'wasm') {
+				a.assert(valid.bytes);
+				a.ok(WebAssembly.validate(valid.bytes));
+				const output: string[] = [];
+				a.equal(runWasm(valid.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['3']);
+			} else a.assert(valid.ir);
+
+			const mixed = program.compile('g = (x: Int32, y: Bool): Int32 { y ? x : 0 }; main { [y = true, x = 3] >> g >> out }', { target });
+			a.equalValues(mixed.errors, []);
+		}
+	});
+
+	s.test('bare pipe field checks use concrete types and skip omitted trailing defaults', (a: TestApi) => {
+		const program = Program();
+		for (const wrap of [
+			'f = (x: Int32, y: Int32): Int32 { x - y }; wrap = <T>(v: T) { [v, 1] >> f >> out };',
+			'f = <U>(x: U, y: Int32): Int32 { y }; wrap = <T>(v: T) { [1, v] >> f >> out };',
+		]) {
+			for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+				const bad = program.compile(`${wrap} main { wrap(true) }`, { target });
+				a.equalValues(bad.errors.map(e => e.message), [
+					'Argument of type "Bool" is not assignable to parameter of type "Int32".',
+				]);
+				a.equalValues(program.compile(`${wrap} main { wrap(2) }`, { target }).errors, []);
+			}
+		}
+		const stored = program.compile('f = (x: Int32, y: Int32, z: Int32 = 3): Int32 { x + y + z }; main { r = [1, 2]; r >> f >> out }');
+		a.equalValues(stored.errors, []);
+	});
+
 	s.test('bare pipe stages reject excess stored and returned tuple fields and allow retry', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = (x: Int32, y: Int32): Int32 { x + y };';
