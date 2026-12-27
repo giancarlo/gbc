@@ -2385,8 +2385,8 @@ export function checker({
 		}
 		if (params.length === 1) return;
 		const count = input.family === 'data' ? Object.keys(input.members).length : 1;
-		if (dispatch && count > params.length) return 'too many arguments';
-		if (count >= params.length) return;
+		if (count > params.length) return 'too many arguments';
+		if (count === params.length) return;
 		const missing = bindCallArguments(params, Array<Node>(count).fill(stage)).errors[0];
 		return missing?.message ?? (dispatch ? `No matching overload — expected ${params.length} argument(s)` : undefined);
 	}

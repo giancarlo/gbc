@@ -5251,6 +5251,35 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 		}
 	});
 
+	s.test('bare pipe stages reject excess stored and returned tuple fields and allow retry', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = (x: Int32, y: Int32): Int32 { x + y };';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const source of [
+				`${f} main { v = [1, 2, 3]; v >> f >> out }`,
+				`${f} make = () { [1, 2, 3] }; main { make() >> f >> out }`,
+			]) {
+				const bad = program.compile(source, { target });
+				a.equalValues(bad.errors.map(e => e.message), ['too many arguments']);
+				const error = bad.errors[0];
+				a.assert(error);
+				a.equal(error.position.source, source);
+				a.equal(error.position.start, source.lastIndexOf('f'));
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+			}
+
+			const valid = program.compile(`${f} main { v = [1, 2]; v >> f >> out }`, { target });
+			a.equalValues(valid.errors, []);
+			if (target === 'wasm') {
+				a.assert(valid.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(valid.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['3']);
+			} else a.assert(valid.ir);
+		}
+	});
+
 	s.test('bare pipe overloads prefer typed matches to an untyped unary fallback', (a: TestApi) => {
 		const result = Program().compile('f = (b: Bool): Int32 { 1 } | (x): Int32 { 2 }; main { true >> f >> out; 3 >> f >> out }');
 		a.equalValues(result.errors, []);
