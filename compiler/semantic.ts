@@ -352,6 +352,12 @@ export function pipeArgumentNodes(args: Node[], names?: string[]): Node[] {
 	});
 }
 
+export function positionalTuple(input: Type) {
+	if (input.kind !== 'type' || input.family !== 'data') return false;
+	const keys = Object.keys(input.members);
+	return keys.length >= 2 && keys.every((key, i) => key === String(i));
+}
+
 function pipeArgumentTypes(
 	input: Type,
 	fnSym: SymbolMap['function'],
@@ -1352,7 +1358,16 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		if (keys.length < 2) return;
 		const spread = arms.filter(({ parameters }) =>
 			parameters?.length === keys.length && !namedPipeFields(keys, parameters));
-		return selectOverload(spread, [], catchAll, arm => pipeArgumentTypes(input, arm).map(dispatchArgType));
+		const supplied = (arm: SymbolMap['function']) => pipeArgumentTypes(input, arm).map(dispatchArgType);
+		const exact = selectOverload(spread, [], catchAll, supplied);
+		if (exact || !positionalTuple(input)) return exact;
+		const defaulted = arms.filter(({ parameters }) =>
+			parameters && parameters.length > keys.length && parameters.slice(keys.length).every(
+				param => param.definition?.kind === 'parameter' && param.definition.value));
+		return selectOverload(defaulted, [], catchAll, arm => [
+			...supplied(arm),
+			...(arm.parameters ?? []).slice(keys.length).map(param => param.type ?? BT.Unknown),
+		]);
 	}
 
 	function resolveFunctionStageReturn(stage: Node, input: Type): Type | undefined {

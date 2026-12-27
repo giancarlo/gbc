@@ -5,7 +5,7 @@ import { decodeEscapes } from './literals.js';
 import { createOwnershipAnalysis } from './ownership.js';
 import { childNodes } from './node.js';
 import type { CompilerAstContext, Node, NodeMap } from './node.js';
-import { argumentNodes, bindCallArguments, namedPipeFields, pipeArgumentNodes, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
+import { argumentNodes, bindCallArguments, namedPipeFields, pipeArgumentNodes, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType } from './symbol-table.js';
@@ -901,11 +901,13 @@ export function prepareCheckedProgram(
 			if (!declared) return [BaseTypes.Unknown];
 			const alternatives: CheckedStage<Node>[] = [];
 			const results: Type[] = [];
-			const packTarget = source?.kind === 'data'
-				? semantic.selectCallFunction(declared, source, resolve, select) : undefined;
 			const candidates = inputs.flatMap(input => input.kind === 'type' && input.family === 'union' &&
 				input.members.every(member => member === BaseTypes.Bool || isNumericType(member)) ? input.members : [input]);
 			for (const input of new Set(candidates)) {
+				const packTarget = source?.kind !== 'data' ? undefined
+					: declared.overloads && positionalTuple(input)
+						? preparation.resolvePipeOverload(declared.overloads, input, templates)
+						: semantic.selectCallFunction(declared, source, resolve, select);
 				const { call, emitted } = bindStage(declared, packTarget, input, stage, source);
 				alternatives.push(call);
 				results.push(...emitted);

@@ -26,7 +26,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, bindCallArguments, namedPipeFields, pipeArgumentNodes, createSemanticContext, dispatchArgType, isUnaryCatchAll, mergeValueTypes, type BorrowOrigin } from './semantic.js';
+import { argumentNodes, bindCallArguments, namedPipeFields, pipeArgumentNodes, createSemanticContext, mergeValueTypes, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
@@ -2376,7 +2376,7 @@ export function checker({
 		return false;
 	};
 
-	function bindPipeArguments(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source?: Node, dispatch = false) {
+	function bindPipeArguments(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source?: Node) {
 		const params = fn.parameters;
 		if (!params?.length) {
 			const def = fn.definition;
@@ -2395,36 +2395,36 @@ export function checker({
 			args = pipeArgumentNodes(Array<Node>(count).fill(stage), names);
 		}
 		const bound = bindCallArguments(params, args);
-		const message = bound.errors[0]?.message ?? (dispatch ? `No matching overload — expected ${params.length} argument(s)` : undefined);
-		return { bound, message };
+		return { bound, message: bound.errors[0]?.message };
 	}
 
 	function checkPipeBinding(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver) {
-		if (!fn.overloads) {
-			const { bound, message } = bindPipeArguments(fn, stage, input, source);
-			if (message || !fn.parameters || fn.parameters.length <= 1) return message;
-			if (bound) {
-				for (const index of bound.defaulted) {
-					const arg = bound.arguments[index];
-					if (arg) checkArgumentOperands(arg);
+		if (fn.overloads) {
+			const match = semantic.selectPipeOverload(fn.overloads, input);
+			if (!match) {
+				for (const candidate of fn.overloads) {
+					const { message, bound } = bindPipeArguments(candidate, stage, input);
+					if (message) return message;
+					if (bound) return `No matching overload — expected ${bound.arguments.length} argument(s)`;
 				}
+				return;
 			}
-			const supplied = source?.kind === 'data' ? [] : semantic.pipeArgumentTypes(input, fn);
-			const types = bound
-				? bound.arguments.map((arg, i) => arg && (bound.defaulted.includes(i) || !supplied[i]) ? resolve(arg) : supplied[i] ?? BT.Unknown)
-				: supplied;
-			if (!types.some(isTypeParam)) checkCallArgs(fn, types, stage, bound?.arguments ?? []);
-			return;
+			if (input.family !== 'data' || (match.parameters?.length ?? 0) <= Object.keys(input.members).length) return;
+			fn = match;
 		}
-		let message: string | undefined;
-		const viable = fn.overloads.filter(candidate => {
-			const { message: problem } = bindPipeArguments(candidate, stage, input, undefined, true);
-			message ??= problem;
-			return !problem;
-		});
-		if (!message) return;
-		const match = semantic.selectOverload(viable, [], arm => isUnaryCatchAll(arm), candidate => semantic.pipeArgumentTypes(input, candidate).map(dispatchArgType));
-		if (!match) return message;
+		const { bound, message } = bindPipeArguments(fn, stage, input, source);
+		if (message || !fn.parameters || fn.parameters.length <= 1) return message;
+		if (bound) {
+			for (const index of bound.defaulted) {
+				const arg = bound.arguments[index];
+				if (arg) checkArgumentOperands(arg);
+			}
+		}
+		const supplied = source?.kind === 'data' ? [] : semantic.pipeArgumentTypes(input, fn);
+		const types = bound
+			? bound.arguments.map((arg, i) => arg && (bound.defaulted.includes(i) || !supplied[i]) ? resolve(arg) : supplied[i] ?? BT.Unknown)
+			: supplied;
+		if (!types.some(isTypeParam)) checkCallArgs(fn, types, stage, bound?.arguments ?? []);
 	}
 
 	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node, resolve = resolver) {

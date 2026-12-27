@@ -6625,6 +6625,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return driveStages(rest, BaseTypes.Void, fn);
 		const arm = preparation.resolvePipeOverload(dt.overloads, inputType, fnTemplates);
 		if (!arm) return undefined;
+		const defaulted = driveDefaultedStage({ ...stage, symbol: arm }, inputType, rest, fn);
+		if (defaulted) return defaulted;
 		const argTypes = inferStageArgumentTypes(inputType, arm);
 		if (arm.flags & Flags.Intrinsic)
 			return driveIntrinsicStage(stage, arm, inputType, rest, fn);

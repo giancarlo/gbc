@@ -5360,6 +5360,47 @@ main { v = [1, 2, 8]; v >> f >> out; make() >> g >> out; w = [3, 7]; w >> min >>
 		}
 	});
 
+	s.test('overloaded tuple pipes bind trailing defaults only when needed', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = (x: Bool, y: Int32): Int32 { y } | (x: Int32, y: Int32, z: Int32 = 8): Int32 { x - y + z };';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const result = program.compile(`${f} make = () { [5,2] };
+main { [5,2] >> f >> out; v = [5,2]; v >> f >> out; make() >> f >> out; [5,2,4] >> f >> out }`, { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['11', '11', '11', '7']);
+			} else {
+				a.assert(result.ir);
+				const calls = result.ir.matchAll(/call i32 @gb\.fn\.(\d+)\(i32 (?:5|%\w+), i32 (?:2|%\w+), i32 (\d+)\)/g);
+				const operands = Array.from(calls, match => [match[1], match[2]]);
+				a.equalValues(operands, ['8', '8', '8', '4'].map(value => [operands[0]?.[0], value]));
+			}
+			for (const [source, message] of [
+				[`${f} main { [5] >> f >> out }`, 'missing argument for parameter "y"'],
+				[`${f.replace('= 8', '= true')} main { v = [5,2]; v >> f >> out }`, 'Argument of type "Bool" is not assignable'],
+			] as const) {
+				const bad = program.compile(source, { target });
+				a.assert(bad.errors.some(error => error.message.includes(message)));
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+			}
+		}
+	});
+
+	s.test('overloaded tuple pipes prefer unary and exact arms to trailing defaults', (a: TestApi) => {
+		const result = Program().compile(`f = (x: Int32, y: Int32, z: Int32 = 8): Int32 { z } | (v: [Int32, Int32]): Int32 { 42 };
+g = (x: Int64, y: Int32, z: Int32 = 8): Int32 { z } | (x: Int32, y: Int32): Int32 { x - y };
+main { [5,2] >> f >> out; v = [5,2]; v >> f >> out; [5,2] >> g >> out; v >> g >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['42', '42', '3', '3']);
+	});
+
 	s.test('bare pipe stages check only consumed defaults before lowering', (a: TestApi) => {
 		const program = Program();
 		const source = (fallback: string, input: string) =>
