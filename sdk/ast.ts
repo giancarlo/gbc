@@ -123,7 +123,7 @@ interface CheckedNumericCall {
 	conversion?: { target: CheckedAstType; range: NumericConversionRange | undefined };
 	intrinsic?: {
 		readonly name?: string;
-		readonly parameters?: readonly { readonly type?: CheckedAstType }[];
+		readonly parameters?: readonly { readonly name?: string; readonly type?: CheckedAstType }[];
 		readonly returnType?: CheckedAstType;
 	};
 }

@@ -890,8 +890,20 @@ export function prepareCheckedProgram(
 				return { call: { ...call, input, packed: true }, emitted };
 			}
 			const record = input.kind === 'type' && input.family === 'data';
-			const target = declared.overloads ? preparation.resolveOverload([declared, ...declared.overloads], [input], templates,
-				record ? fn => semantic.pipeArgumentTypes(input, fn) : undefined) : declared;
+			let target: SymbolMap['function'] | undefined = declared;
+			if (declared.overloads) {
+				const arms = [declared, ...declared.overloads];
+				if (record) {
+					const arity = Object.keys(input.members).length;
+					const unary = arms.filter(arm => arm.parameters?.length === 1);
+					target = preparation.resolveOverload(unary, [input], templates);
+					if (!target && arity > 1) {
+						const candidates = arms.filter(arm => arm.parameters?.length === arity);
+						target = preparation.resolveOverload(candidates, [input], templates,
+							arm => semantic.pipeArgumentTypes(input, arm));
+					}
+				} else target = preparation.resolveOverload(arms, [input], templates);
+			}
 			if (!target) throw new CompilerError('No matching overload for this pipeline stage', stage);
 			const spread = record && (target.parameters?.length ?? 0) > 1 ? semantic.pipeArgumentTypes(input, target) : undefined;
 			const { call, emitted } = bind(target, spread ? spread.map(() => stage) : [stage], stage, input, spread);

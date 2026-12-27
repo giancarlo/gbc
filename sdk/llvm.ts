@@ -1415,8 +1415,8 @@ ${members.join('\n')}
 				if (target && !target.parameters[index]?.[1]) continue;
 				const defaulted = bound.defaulted.includes(index);
 				if (carrier && !defaulted) {
-					values[index] = target && bound.spread
-						? recordMember(carrier, target.parameters[index]?.[0]?.name, node, index) : carrier;
+					values[index] = bound.spread
+						? recordMember(carrier, target?.parameters[index]?.[0]?.name ?? bound.intrinsic?.parameters?.[index]?.name, node, index) : carrier;
 				} else {
 					const expression = argumentAt(bound, index, node);
 					values[index] = target && defaulted

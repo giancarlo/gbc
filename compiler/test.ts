@@ -5331,6 +5331,35 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 		a.equalValues(stored.errors, []);
 	});
 
+	s.test('bare pipe overloads consume the full stored or returned tuple', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = (x: Bool, y: Int32): Int32 { y } | (x: Int32, y: Int32, z: Int32): Int32 { z };';
+		const source = `${f}
+g = (x: Int64, y: Int32): Int32 { y } | (x: Int32, y: Int32, z: Int32): Int32 { z };
+make = () { 9 >> out; next [3, 4, 5] };
+main { v = [1, 2, 8]; v >> f >> out; make() >> g >> out; w = [3, 7]; w >> min >> out }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const bad = program.compile(`${f} main { v = [1, 2, 3, 4]; v >> f >> out }`, { target });
+			a.assert(bad.errors.some(error => error.message.includes('too many arguments')));
+			a.equal(bad.bytes, undefined);
+			a.equal(bad.ir, undefined);
+			const result = program.compile(source, { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['8', '9', '5', '3']);
+			} else {
+				a.assert(result.ir);
+				a.equal(result.ir.match(/call i32 @gb\.fn\.\d+\(i32 %\w+(, i32 %\w+){2}\)/g)?.length, 2);
+				a.assert(result.ir.includes('call i32 @llvm.smin.i32('));
+				a.equal(result.ir.match(/ret i32 %arg2\b/g)?.length, 2);
+				a.equal(result.ir.match(/call ptr @gb\.fn\.\d+\(\)/g)?.length, 1);
+			}
+		}
+	});
+
 	s.test('bare pipe stages apply trailing defaults to carried values', (a: TestApi) => {
 		const program = Program();
 		const source = `f = (x: Int32, y: Int32 = 7): Int32 { x + y };
