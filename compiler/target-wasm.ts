@@ -6563,7 +6563,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type | undefined {
 		const sequence = hasNonScalarEmission(stage.symbol);
 		const implicit = !stage.parameters?.length;
-		if (!sequence && !(implicit && hasRuntimeValue(inputType) && gbcToWasm(inputType) !== I32))
+		const boolInput = inputType.kind === 'type' && inputType.family === 'bool';
+		if (!sequence && !(implicit && hasRuntimeValue(inputType) && (boolInput || gbcToWasm(inputType) !== I32)))
 			return;
 		const key = sequence ? stage.symbol : site;
 		if (inliningStages.has(key)) return;
