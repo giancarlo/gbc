@@ -345,6 +345,16 @@ export function isVoidType(type: Type | undefined) {
 	return type?.kind === 'type' && type.family === 'void';
 }
 
+function usesPipeDefault(param: Symbol | undefined, type: Type | undefined) {
+	return isVoidType(type) && param?.definition?.kind === 'parameter' && !!param.definition.value;
+}
+
+export function usesTupleDefaults(input: ResolvedType, params: readonly Symbol[] = []) {
+	return input.family === 'data' && params.length > 1 && positionalTuple(input) &&
+		(params.length > Object.keys(input.members).length ||
+			params.some((param, i) => usesPipeDefault(param, input.members[i]?.type)));
+}
+
 export function pipeSlot(node: Node, type: Type | undefined): Node {
 	return isVoidType(type)
 		? { ...node, kind: 'ident', symbol: { kind: 'literal', value: undefined, flags: 0, type } }
@@ -1376,9 +1386,14 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		if (keys.length < 2) return;
 		const spread = arms.filter(({ parameters }) =>
 			parameters?.length === keys.length && !namedPipeFields(keys, parameters));
-		const supplied = (arm: SymbolMap['function']) => pipeArgumentTypes(input, arm).map(dispatchArgType);
+		const positional = positionalTuple(input);
+		const supplied = (arm: SymbolMap['function']) => pipeArgumentTypes(input, arm).map((type, index) => {
+			const param = arm.parameters?.[index];
+			if (positional && usesPipeDefault(param, type)) return param?.type ?? BT.Unknown;
+			return dispatchArgType(type);
+		});
 		const exact = selectOverload(spread, [], catchAll, supplied);
-		if (exact || !positionalTuple(input)) return exact;
+		if (exact || !positional) return exact;
 		const defaulted = arms.filter(({ parameters }) =>
 			parameters && parameters.length > keys.length && parameters.slice(keys.length).every(
 				param => param.definition?.kind === 'parameter' && param.definition.value));

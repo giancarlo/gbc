@@ -26,7 +26,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, type BorrowOrigin } from './semantic.js';
+import { argumentNodes, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
@@ -273,6 +273,7 @@ export function checker({
 		node: Node,
 		argNodes: readonly (Node | undefined)[],
 		specialized = false,
+		slots?: readonly number[],
 	) {
 		const params = chosen.parameters;
 		if (!params?.length) return;
@@ -280,6 +281,7 @@ export function checker({
 		checkTypeArgConstraints(chosen, bindings, node);
 
 		for (let i = 0; i < argTypes.length; i++) {
+			if (slots && !slots.includes(i)) continue;
 			const typeA = argTypes[i];
 			const parameterType = params[i]?.type;
 			if (!typeA || !parameterType) continue;
@@ -2410,10 +2412,11 @@ export function checker({
 	}
 
 	function checkPipeBinding(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver) {
-		if (fn.overloads) {
-			const match = semantic.selectPipeOverload(fn.overloads, input);
-			if (!match) return pipeOverloadError(fn.overloads, stage, input);
-			if (input.family !== 'data' || (match.parameters?.length ?? 0) <= Object.keys(input.members).length) return;
+		const overloads = fn.overloads;
+		if (overloads) {
+			const match = semantic.selectPipeOverload(overloads, input);
+			if (!match) return pipeOverloadError(overloads, stage, input);
+			if (!usesTupleDefaults(input, match.parameters)) return;
 			fn = match;
 		}
 		const { bound, message } = bindPipeArguments(fn, stage, input, source);
@@ -2428,7 +2431,8 @@ export function checker({
 		const types = bound
 			? bound.arguments.map((arg, i) => arg && (bound.defaulted.includes(i) || !supplied[i]) ? resolve(arg) : supplied[i] ?? BT.Unknown)
 			: supplied;
-		if (!types.some(isTypeParam)) checkCallArgs(fn, types, stage, bound?.arguments ?? []);
+		if (!types.some(isTypeParam))
+			checkCallArgs(fn, types, stage, bound?.arguments ?? [], false, overloads ? bound?.defaulted : undefined);
 	}
 
 	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node, resolve = resolver) {

@@ -5525,6 +5525,54 @@ main { [5,2] >> f >> out; v = [5,2]; v >> f >> out; [5,2] >> g >> out; v >> g >>
 		}
 	});
 
+	s.test('overloaded tuple defaults preserve widening of supplied arguments', (a: TestApi) => {
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const result = program.compile(`f = (x: Bool, y: Int32): Int32 { y } | (x: Int64, y: Int32 = 8): Int32 { y };
+main { n = 5; [n,void] >> f >> out; v = [n,void]; v >> f >> out }`, { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['8', '8']);
+			} else {
+				a.assert(result.ir);
+				a.equal(result.ir.match(/call i32 @gb\.fn\.\d+\(i64 [^,]+, i32 8\)/g)?.length, 2);
+			}
+		}
+	});
+
+	s.test('overloaded tuple pipes bind explicit void slots before lowering', (a: TestApi) => {
+		const program = Program();
+		const source = (fallback: string, value = 'void') =>
+			`f = (x: Bool, y: Int32): Int32 { y } | (x: Int32, y: Int32${fallback}): Int32 { x - y };
+g = (x: Bool, y: Int32, z: Int32): Int32 { y } | (x: Int32, y: Int32 = 3, z: Int32): Int32 { x - y + z };
+make = () { 6 >> out; next [5,${value}] };
+main { [5,${value}] >> f >> out; v = [5,${value}]; v >> f >> out; make() >> f >> out; [1,void,9] >> g >> out }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const [fallback, message] of [['', 'No matching overload'], [' = true', 'Argument of type "Bool" is not assignable']] as const) {
+				const bad = program.compile(source(fallback), { target });
+				a.assert(bad.errors.some(error => error.message.includes(message)));
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+			}
+			for (const [code, expected] of [[source(' = 8'), '-3'], [source(' = true', '2'), '3']] as const) {
+				const result = program.compile(code, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+					a.equalValues(output, [expected, expected, '6', expected, '7']);
+				} else {
+					a.assert(result.ir);
+					if (expected === '-3') a.equal(result.ir.match(/call i32 @gb\.fn\.\d+\(i32 [^,]+, i32 8\)/g)?.length, 3);
+				}
+			}
+		}
+	});
+
 	s.test('tuple pipes preserve explicit void default slots', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
