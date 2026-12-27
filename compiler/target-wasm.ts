@@ -5859,11 +5859,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const savedDollarType = fn.dollarType;
 			if (params.length === 0) {
 				const dataType = buildCallDataBlock(callNode.children[1], fn);
-				const dollarLocal = allocLocal(fn, hasRuntimeValue(dataType) ? gbcToWasm(dataType) : I32);
-				fn.body.push(OP_LOCAL_SET);
-				uleb128(dollarLocal, fn.body);
-				fn.dollarLocal = dollarLocal;
-				fn.dollarTagLocal = undefined;
+				const { localIdx, tagIdx } = bindStageLocal(
+					undefined,
+					hasRuntimeValue(dataType) ? dataType : BaseTypes.Int32,
+					fn,
+				);
+				fn.dollarLocal = localIdx;
+				fn.dollarTagLocal = tagIdx;
 				fn.dollarType = dataType;
 			}
 

@@ -3371,6 +3371,7 @@ main { pick(${n}) >> { ${stage} } >> out }`,
 		const bad = program.compile('f = (): Int32 { 42 }; main { 7 -> f() >> out }');
 		a.equalValues(bad.errors.map(error => error.message), ['too many arguments']);
 		a.equal(bad.bytes, undefined);
+		const unionFn = 'pick = (n: Int32): Int32 | Bool { 8 >> out; next n > 0 ? 42 : false }; id = { $ };';
 		const sourceFn = 'source = (): Float64 { 8 >> out; next 1.5 }; id = { $ };';
 		const prefix = `f = (): Int32 { 42 };
 mark = (i: Int32): Int32 { i >> out; next i };
@@ -3381,6 +3382,8 @@ id = { $ };`;
 			['id = { $ }; main { 1.5 >> id >> out }', ['1.5']],
 			['id = { $ }; main { id(1.5) >> id >> id >> out }', ['1.5']],
 			['id = { $ }; main { id(7) >> out; 7 >> id >> out }', ['7', '7']],
+			[`${unionFn} main { id(pick(1)) >> out }`, ['8', '42']],
+			[`${unionFn} main { id(pick(0)) >> out }`, ['8', 'false']],
 			[`${sourceFn} main { source() >> id >> out }`, ['8', '1.5']],
 			[`${sourceFn} main { id(source()) >> out }`, ['8', '1.5']],
 			[`${sourceFn} main { source() -> id() >> out }`, ['8', '1.5']],
