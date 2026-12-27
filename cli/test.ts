@@ -1,3 +1,4 @@
+import { throws } from 'node:assert/strict';
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
@@ -725,15 +726,7 @@ main { lib.value() >> out }`);
 				const wasm = Program().compile(source, { target: 'llvm-wasm' });
 				a.assert(wasm.ir, wasm.errors.map(e => e.message).join('; '));
 				const linked = join(directory, 'linked.wasm');
-				buildLlvmWasm(wasm.ir.replace('declare ptr @calloc(i64, i64)', `
-					declare i32 @llvm.wasm.memory.grow.i32(i32, i32)
-					define ptr @calloc(i64, i64) {
-						%page = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 1)
-						%base = shl i32 %page, 16
-						%ptr = inttoptr i32 %base to ptr
-						ret ptr %ptr
-					}`).replace('declare void @free(ptr)', 'define void @free(ptr) { ret void }')
-					.replace('declare i32 @fflush(ptr)', 'define i32 @fflush(ptr) { ret i32 0 }'), linked);
+				buildLlvmWasm(wasm.ir, linked);
 				run(process.execPath, executable, 'run', linked);
 			}
 		} finally {
@@ -2115,6 +2108,75 @@ function nativeFailureTests(s: TestApi) {
 
 function llvmWasmTests(s: TestApi, hasLinker: boolean) {
 	if (hasLinker) {
+		s.test('links stored and inline tuples through the LLVM Wasm runtime', (a: TestApi) => {
+			const directory = mkdtempSync(join(process.cwd(), '.gbc-tuples-'));
+			try {
+				const linked = join(directory, 'tuple.wasm');
+				for (const input of ['[1, 7]', 'v = [1, 7]; v']) {
+					const source = `f = (x: Int32, y: Int32): Int32 { x + y }; main { ${input} >> f >> out }`;
+					const { ir, errors } = Program().compile(source, { target: 'llvm-wasm' });
+					a.assert(ir, errors.map(e => e.message).join('; '));
+					buildLlvmWasm(ir, linked);
+					let output = '';
+					runWasm(readFileSync(linked), chunk => { output += chunk; });
+					a.equal(output, '8');
+				}
+				const previous = readFileSync(linked);
+				throws(() => buildLlvmWasm(`
+declare void @missing()
+define void @main() {
+  call void @missing()
+  ret void
+}`, linked), /wasm-ld:.*missing/s);
+				a.ok(readFileSync(linked).equals(previous));
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
+			}
+		});
+
+		s.test('LLVM Wasm heap grows, reuses cleared storage and recovers from overflow', a => {
+			const directory = mkdtempSync(join(process.cwd(), '.gbc-heap-'));
+			try {
+				const linked = join(directory, 'heap.wasm');
+				buildLlvmWasm(`
+declare void @llvm.trap()
+declare ptr @calloc(i64, i64) nobuiltin
+declare void @free(ptr) nobuiltin
+define void @main() {
+  %bad = call ptr @calloc(i64 4294967296, i64 4294967296)
+  %overflow = icmp eq ptr %bad, null
+  %huge = call ptr @calloc(i64 1, i64 1073741824)
+  %bounded = icmp eq ptr %huge, null
+  %failed = and i1 %overflow, %bounded
+  %first = call ptr @calloc(i64 2, i64 65536)
+  %address = ptrtoint ptr %first to i32
+  %offset = and i32 %address, 15
+  %aligned = icmp eq i32 %offset, 0
+  %live = icmp ne ptr %first, null
+  %tail = getelementptr i8, ptr %first, i32 131071
+  store volatile i8 42, ptr %tail
+  call void @free(ptr %first)
+  %second = call ptr @calloc(i64 1, i64 131072)
+  %reused = icmp eq ptr %first, %second
+  %value = load volatile i8, ptr %tail
+  %clear = icmp eq i8 %value, 0
+  %valid = and i1 %aligned, %live
+  %recovered = and i1 %failed, %valid
+  %clean = and i1 %reused, %clear
+  %ok = and i1 %recovered, %clean
+  br i1 %ok, label %end, label %fail
+fail:
+  call void @llvm.trap()
+  unreachable
+end:
+  ret void
+}`, linked);
+				a.ok(runWasm(readFileSync(linked)).completed);
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
+			}
+		});
+
 		s.test('links runnable GB WebAssembly with real LLVM and supports concurrent replacement', async a => {
 			const directory = mkdtempSync(join(process.cwd(), '.gbc-llvm-wasm-test-'));
 			const source = join(directory, 'input.gb');
@@ -2145,10 +2207,8 @@ main {
 				const previous = readFileSync(output);
 
 				writeFileSync(source, "pack = (value: Int32): String { 'value: ${value}' }; main { pack(42) >> out }");
-				const unsupported = spawnSync(process.execPath, args, { encoding: 'utf8' });
-				a.equal(unsupported.status, 1);
-				a.ok(unsupported.stderr.includes('wasm-ld:'), unsupported.stderr);
-				a.ok(readFileSync(output).equals(previous));
+				await execute(process.execPath, args);
+				a.equal(run(output).stdout, 'value: 42');
 
 				writeFileSync(source, "main { 'replacement' >> out }");
 				await execute(process.execPath, args);

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { validateWasmProgram } from '../compiler/host.js';
+import { wasmRuntime } from './llvm-wasm-runtime.js';
 
 function run(tool: string, args: string[], input?: string | Buffer): Buffer {
 	const result = spawnSync(tool, args, { input, maxBuffer: 16 * 1024 * 1024 });
@@ -58,8 +59,16 @@ export function buildNative(ir: string, output: string): void {
 }
 
 export function buildLlvmWasm(ir: string, output: string): void {
-	buildWithLlvm(ir, output, 'wasm32-unknown-unknown', '.gbc-llvm-wasm-', ['-mattr=+simd128,+tail-call'], (object, artifact) => {
-		run('wasm-ld', ['--no-entry', '--export=main', '--fatal-warnings', object, '-o', artifact]);
+	const target = 'wasm32-unknown-unknown';
+	const options = ['-mattr=+simd128,+tail-call,+bulk-memory'];
+	buildWithLlvm(ir, output, target, '.gbc-llvm-wasm-', options, (object, artifact) => {
+		const objects = [object];
+		if (/@(?:calloc|free|fflush)\b/.test(ir)) {
+			const runtime = join(dirname(object), 'runtime.o');
+			run('llc', [`-mtriple=${target}`, '-O2', '-filetype=obj', ...options, '-o', runtime, '-'], wasmRuntime);
+			objects.push(runtime);
+		}
+		run('wasm-ld', ['--no-entry', '--export=main', '--fatal-warnings', ...objects, '-o', artifact]);
 		validateWasmProgram(readFileSync(artifact));
 	});
 }
