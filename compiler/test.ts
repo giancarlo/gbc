@@ -5371,6 +5371,41 @@ main { v = [1, 2, 8]; v >> f >> out; make() >> g >> out; w = [3, 7]; w >> min >>
 		}
 	});
 
+	s.test('tuple pipes reject type-incompatible equal-arity overloads before lowering and allow retry', (a: TestApi) => {
+		const program = Program();
+		const source = (tuple: string) =>
+			`f = (x: Bool, y: Int32): Int32 { y } | (x: Int32, y: Bool): Int32 { x }; main { v = ${tuple}; v >> f >> out }`;
+		const invalid = source('[1,2]');
+		const checkErrors = (errors: readonly CompilerError[]) => {
+			a.equalValues(errors.map(e => e.message), ['No matching overload for this pipeline stage']);
+			a.equal(errors[0]?.position.start, invalid.lastIndexOf('f'));
+		};
+		const parsed = program.parse(invalid);
+		checker(parsed).run();
+		checkErrors(parsed.errors);
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const bad = program.compile(invalid, { target });
+			checkErrors(bad.errors);
+			a.equal(bad.bytes, undefined);
+			a.equal(bad.ir, undefined);
+			for (const [tuple, expected, call] of [
+				['[true,2]', '2', /call i32 @gb\.fn\.\d+\(i1 %\w+, i32 %\w+\)/],
+				['[1,true]', '1', /call i32 @gb\.fn\.\d+\(i32 %\w+, i1 %\w+\)/],
+			] as const) {
+				const result = program.compile(source(tuple), { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+					a.equalValues(output, [expected]);
+				} else {
+					a.assert(result.ir && call.test(result.ir));
+				}
+			}
+		}
+	});
+
 	s.test('overloaded tuple pipes bind trailing defaults only when needed', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = (x: Bool, y: Int32): Int32 { y } | (x: Int32, y: Int32, z: Int32 = 8): Int32 { x - y + z };';

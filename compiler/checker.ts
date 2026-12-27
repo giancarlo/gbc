@@ -2397,17 +2397,22 @@ export function checker({
 		return { bound, message: bound.errors[0]?.message };
 	}
 
+	function pipeOverloadError(arms: SymbolMap['function'][], stage: Node, input: ResolvedType) {
+		let mismatch: string | undefined;
+		for (const candidate of arms) {
+			const { message, bound } = bindPipeArguments(candidate, stage, input);
+			if (message) return message;
+			if (bound) return `No matching overload — expected ${bound.arguments.length} argument(s)`;
+			if ((candidate.parameters?.length ?? 0) > 1)
+				mismatch = 'No matching overload for this pipeline stage';
+		}
+		return mismatch;
+	}
+
 	function checkPipeBinding(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver) {
 		if (fn.overloads) {
 			const match = semantic.selectPipeOverload(fn.overloads, input);
-			if (!match) {
-				for (const candidate of fn.overloads) {
-					const { message, bound } = bindPipeArguments(candidate, stage, input);
-					if (message) return message;
-					if (bound) return `No matching overload — expected ${bound.arguments.length} argument(s)`;
-				}
-				return;
-			}
+			if (!match) return pipeOverloadError(fn.overloads, stage, input);
 			if (input.family !== 'data' || (match.parameters?.length ?? 0) <= Object.keys(input.members).length) return;
 			fn = match;
 		}
