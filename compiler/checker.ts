@@ -2384,12 +2384,16 @@ export function checker({
 			return {};
 		}
 		if (params.length === 1) return {};
-		const literal = source?.kind === 'data';
-		const keys = input.family === 'data' ? Object.keys(input.members) : undefined;
-		const count = keys?.length ?? 1;
-		if (!literal && count > params.length) return { message: 'too many arguments' };
-		if (!literal && count === params.length) return {};
-		const args = literal ? [source] : pipeArgumentNodes(Array<Node>(count).fill(stage), keys && namedPipeFields(keys, params));
+		let args: Node[];
+		if (source?.kind === 'data') args = [source];
+		else {
+			const keys = input.family === 'data' ? Object.keys(input.members) : undefined;
+			const count = keys?.length ?? 1;
+			if (count > params.length) return { message: 'too many arguments' };
+			const names = keys && namedPipeFields(keys, params);
+			if (count === params.length && !names) return {};
+			args = pipeArgumentNodes(Array<Node>(count).fill(stage), names);
+		}
 		const bound = bindCallArguments(params, args);
 		const message = bound.errors[0]?.message ?? (dispatch ? `No matching overload — expected ${params.length} argument(s)` : undefined);
 		return { bound, message };

@@ -28,7 +28,7 @@ type ResolutionContext = Pick<ReturnType<typeof createSemanticContext>,
 	| 'reduceType' | 'selectOverload' | 'sameType'
 	| 'scalarCtorType' | 'bufferCtorType' | 'resolveMemberType'
 	| 'numericValueType' | 'resolveCallReturn' | 'callArgumentTypes'
-	| 'pipeArgumentTypes' | 'threadCall' | 'fallbackResultType'
+	| 'pipeArgumentTypes' | 'selectPipeOverload' | 'threadCall' | 'fallbackResultType'
 	| 'callTypeBindings' | 'functionTypeParameters' | 'resolver' | 'selectCallFunction' | 'returnedArguments' | 'borrowOrigins' | 'borrowBindingOrigins' | 'borrowLastUses'
 >;
 
@@ -197,6 +197,10 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 		return semantic.selectOverload(arms, args.map(dispatchArgType), arm => isUnaryCatchAll(arm, templates?.get(arm)), argumentsFor ? candidate => argumentsFor(candidate).map(dispatchArgType) : undefined);
 	}
 
+	function resolvePipeOverload(arms: SymbolMap['function'][], input: Type, templates?: ExpressionContext['templates']) {
+		return semantic.selectPipeOverload(arms, input, arm => isUnaryCatchAll(arm, templates?.get(arm)));
+	}
+
 	function stageInputType(stage: Node, environment: SpecializationEnvironment): ResolvedType | undefined {
 		if (stage.kind !== 'fn' || stage.parameters?.length !== 1) return;
 		const parameter = stage.parameters[0];
@@ -281,27 +285,15 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 
 	function stageReturn(stage: Node, input: Type, context: ExpressionContext): Type {
 		if (stage.kind === '|') return inferDispatchReturn(stage, input, context);
-		if (stage.kind === '.') {
-			const fnSym = staticMemberFunction(stage, context.environment);
-			if (fnSym)
-				return inferFunctionReturn(
-					fnSym,
-					semantic.pipeArgumentTypes(input, fnSym),
-					context,
-				);
-		}
-		if (stage.kind === 'ident') {
-			const sym = stage.symbol;
-			const fnSym = functionTypeOf(sym, context.environment);
-			if (fnSym)
-				return inferFunctionReturn(
-					fnSym,
-					semantic.pipeArgumentTypes(input, fnSym),
-					context,
-					context.templates?.get(sym)
-						?.typeParameters?.map(p => p.symbol.type)
-						.filter((t): t is Type => !!t),
-				);
+		if (stage.kind === '.' || stage.kind === 'ident') {
+			const fnSym = stage.kind === '.' ? staticMemberFunction(stage, context.environment)
+				: functionTypeOf(stage.symbol, context.environment);
+			if (fnSym) {
+				const target = fnSym.overloads ? resolvePipeOverload(fnSym.overloads, input, context.templates) ?? fnSym : fnSym;
+				const template = stage.kind === 'ident' ? context.templates?.get(stage.symbol) : undefined;
+				return inferFunctionReturn(target, semantic.pipeArgumentTypes(input, target), context,
+					template?.typeParameters?.map(p => p.symbol.type).filter((t): t is Type => !!t));
+			}
 		}
 		if (stage.kind === 'fn') return stage.symbol.returnType ?? BaseTypes.Unknown;
 		return BaseTypes.Unknown;
@@ -489,7 +481,7 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 			returnedArguments: (target, args, context) => semantic.returnedArguments(target, args, node => expressionType(node, context)),
 		}, externalExports),
 		semantic, createEnvironment: createSpecializationEnvironment, typeOf,
-		functionResult, concreteType, expressionType, stageReturn, stageInputType, functionTypeOf, functionArgument, staticMemberFunction, resolveOverload, threadResolution, valueFallbackType,
+		functionResult, concreteType, expressionType, stageReturn, stageInputType, functionTypeOf, functionArgument, staticMemberFunction, resolveOverload, resolvePipeOverload, threadResolution, valueFallbackType,
 		emissionType, threadCall, resolveThreadCall, prepareThread,
 		borrowOrigins: (node: Node, context: ExpressionContext) => semantic.borrowOrigins(node, call => threadResolution(call, context)?.target),
 		borrowLastUses: (statements: readonly Node[], context: ExpressionContext) => semantic.borrowLastUses(statements, call => threadResolution(call, context)?.target),
@@ -893,16 +885,8 @@ export function prepareCheckedProgram(
 			let target: SymbolMap['function'] | undefined = declared;
 			if (declared.overloads) {
 				const arms = [declared, ...declared.overloads];
-				if (record) {
-					const arity = Object.keys(input.members).length;
-					const unary = arms.filter(arm => arm.parameters?.length === 1);
-					target = preparation.resolveOverload(unary, [input], templates);
-					if (!target && arity > 1) {
-						const candidates = arms.filter(arm => arm.parameters?.length === arity);
-						target = preparation.resolveOverload(candidates, [input], templates,
-							arm => semantic.pipeArgumentTypes(input, arm));
-					}
-				} else target = preparation.resolveOverload(arms, [input], templates);
+				target = record ? preparation.resolvePipeOverload(arms, input, templates)
+					: preparation.resolveOverload(arms, [input], templates);
 			}
 			if (!target) throw new CompilerError('No matching overload for this pipeline stage', stage);
 			const spread = record && (target.parameters?.length ?? 0) > 1 ? semantic.pipeArgumentTypes(input, target) : undefined;

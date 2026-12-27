@@ -334,8 +334,11 @@ function callTypeBindings(fn: SymbolMap['function'], args: Type[]): Map<string, 
 }
 
 export function namedPipeFields(keys: string[], params: readonly Symbol[]) {
-	return keys.length < params.length && keys.some(key => Number.isNaN(Number(key)))
-		? keys : undefined;
+	if (keys.length === params.length) {
+		const matches = (param: Symbol) => !!param.name && keys.includes(param.name);
+		return params.some(matches) && !params.every(matches) ? keys : undefined;
+	}
+	return keys.length < params.length && keys.some(key => Number.isNaN(Number(key))) ? keys : undefined;
 }
 
 export function pipeArgumentNodes(args: Node[], names?: string[]): Node[] {
@@ -1341,14 +1344,21 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 			(catchAll ? candidates.find(catchAll) : undefined);
 	}
 
+	function selectPipeOverload(arms: SymbolMap['function'][], input: Type, catchAll = (arm: SymbolMap['function']) => isUnaryCatchAll(arm)) {
+		const unary = arms.filter(arm => arm.parameters?.length === 1);
+		const direct = selectOverload(unary, [dispatchArgType(input)], catchAll);
+		if (direct || input.kind !== 'type' || input.family !== 'data') return direct;
+		const keys = Object.keys(input.members);
+		if (keys.length < 2) return;
+		const spread = arms.filter(({ parameters }) =>
+			parameters?.length === keys.length && !namedPipeFields(keys, parameters));
+		return selectOverload(spread, [], catchAll, arm => pipeArgumentTypes(input, arm).map(dispatchArgType));
+	}
+
 	function resolveFunctionStageReturn(stage: Node, input: Type): Type | undefined {
 		const fnSym = resolveFunctionType(stage);
 		if (!fnSym) return undefined;
-		const effective =
-			fnSym.overloads?.find(overload => {
-				const args = pipeArgumentTypes(input, overload);
-				return paramsMatch(overload.parameters, args);
-			}) ?? fnSym;
+		const effective = fnSym.overloads && selectPipeOverload(fnSym.overloads, input) || fnSym;
 		const rt = functionElementReturn(effective);
 		if (!rt) return undefined;
 		const args = pipeArgumentTypes(input, effective);
@@ -2184,7 +2194,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		callTypeBindings,
 		functionTypeParameters,
 		selectOverload,
-		pipeArgumentTypes,
+		pipeArgumentTypes, selectPipeOverload,
 		reduceType,
 		isKnownNonZeroNumber,
 		scalarCtorType,

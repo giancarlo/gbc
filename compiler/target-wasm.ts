@@ -4730,10 +4730,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return compileDirectCall(calleeSym, args, fn);
 	}
 
-	function findDispatchArm(overloads: SymbolMap['function'][], argTypes: Type[]): SymbolMap['function'] | undefined {
-		return preparation.resolveOverload(overloads, argTypes, fnTemplates);
-	}
-
 	// Emit a call to a resolved dispatch arm: a builder call for an inline-fn or
 	// named-fn arm, or a host-import call when the arm is an `external` (e.g.
 	// `out = out_i32 | out_str | …`). Args/input must already be on the stack.
@@ -6627,22 +6623,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (dt.kind !== 'function' || !dt.overloads) return undefined;
 		if (inputType.kind === 'type' && inputType.family === 'void')
 			return driveStages(rest, BaseTypes.Void, fn);
-		const unary = dt.overloads.filter(
-			candidate => (candidate.parameters?.length ?? 0) === 1,
-		);
-		let argTypes: Type[] = [inputType];
-		let arm = findDispatchArm(unary, argTypes);
-		if (!arm && inputType.kind === 'type' && inputType.family === 'data') {
-			const inputArity = Object.keys(inputType.members).length;
-			const spread = dt.overloads.filter(
-				candidate => (candidate.parameters?.length ?? 0) === inputArity,
-			);
-			argTypes = spread[0]
-				? inferStageArgumentTypes(inputType, spread[0])
-				: [];
-			arm = findDispatchArm(spread, argTypes);
-		}
+		const arm = preparation.resolvePipeOverload(dt.overloads, inputType, fnTemplates);
 		if (!arm) return undefined;
+		const argTypes = inferStageArgumentTypes(inputType, arm);
 		if (arm.flags & Flags.Intrinsic)
 			return driveIntrinsicStage(stage, arm, inputType, rest, fn);
 		prepareStageArguments(arm.parameters ?? [], inputType, fn);

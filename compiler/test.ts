@@ -5508,6 +5508,62 @@ main { ${record} >> f >> out; v = ${record}; v >> f >> out; make() >> f >> out }
 		a.equalValues(output, ['3']);
 	});
 
+	s.test('equal-arity record pipes never bind the same field twice', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = (x: Int32, y: Int32): Int32 { x - y };';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const record of ['[y = 2, a = 5]', '[y = 2, a = true]']) {
+				for (const source of [
+					`main { ${record} >> f >> out }`,
+					`main { v = ${record}; v >> f >> out }`,
+					`make = () { ${record} }; main { make() >> f >> out }`,
+				]) {
+					const bad = program.compile(`${f} ${source}`, { target });
+					a.assert(bad.errors.some(error => error.message.includes('unknown argument "a"')));
+					a.equal(bad.bytes, undefined);
+					a.equal(bad.ir, undefined);
+				}
+			}
+			for (const record of ['[y = 2, x = 5]', '[5, 2]']) {
+				const result = program.compile(`${f} make = () { ${record} };
+main { ${record} >> f >> out; v = ${record}; v >> f >> out; make() >> f >> out }`, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+					a.equalValues(output, ['3', '3', '3']);
+				} else {
+					a.assert(result.ir);
+					a.assert(/call i32 @gb\.fn\.\d+\(i32 5, i32 2\)/.test(result.ir));
+					const loads = result.ir.matchAll(/getelementptr \{ i32, i32 \}, ptr %\w+, i32 0, i32 (\d)\s+%\w+ = load i32/g);
+					const calls = result.ir.matchAll(/call i32 @gb\.fn\.\d+\(i32 (%\w+), i32 (%\w+)\)/g);
+					a.equalValues(Array.from(calls, match => match[1] !== match[2]), [true, true]);
+					const order = record.includes('=') ? ['1', '0'] : ['0', '1'];
+					a.equalValues(Array.from(loads, match => match[1]), [...order, ...order]);
+				}
+			}
+		}
+	});
+
+	s.test('record pipes skip partially matching overloads', (a: TestApi) => {
+		const source = `f = (x: Bool, y: Int32): Int32 { y } | (a: Int32, y: Int32): Int32 { a - y };
+main { v = [y = 2, a = 5]; v >> f >> out }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const result = Program().compile(source, { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['3']);
+			} else {
+				a.assert(result.ir);
+				a.assert(/call i32 @gb\.fn\.\d+\(i32 %\w+, i32 %\w+\)/.test(result.ir));
+			}
+		}
+	});
+
 	s.test('bare pipe stages spread each record in a union', (a: TestApi) => {
 		const result = Program().compile(`type A = [x: Int32, y: Int32];
 type B = [a: Int32, b: Int32];
