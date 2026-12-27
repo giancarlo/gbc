@@ -2376,37 +2376,43 @@ export function checker({
 		return false;
 	};
 
-	function pipeArgumentError(fn: SymbolMap['function'], stage: Node, input: ResolvedType, dispatch = false) {
+	function bindPipeArguments(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source?: Node, dispatch = false) {
 		const params = fn.parameters;
 		if (!params?.length) {
 			const def = fn.definition;
-			if (def?.kind === 'fn' && def.parameters?.length === 0) return 'too many arguments';
-			return;
+			if (def?.kind === 'fn' && def.parameters?.length === 0) return { message: 'too many arguments' };
+			return {};
 		}
-		if (params.length === 1) return;
+		if (params.length === 1) return {};
+		const literal = source?.kind === 'data';
 		const count = input.family === 'data' ? Object.keys(input.members).length : 1;
-		if (count > params.length) return 'too many arguments';
-		if (count === params.length) return;
-		const missing = bindCallArguments(params, Array<Node>(count).fill(stage)).errors[0];
-		return missing?.message ?? (dispatch ? `No matching overload — expected ${params.length} argument(s)` : undefined);
+		if (!literal && count > params.length) return { message: 'too many arguments' };
+		if (!literal && count === params.length) return {};
+		const bound = bindCallArguments(params, literal ? [source] : Array<Node>(count).fill(stage));
+		const message = bound.errors[0]?.message ?? (dispatch ? `No matching overload — expected ${params.length} argument(s)` : undefined);
+		return { bound, message };
 	}
 
 	function checkPipeBinding(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver) {
 		if (!fn.overloads) {
-			const params = fn.parameters;
-			const bound = params && params.length > 1 && source?.kind === 'data'
-				? bindCallArguments(params, [source]) : undefined;
-			const message = bound ? bound.errors[0]?.message : pipeArgumentError(fn, stage, input);
-			if (message || !params || params.length <= 1) return message;
+			const { bound, message } = bindPipeArguments(fn, stage, input, source);
+			if (message || !fn.parameters || fn.parameters.length <= 1) return message;
+			if (bound) {
+				for (const index of bound.defaulted) {
+					const arg = bound.arguments[index];
+					if (arg) checkArgumentOperands(arg);
+				}
+			}
+			const supplied = source?.kind === 'data' ? [] : semantic.pipeArgumentTypes(input, fn);
 			const types = bound
-				? bound.arguments.map(arg => arg ? resolve(arg) : BT.Unknown)
-				: semantic.pipeArgumentTypes(input, fn);
+				? bound.arguments.map((arg, i) => supplied[i] ?? (arg ? resolve(arg) : BT.Unknown))
+				: supplied;
 			if (!types.some(isTypeParam)) checkCallArgs(fn, types, stage, bound?.arguments ?? []);
 			return;
 		}
 		let message: string | undefined;
 		const viable = fn.overloads.filter(candidate => {
-			const problem = pipeArgumentError(candidate, stage, input, true);
+			const { message: problem } = bindPipeArguments(candidate, stage, input, undefined, true);
 			message ??= problem;
 			return !problem;
 		});

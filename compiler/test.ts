@@ -5313,7 +5313,7 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 		}
 	});
 
-	s.test('bare pipe field checks use concrete types and skip omitted trailing defaults', (a: TestApi) => {
+	s.test('bare pipe field checks use concrete types and allow valid trailing defaults', (a: TestApi) => {
 		const program = Program();
 		for (const wrap of [
 			'f = (x: Int32, y: Int32): Int32 { x - y }; wrap = <T>(v: T) { [v, 1] >> f >> out };',
@@ -5356,6 +5356,34 @@ main { v = [1, 2, 8]; v >> f >> out; make() >> g >> out; w = [3, 7]; w >> min >>
 				a.assert(result.ir.includes('call i32 @llvm.smin.i32('));
 				a.equal(result.ir.match(/ret i32 %arg2\b/g)?.length, 2);
 				a.equal(result.ir.match(/call ptr @gb\.fn\.\d+\(\)/g)?.length, 1);
+			}
+		}
+	});
+
+	s.test('bare pipe stages check only consumed defaults before lowering', (a: TestApi) => {
+		const program = Program();
+		const source = (fallback: string, input: string) =>
+			`${fallback === "g(true)" ? "g = (n: Int32): Int32 { n }; " : ""}f = (x: Int32, y: Int32 = ${fallback}): Int32 { y }; main { ${input} >> f >> out }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const [fallback, type] of [['1.5', 'Float64'], ['true', 'Bool'], ['g(true)', 'Bool']] as const) {
+				for (const input of ['1', 'v = [1]; v']) {
+					const bad = program.compile(source(fallback, input), { target });
+					a.equalValues(bad.errors.map(e => e.message), [
+						`Argument of type "${type}" is not assignable to parameter of type "Int32".`,
+					]);
+					a.equal(bad.bytes, undefined);
+					a.equal(bad.ir, undefined);
+					for (const valid of [source('x + 1', input), source(fallback, 'v = [1, 2]; v')]) {
+						const result = program.compile(valid, { target });
+						a.equalValues(result.errors, []);
+						if (target === 'wasm') {
+							a.assert(result.bytes);
+							const output: string[] = [];
+							a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+							a.equalValues(output, ['2']);
+						} else a.assert(result.ir);
+					}
+				}
 			}
 		}
 	});
