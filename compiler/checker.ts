@@ -26,7 +26,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, bindCallArguments, createSemanticContext, dispatchArgType, mergeValueTypes, type BorrowOrigin } from './semantic.js';
+import { argumentNodes, bindCallArguments, createSemanticContext, dispatchArgType, isUnaryCatchAll, mergeValueTypes, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
@@ -2387,10 +2387,7 @@ export function checker({
 			return !problem;
 		});
 		if (!message) return;
-		const match = semantic.selectOverload(viable, [], candidate => {
-			const param = candidate.parameters?.[0]?.type;
-			return !param || (param.kind === 'type' && param.family === 'unknown');
-		}, candidate => semantic.pipeArgumentTypes(input, candidate).map(dispatchArgType));
+		const match = semantic.selectOverload(viable, [], arm => isUnaryCatchAll(arm), candidate => semantic.pipeArgumentTypes(input, candidate).map(dispatchArgType));
 		if (!match) return message;
 	}
 

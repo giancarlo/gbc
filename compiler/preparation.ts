@@ -5,7 +5,7 @@ import { decodeEscapes } from './literals.js';
 import { createOwnershipAnalysis } from './ownership.js';
 import { childNodes } from './node.js';
 import type { CompilerAstContext, Node, NodeMap } from './node.js';
-import { argumentNodes, bindCallArguments, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
+import { argumentNodes, bindCallArguments, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType } from './symbol-table.js';
@@ -194,13 +194,7 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 	}
 
 	function resolveOverload(arms: SymbolMap['function'][], args: Type[], templates?: ExpressionContext['templates'], argumentsFor?: (fn: SymbolMap['function']) => Type[]) {
-		return semantic.selectOverload(arms, args.map(dispatchArgType), arm => {
-			if (arm.parameters?.length !== 1) return false;
-			const template = templates?.get(arm);
-			if (template) return !template.parameters?.[0]?.type;
-			const parameter = arm.parameters[0]?.type;
-			return !parameter || (parameter.kind === 'type' && parameter.family === 'unknown');
-		}, argumentsFor ? candidate => argumentsFor(candidate).map(dispatchArgType) : undefined);
+		return semantic.selectOverload(arms, args.map(dispatchArgType), arm => isUnaryCatchAll(arm, templates?.get(arm)), argumentsFor ? candidate => argumentsFor(candidate).map(dispatchArgType) : undefined);
 	}
 
 	function stageInputType(stage: Node, environment: SpecializationEnvironment): ResolvedType | undefined {

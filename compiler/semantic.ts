@@ -177,6 +177,13 @@ export function numericConversion(target: ResolvedType, argument: Node, source: 
 	};
 }
 
+export function isUnaryCatchAll(arm: SymbolMap['function'], template?: NodeMap['fn']) {
+	if (arm.parameters?.length !== 1) return false;
+	if (template) return !template.parameters?.[0]?.type;
+	const parameter = arm.parameters[0]?.type;
+	return !parameter || (parameter.kind === 'type' && parameter.family === 'unknown');
+}
+
 export function dispatchArgType(t: Type): Type {
 	if (t.kind === 'type' && t.family === 'union') {
 		const m = t.members.find(

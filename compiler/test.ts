@@ -5224,7 +5224,9 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 				[binary, '[x = 1]', missing],
 				['(x: Int32, y: Int32 = 2): Int32 { x + y } | (b: Bool): Int32 { b ? 1 : 0 }', '1', 'No matching overload — expected 2 argument(s)'],
 				[`${binary} | (a: Bool, b: Int32, c: Int32, d: Int32): Int32 { b + c + d }`, '[1, 2, 3]', 'too many arguments'],
+				['(a: Int32, b: Int32, c: Int32): Int32 { c } | (x, y: Bool): Int32 { y ? 1 : 0 }', '[1, 2]', 'no match: missing argument for parameter "c"'],
 				[`${binary} | (b: Bool): Int32 { b ? 1 : 0 }`, '1', missing],
+				[`${binary} | (b: Bool): Int32 { 1 } | (s: String): Int32 { 2 }`, '1', missing],
 				[`${binary} | (b: Bool, y: Int32): Int32 { b ? y : 0 }`, '1', missing],
 			] as const) {
 				const source = `f = ${fn}; main { ${input} >> f >> out }`;
@@ -5247,6 +5249,15 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 				} else a.assert(valid.ir);
 			}
 		}
+	});
+
+	s.test('bare pipe overloads prefer typed matches to an untyped unary fallback', (a: TestApi) => {
+		const result = Program().compile('f = (b: Bool): Int32 { 1 } | (x): Int32 { 2 }; main { true >> f >> out; 3 >> f >> out }');
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['1', '2']);
 	});
 
 	s.test('bare pipe stages bind named fields before applying defaults', (a: TestApi) => {
