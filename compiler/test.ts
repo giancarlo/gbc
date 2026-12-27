@@ -5213,6 +5213,64 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 		}
 	});
 
+	s.test('bare pipe stages reject incompatible input counts before lowering and allow retry', (a: TestApi) => {
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const binary = '(x: Int32, y: Int32): Int32 { x + y }';
+			const missing = 'no match: missing argument for parameter "y"';
+			for (const [fn, input, message] of [
+				['(): Int32 { 42 }', '1', 'too many arguments'],
+				[binary, '1', missing],
+				[binary, '[x = 1]', missing],
+				['(x: Int32, y: Int32 = 2): Int32 { x + y } | (b: Bool): Int32 { b ? 1 : 0 }', '1', 'No matching overload — expected 2 argument(s)'],
+				[`${binary} | (a: Bool, b: Int32, c: Int32, d: Int32): Int32 { b + c + d }`, '[1, 2, 3]', 'too many arguments'],
+				[`${binary} | (b: Bool): Int32 { b ? 1 : 0 }`, '1', missing],
+				[`${binary} | (b: Bool, y: Int32): Int32 { b ? y : 0 }`, '1', missing],
+			] as const) {
+				const source = `f = ${fn}; main { ${input} >> f >> out }`;
+				const bad = program.compile(source, { target });
+				a.equalValues(bad.errors.map(e => e.message), [message]);
+				const error = bad.errors[0];
+				a.assert(error);
+				a.equal(error.position.source, source);
+				a.equal(error.position.start, source.lastIndexOf('f'));
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+
+				const valid = program.compile('f = (x: Int32): Int32 { x }; main { 1 >> f >> out }', { target });
+				a.equalValues(valid.errors, []);
+				if (target === 'wasm') {
+					a.assert(valid.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(valid.bytes, value => output.push(value)).exitCode, 0);
+					a.equalValues(output, ['1']);
+				} else a.assert(valid.ir);
+			}
+		}
+	});
+
+	s.test('bare pipe stages bind named fields before applying defaults', (a: TestApi) => {
+		const result = Program().compile('f = (x: Int32 = 2, y: Int32): Int32 { x + y }; main { [y = 1] >> f >> out }');
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['3']);
+	});
+
+	s.test('bare pipe stages spread each record in a union', (a: TestApi) => {
+		const result = Program().compile(`type A = [x: Int32, y: Int32];
+type B = [a: Int32, b: Int32];
+f = (x: Int32, y: Int32): Int32 { x + y };
+g = (flag: Bool): A | B { flag ? A([x = 1, y = 2]) : B([a = 3, b = 4]) };
+main { g(true) >> f >> out; g(false) >> f >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['3', '7']);
+	});
+
 	s.test('explicit zero-parameter calls reject extra arguments before lowering and allow retry', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = (): Int32 { 42 };';

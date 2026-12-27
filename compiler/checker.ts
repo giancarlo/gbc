@@ -26,7 +26,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, bindCallArguments, createSemanticContext, mergeValueTypes, type BorrowOrigin } from './semantic.js';
+import { argumentNodes, bindCallArguments, createSemanticContext, dispatchArgType, mergeValueTypes, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
@@ -652,7 +652,7 @@ export function checker({
 					});
 				} else {
 					if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
-						checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input);
+						checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input, stage === stages[0] ? source : undefined);
 					const emission = context.stageEmissionType(stage, true);
 					inputs = emission ? emissionElements(emission) : [stageEmitType(stage, input, context)];
 				}
@@ -2304,7 +2304,7 @@ export function checker({
 		for (let i = 1; i < kids.length; i++) {
 			const stage = kids[i];
 			if (!stage) continue;
-			checkPipeInput(stage, emit);
+			checkPipeInput(stage, emit, i === 1 ? kids[0] : undefined);
 			emit = stageEmitType(stage, emit);
 		}
 		const terminal = kids[kids.length - 1];
@@ -2358,11 +2358,58 @@ export function checker({
 		return false;
 	};
 
-	function checkPipeInput(stage: Node, emit: Type | undefined) {
+	function pipeArgumentError(fn: SymbolMap['function'], stage: Node, input: ResolvedType, dispatch = false) {
+		const params = fn.parameters;
+		if (!params?.length) {
+			const def = fn.definition;
+			if (def?.kind === 'fn' && def.parameters?.length === 0) return 'too many arguments';
+			return;
+		}
+		if (params.length === 1) return;
+		const count = input.family === 'data' ? Object.keys(input.members).length : 1;
+		if (dispatch && count > params.length) return 'too many arguments';
+		if (count >= params.length) return;
+		const missing = bindCallArguments(params, Array<Node>(count).fill(stage)).errors[0];
+		return missing?.message ?? (dispatch ? `No matching overload — expected ${params.length} argument(s)` : undefined);
+	}
+
+	function pipeBindingError(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source?: Node) {
+		if (!fn.overloads) {
+			const params = fn.parameters;
+			if (params && params.length > 1 && source?.kind === 'data')
+				return bindCallArguments(params, [source]).errors[0]?.message;
+			return pipeArgumentError(fn, stage, input);
+		}
+		let message: string | undefined;
+		const viable = fn.overloads.filter(candidate => {
+			const problem = pipeArgumentError(candidate, stage, input, true);
+			message ??= problem;
+			return !problem;
+		});
+		if (!message) return;
+		const match = semantic.selectOverload(viable, [], candidate => {
+			const param = candidate.parameters?.[0]?.type;
+			return !param || (param.kind === 'type' && param.family === 'unknown');
+		}, candidate => semantic.pipeArgumentTypes(input, candidate).map(dispatchArgType));
+		if (!match) return message;
+	}
+
+	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node) {
 		if (emit?.kind !== 'type' || emit.family === 'unknown' || emit.family === 'void') return;
+		const fn = stage.kind === 'ident' ? pipeStageFn(stage) : undefined;
+		const members = emit.family === 'union' ? emit.members : [emit];
+		if (fn) {
+			for (const input of members) {
+				if (input.kind !== 'type' || input.family === 'void') continue;
+				const message = pipeBindingError(fn, stage, input, source);
+				if (message) {
+					error(message, stage);
+					return;
+				}
+			}
+		}
 		const accept = stageAcceptType(stage);
 		if (!accept || isTypeParam(accept)) return;
-		const members = emit.family === 'union' ? emit.members : [emit];
 		const uncovered = members.find(m =>
 			(m.kind !== 'type' || m.family !== 'void') && !covers(accept, m),
 		);
