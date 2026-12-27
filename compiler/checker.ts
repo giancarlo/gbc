@@ -99,11 +99,21 @@ export function checker({
 		errors.push({ message, position });
 	}
 
-	function checkLogicalAndEqualityOperands(node: Node, resolve = resolver) {
+	function checkOperatorOperands(node: Node, resolve = resolver) {
 		if (node.kind === '!' || node.kind === '&&' || node.kind === '||')
 			checkLogicalOperands(node, resolve);
 		else if (node.kind === '==' || node.kind === '!=')
 			checkEquality(node, resolve);
+		else if (node.kind === '~' || node.kind === 'negate') {
+			const operand = node.children[0];
+			const type = resolve(operand);
+			if (isInvalidType(type) || isTypeParam(type) || hasUnresolvedType(type)) return;
+			if (node.kind === '~') {
+				if (!isIntType(type))
+					error('Operator "~" requires an integer operand', operand);
+			} else if (!isNumericType(type))
+				error('Operator "-" requires a numeric operand', operand);
+		}
 	}
 
 	function checkLogicalOperands(node: NodeMap['!' | '&&' | '||'], resolve = resolver) {
@@ -164,6 +174,29 @@ export function checker({
 				'`==`/`!=` cannot compare `Bool` with a non-`Bool` type',
 				node,
 			);
+	}
+
+	function checkNumericBinary(node: Node, resolve = resolver) {
+		switch (node.kind) {
+			case '<':
+			case '<=':
+			case '>':
+			case '>=':
+			case '+':
+			case '-':
+			case '*':
+			case '/':
+			case '%':
+				return numberBinaryOperator(node, resolve);
+			case '|':
+			case '&':
+			case '^':
+			case '<:':
+			case ':>':
+				return bitwiseOperator(node, resolve);
+			default:
+				return;
+		}
 	}
 
 	function numberBinaryOperator(node: InfixNode, resolve = resolver) {
@@ -482,6 +515,7 @@ export function checker({
 			error(`"${target.name}" takes a single numeric value`, node);
 			return;
 		}
+		checkArgumentOperands(args);
 		const at = resolver(args);
 		if (at.kind === 'type' && at.family !== 'unknown' && !isNumericType(at))
 			error(
@@ -545,29 +579,9 @@ export function checker({
 				if (child) visit(child, isThreadStage(node, child), child.kind === 'fn' ? undefined : dollar);
 			checkCtorOperands(node, resolve);
 			if (!stage) checkSpecializedCalls(node, concrete);
-			checkLogicalAndEqualityOperands(node, resolve);
-			switch (node.kind) {
-				case '?':
-					return requireBoolCond(node.children[0], resolve);
-				case '<':
-				case '<=':
-				case '>':
-				case '>=':
-				case '+':
-				case '-':
-				case '*':
-				case '/':
-				case '%':
-					return numberBinaryOperator(node, resolve);
-				case '|':
-				case '&':
-				case '^':
-				case '<:':
-				case ':>':
-					return bitwiseOperator(node, resolve);
-				default:
-					return;
-			}
+			checkOperatorOperands(node, resolve);
+			if (node.kind === '?') return requireBoolCond(node.children[0], resolve);
+			checkNumericBinary(node, resolve);
 		}
 		for (const statement of template.statements ?? []) visit(statement);
 		if (template.returnType && template.symbol.returnType)
@@ -647,14 +661,21 @@ export function checker({
 		}
 	}
 
-	function checkArgumentCalls(node: Node): void {
-		if (node.kind === 'call' && node.children[0].kind !== 'typeident') {
-			checkCall(node);
-			return;
+	function checkArgumentOperands(node: Node): void {
+		if (node.kind === '->') return checkThread(node);
+		if (node.kind === 'call') {
+			const callee = node.children[0];
+			if (callee.kind !== 'typeident') {
+				checkCall(node);
+				return;
+			}
+			if (isNumericType(callee.symbol.type))
+				return checkScalarCtorArg(callee.symbol.type, node);
 		}
-		if (node.kind === 'fn') return;
+		if (node.kind === 'fn' || node.kind === '~' || node.kind === 'negate') return;
 		for (const child of childNodes(node))
-			if (child) checkArgumentCalls(child);
+			if (child) checkArgumentOperands(child);
+		checkNumericBinary(node);
 	}
 
 	function opaqueConstructor(type: Type) {
@@ -704,7 +725,7 @@ export function checker({
 		if (bound.errors.length) return;
 		contextualizeCallBlocks(chosen, bound.arguments);
 		for (const arg of bound.arguments.slice(threadArgCount))
-			if (arg) checkArgumentCalls(arg);
+			if (arg) checkArgumentOperands(arg);
 		const argTypes = callArgumentTypes(chosen, args);
 		if (argTypes.some(isTypeParam)) return;
 		checkCallArgs(chosen, argTypes, node, bound.arguments);
@@ -2866,7 +2887,9 @@ export function checker({
 			callSites.push(node);
 		for (const child of childNodes(node))
 			if (child) finalizeSemantics(child, seen, template, isThreadStage(node, child));
-		checkLogicalAndEqualityOperands(node);
+		if (node.kind === '~' || node.kind === 'negate')
+			checkArgumentOperands(node.children[0]);
+		checkOperatorOperands(node);
 		if (node.kind === 'fn' && node.statements) {
 			for (const statement of node.statements)
 				finalizeSemantics(statement, seen, template);

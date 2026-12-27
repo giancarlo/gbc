@@ -3070,6 +3070,62 @@ main {
 			}
 		}
 	});
+	s.test('unary operators check resolved operands before lowering', (a: TestApi) => {
+		const program = Program();
+		const integer = 'Operator "~" requires an integer operand';
+		const numeric = 'Operator "-" requires a numeric operand';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const call = program.compile('id = (n: Int32): Int32 { n }; main { x = 1.5; id(~x) >> out }', { target });
+			a.ok(call.errors.some(e => e.message === integer));
+			a.equal(call.bytes, undefined);
+			a.equal(call.ir, undefined);
+			for (const [source, message, operand = 'x'] of [
+				['main { x = Float32(1.5); ~x >> out }', integer],
+				[
+					'positive = (n: Int32): Bool { n > 0 }; id = (b: Bool): Bool { b }; main { id(true && positive(true)) >> out }',
+					'Argument of type "Bool" is not assignable to parameter of type "Int32".',
+					'positive',
+				],
+				['main { x = 1.5; ~x >> out }', integer],
+				['main { x = 1.5; Int32(~x) >> out }', integer],
+				['main { x = 1.5; ~(-x) >> out }', integer, '-x'],
+				['main { x = 1.5; (-(x & 1) + 1.0) >> out }', 'Operator "&" requires integer operands'],
+				['main { x = 1.5; (-Float32(x & 1) + 1.0) >> out }', 'Operator "&" requires integer operands'],
+				['main { x = 1.5; (-(Float32(x & 1) + 1.0) + 1.0) >> out }', 'Operator "&" requires integer operands'],
+				['id = (n: Float64): Float64 { n }; main { x = 1.5; (-id(x & 1) + 1.0) >> out }', 'Operator "&" requires integer operands'],
+				['id = (n: Float64): Float64 { n }; main { x = 1.5; (-id(x % 2.0) + 1.0) >> out }', 'modulo requires integer operands'],
+				['main { x = 1.5; (-Float32((x & 1) + 1.0) + 1.0) >> out }', 'Operator "&" requires integer operands'],
+				['main { x = true; ~x >> out }', integer],
+				['main { x = true; -x >> out }', numeric],
+				["main { x = 'text'; ~x >> out }", integer],
+				["main { x = 'text'; -x >> out }", numeric],
+				['neg = (x: Bool): Bool { -x }; main { neg(true) >> out }', numeric],
+				['f = <T>(x: T) { -x >> out }; main { f(true) }', numeric],
+				['f = <T>(x: T) { ~x >> out }; main { f(1.5) }', integer],
+			] as const) {
+				const result = program.compile(source, { target });
+				a.equalValues(result.errors.map(e => e.message), [message]);
+				a.equal(result.errors[0]?.position.start, source.lastIndexOf(operand));
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			}
+			for (const [source, expected] of [
+				['main { x = 1; ~x >> out }', '-2'],
+				['id = (n: Int32): Int32 { n }; main { -(7 -> id()) >> out }', '-7'],
+				['main { x = 1.5; -x >> out }', '-1.5'],
+			] as const) {
+				const result = program.compile(source, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					a.ok(WebAssembly.validate(result.bytes));
+					let output = '';
+					runWasm(result.bytes, value => output += value);
+					a.equal(output, expected);
+				} else a.assert(result.ir);
+			}
+		}
+	});
 	s.test('integer literals respect the Int64 minimum and Uint64 maximum', (a: TestApi) => {
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {

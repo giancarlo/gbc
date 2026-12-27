@@ -1713,6 +1713,12 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 				return node.symbol.type;
 			case 'call':
 				return callReturnType(node);
+			case 'negate': {
+				const type = resolver(node.children[0]);
+				if (isFloatType(type)) return type;
+				if (!isIntType(type)) return BT.Unknown;
+				return isInt64Type(type) ? BT.Int64 : BT.Int32;
+			}
 			case 'loop':
 				return BT.Int32;
 			case 'parameter':
