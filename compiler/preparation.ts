@@ -5,7 +5,7 @@ import { decodeEscapes } from './literals.js';
 import { createOwnershipAnalysis } from './ownership.js';
 import { childNodes } from './node.js';
 import type { CompilerAstContext, Node, NodeMap } from './node.js';
-import { argumentNodes, bindCallArguments, namedPipeFields, pipeArgumentNodes, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
+import { argumentNodes, bindCallArguments, carriedPipeArguments, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType } from './symbol-table.js';
@@ -896,8 +896,7 @@ export function prepareCheckedProgram(
 			}
 			if (!target) throw new CompilerError('No matching overload for this pipeline stage', stage);
 			const spread = record && (target.parameters?.length ?? 0) > 1 ? semantic.pipeArgumentTypes(input, target) : undefined;
-			const keys = record && spread ? Object.keys(input.members) : undefined;
-			const raw = keys ? pipeArgumentNodes(keys.map(() => stage), namedPipeFields(keys, target.parameters ?? [])) : [stage];
+			const raw = spread ? carriedPipeArguments(stage, input, target) : [stage];
 			const { call, emitted } = bind(target, raw, stage, input, spread);
 			return { call: { ...call, input, spread: spread ? true : undefined }, emitted };
 		}

@@ -5440,6 +5440,39 @@ main { [5,2] >> f >> out; v = [5,2]; v >> f >> out; [5,2] >> g >> out; v >> g >>
 		}
 	});
 
+	s.test('tuple pipes preserve explicit void default slots', (a: TestApi) => {
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const input of ['[1, void, 9]', 'v = [1, void, 9]; v', 'make()']) {
+				const source = (fallback: string, value = 'void') =>
+					`f = (x: Int32, y: Int32${fallback}, z: Int32 = 4): Int32 { x - y + z };
+${input === 'make()' ? 'make = () { 6 >> out; next [1, void, 9] };' : ''}
+main { ${input} >> f >> out }`.replaceAll('void', value);
+				for (const [fallback, type] of [['', 'Void'], [' = true', 'Bool']] as const) {
+					const bad = program.compile(source(fallback), { target });
+					a.equalValues(bad.errors.map(e => e.message), [
+						`Argument of type "${type}" is not assignable to parameter of type "Int32".`,
+					]);
+					a.equal(bad.bytes, undefined);
+					a.equal(bad.ir, undefined);
+				}
+				for (const [code, expected] of [[source(' = 3'), '7'], [source(' = true', '2'), '8']] as const) {
+					const result = program.compile(code, { target });
+					a.equalValues(result.errors, []);
+					if (target === 'wasm') {
+						a.assert(result.bytes);
+						const output: string[] = [];
+						a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+						a.equalValues(output, input === 'make()' ? ['6', expected] : [expected]);
+					} else {
+						a.assert(result.ir);
+						if (expected === '7') a.assert(/call i32 @gb\.fn\.\d+\(i32 [^,]+, i32 3, i32 [^)]+\)/.test(result.ir));
+					}
+				}
+			}
+		}
+	});
+
 	s.test('bare pipe stages apply trailing defaults to carried values', (a: TestApi) => {
 		const program = Program();
 		const source = `f = (x: Int32, y: Int32 = 7): Int32 { x + y };

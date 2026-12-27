@@ -21,6 +21,8 @@ import {
 	bindCallArguments,
 	namedPipeFields,
 	pipeArgumentNodes,
+	pipeSlot,
+	isVoidType,
 	type BorrowOrigin,
 } from './semantic.js';
 import {
@@ -4883,6 +4885,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			}
 			return;
 		}
+		if (isVoidType(ft)) {
+			if (itemNode.kind !== 'ident') compileComparisonValue(itemNode, fn, comparison);
+			return;
+		}
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(bufLocal, fn.body);
 		const t = compileComparisonValue(itemNode, fn, comparison);
@@ -6406,6 +6412,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitStoreLocal(ptr, fn);
 		const fields = pipeArgFields(inputType, paramSyms);
 		for (const field of fields) {
+			if (isVoidType(field.type)) continue;
 			emitFieldRead(ptr, field.type, field.offset, fn);
 		}
 		return fields;
@@ -6495,13 +6502,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		for (let i = args.length - 1; i >= 0; i--) {
 			const arg = args[i];
 			const type = types[i];
-			if (!arg || !type) continue;
+			if (!arg || !type || isVoidType(type)) continue;
 			const { localIdx, tagIdx } = bindStageLocal(undefined, type, fn);
 			fn.paramMap.set(arg.symbol, localIdx);
 			if (tagIdx !== undefined) (fn.tagMap ??= new Map()).set(arg.symbol, tagIdx);
 		}
 		try {
-			const nodes = pipeArgumentNodes(args, names);
+			const nodes = pipeArgumentNodes(args.map((arg, i) => pipeSlot(arg, types[i])), names);
 			return emit(nodes.length > 1 ? { ...position, kind: ',', children: nodes } : nodes[0]);
 		} finally {
 			for (const arg of args) {
@@ -6523,7 +6530,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const data = inputType.kind === 'type' && inputType.family === 'data' ? inputType : undefined;
 		const keys = data && Object.keys(data.members);
 		const count = keys?.length ?? 1;
-		if (count >= params.length) return;
+		if (count > params.length) return;
+		if (count === params.length && !keys?.some(key => isVoidType(data?.members[key]?.type))) return;
 		const names = keys && namedPipeFields(keys, params);
 		const missing = names ? params.filter(p => !p.name || !names.includes(p.name)) : params.slice(count);
 		if (!missing.every(p => p.definition?.kind === 'parameter' && p.definition.value)) return;

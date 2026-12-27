@@ -26,7 +26,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, bindCallArguments, namedPipeFields, pipeArgumentNodes, createSemanticContext, mergeValueTypes, type BorrowOrigin } from './semantic.js';
+import { argumentNodes, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
@@ -2390,9 +2390,8 @@ export function checker({
 			const keys = input.family === 'data' ? Object.keys(input.members) : undefined;
 			const count = keys?.length ?? 1;
 			if (count > params.length) return { message: 'too many arguments' };
-			const names = keys && namedPipeFields(keys, params);
-			if (count === params.length && !names) return {};
-			args = pipeArgumentNodes(Array<Node>(count).fill(stage), names);
+			args = carriedPipeArguments(stage, input, fn);
+			if (count === params.length && args.every(arg => arg === stage)) return {};
 		}
 		const bound = bindCallArguments(params, args);
 		return { bound, message: bound.errors[0]?.message };

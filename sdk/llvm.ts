@@ -814,8 +814,9 @@ export function compileLlvm<Context extends LlvmAstContext>(
 		}
 
 		function recordLayout(type: CheckedAstType | undefined, node: Node) {
-			const fields = Object.entries(recordFields(type)).map(([key, member]) =>
-				[key, shape(key === '__trace' ? entry?.traceType : member.type, node)] as const);
+			const fields = Object.entries(recordFields(type)).flatMap(([key, member], position) =>
+				member.type?.family === 'void' ? [] :
+					[[key, shape(key === '__trace' ? entry?.traceType : member.type, node), position] as const]);
 			const layout = `{ ${fields.map(([, type]) => memoryType(type)).join(', ')} }`;
 			return { fields, layout };
 		}
@@ -865,7 +866,12 @@ ${members.join('\n')}
 				const index = fields.findIndex(field => field[0] === key);
 				const target = fields[index]?.[1];
 				const child = item.kind === 'propdef' ? item.value : item;
-				if (!target || !child) return unsupported(item);
+				if (!child) return unsupported(item);
+				if (recordFields(type)[key]?.type?.family === 'void') {
+					evaluate(child);
+					continue;
+				}
+				if (!target) return unsupported(item);
 				const input = expr(child);
 				storeMember(input, target, fieldAddress(layout, data, index), item);
 			}
@@ -1022,7 +1028,8 @@ ${members.join('\n')}
 		function recordMember(input: Value, field: number | string | undefined, node: Node, fallback?: number): Value {
 			const { fields, layout } = recordLayout(input.heap, node);
 			const named = typeof field === 'string' ? fields.findIndex(([key]) => key === field) : -1;
-			const index = typeof field === 'number' ? field : named < 0 ? fallback ?? -1 : named;
+			const position = typeof field === 'number' ? field : fallback;
+			const index = named >= 0 ? named : fields.findIndex(([, , slot]) => slot === position);
 			const target = fields[index]?.[1];
 			if (!target) return unsupported(node);
 			const pointer = operand(input, 'ptr', node);

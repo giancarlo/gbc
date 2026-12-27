@@ -341,6 +341,24 @@ export function namedPipeFields(keys: string[], params: readonly Symbol[]) {
 	return keys.length < params.length && keys.some(key => Number.isNaN(Number(key))) ? keys : undefined;
 }
 
+export function isVoidType(type: Type | undefined) {
+	return type?.kind === 'type' && type.family === 'void';
+}
+
+export function pipeSlot(node: Node, type: Type | undefined): Node {
+	return isVoidType(type)
+		? { ...node, kind: 'ident', symbol: { kind: 'literal', value: undefined, flags: 0, type } }
+		: node;
+}
+
+export function carriedPipeArguments(stage: Node, input: Type, target: SymbolMap['function']) {
+	if (input.kind !== 'type' || input.family !== 'data') return [stage];
+	const keys = Object.keys(input.members);
+	const names = namedPipeFields(keys, target.parameters ?? []);
+	const types = names ? keys.map(key => input.members[key]?.type) : pipeArgumentTypes(input, target);
+	return pipeArgumentNodes(types.map(type => pipeSlot(stage, type)), names);
+}
+
 export function pipeArgumentNodes(args: Node[], names?: string[]): Node[] {
 	if (!names) return args;
 	return args.map((value, index): NodeMap['propdef'] => {
