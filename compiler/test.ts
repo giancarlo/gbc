@@ -5213,6 +5213,38 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 		}
 	});
 
+	s.test('explicit zero-parameter calls reject extra arguments before lowering and allow retry', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = (): Int32 { 42 };';
+		const mark = 'mark = (i: Int32): Int32 { i >> out; next i };';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const body of [
+				'f(7) >> out',
+				'f(mark(7)) >> out',
+				'f(mark(7), mark(8)) >> out',
+				'b = Buffer<Int32>(f(mark(7))); length(b) >> out',
+			]) {
+				const source = `${body.includes('mark') ? mark : ''} ${f} main { ${body} }`;
+				const bad = program.compile(source, { target });
+				const error = bad.errors.find(e => e.message.includes('too many arguments'));
+				a.assert(error);
+				a.equal(error.position.source, source);
+				a.equal(error.position.start, source.indexOf('f(') + 2);
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+
+				const valid = program.compile(`${f} main { f() >> out }`, { target });
+				a.equalValues(valid.errors, []);
+				if (target === 'wasm') {
+					a.assert(valid.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(valid.bytes, value => output.push(value)).exitCode, 0);
+					a.equalValues(output, ['42']);
+				} else a.assert(valid.ir);
+			}
+		}
+	});
+
 	s.test('bound calls preserve move and mutable-overlap diagnostics', (a: TestApi) => {
 		for (const call of ['transfer(destination = b, source = a)', 'transfer([a, b])']) {
 			const compiled = Program().compile(`main { a = Buffer<Int32>(1); b = Array<Int32>(1); ${call} >> length >> out; length(a) >> out }`);

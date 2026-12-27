@@ -2872,6 +2872,18 @@ export function checker({
 		if (node.kind === 'fn') resolveFnType(node);
 	}
 
+	function checkZeroArityCall(node: Node, stage: boolean) {
+		if (stage || node.kind !== 'call') return;
+		const [callee, args] = node.children;
+		if (!args || callee.kind === 'typeident') return;
+		const fn = resolveType(callee);
+		if (fn?.kind !== 'function') return;
+		const definition = selectCallFunction(fn, args)?.definition;
+		if (definition?.kind !== 'fn' || definition.parameters?.length !== 0) return;
+		const first = argumentNodes(args)[0];
+		if (first && first.kind !== 'propdef') error('too many arguments', first);
+	}
+
 	const callSites: Node[] = [];
 
 	function isCallSite(node: Node) {
@@ -2883,6 +2895,7 @@ export function checker({
 		seen.add(node);
 		if (node.kind === 'fn' && node.typeParameters?.length) template = true;
 		checkCtorOperands(node, resolver, template);
+		checkZeroArityCall(node, stage);
 		if (!template && !stage && isCallSite(node))
 			callSites.push(node);
 		for (const child of childNodes(node))
