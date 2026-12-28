@@ -20,7 +20,7 @@ import {
 	encodeBundle,
 	materializeModule,
 } from './bundle.js';
-import { Program, scan } from './index.js';
+import { createCompiler, Program, scan } from './index.js';
 import { buildStdlibBundle } from './program.js';
 import { bufferView, instantiateWasm, runWasm } from './host.js';
 import { childNodes } from './node.js';
@@ -38,6 +38,9 @@ import { dispatchArms, numericConversion, numericOperation } from './semantic.js
 import lifecycle from './test-lifecycle.js';
 
 const highlight = createHighlight();
+const packagedStdlib = new Uint8Array(
+	await (await fetch(new URL('./stdlib.gbm', import.meta.url))).arrayBuffer(),
+);
 
 const probeOffset = 65536 - 4 * Uint32Array.BYTES_PER_ELEMENT;
 
@@ -3944,7 +3947,7 @@ main {
 
 	s.test('builds the stdlib from an ordinary index module closure', a => {
 		const files: Record<string, string> = {
-			'/stdlib/index.gb': `export utility = @.support;`,
+			'/stdlib/index.gb': `export utility = @.support; internalUtility = (): Int32 { 7 }; export seven = (): Int32 { internalUtility() };`,
 			'/stdlib/support.gb': `export value = (): Int32 { 42 };`,
 			'/stdlib/test.gb': `export verify = (condition: Bool) { condition };`,
 		};
@@ -3965,6 +3968,12 @@ main {
 			[...decoded.modules.keys()].join(','),
 			'support.gb,index.gb,test.gb',
 		);
+		try {
+			const compiler = createCompiler(bundle);
+			a.ok(compiler.Program().symbolTable.get('internalUtility'));
+		} finally {
+			createCompiler(packagedStdlib);
+		}
 	});
 
 	s.test('GBM imports preserve numeric returns and signed branches', (a: TestApi) => {
@@ -4270,8 +4279,37 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		let output = '';
 		runWasm(local.bytes, chunk => { output += chunk; }, { args: ['one'] });
 		a.equal(output, '1');
-		for (const op of ['argumentCountHost()', 'internalProcessArgs()', 'length(internalArgumentValues)'])
+		for (const op of ['argumentCountHost()', 'internalProcessArgs()', 'length(argumentSnapshot)'])
 			a.ok(Program().compile(`main { ${op} >> out }`).errors.length > 0);
+	});
+
+	s.test('argument snapshots are lazy and local to each instance', (a: TestApi) => {
+		const program = Program();
+		a.equal(program.symbolTable.get('argumentSnapshot'), undefined);
+		const result = program.compile(`main {
+			'start' >> out;
+			runtime.args() >> Array<String> { get($, 0) >> out } | Error { 'failed' >> out }
+		}`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const bytes = withAllocationProbe(result.bytes);
+		const output: string[] = [];
+		function instance(value: string) {
+			const args = [value];
+			const { exports: { main, memory } } = instantiateWasm(bytes, chunk => {
+				if (chunk === 'start' && args[0] === value)
+					a.equal(new Uint32Array(memory.buffer, probeOffset, 4)[1], 0);
+				output.push(chunk);
+			}, { args });
+			a.assert(typeof main === 'function');
+			main();
+			args[0] = 'changed';
+			return main;
+		}
+		const first = instance('one');
+		const second = instance('two');
+		first();
+		second();
+		a.equalValues(output, ['start', 'one', 'start', 'two', 'start', 'one', 'start', 'two']);
 	});
 
 	s.test('runtime providers deny by default and recover without publishing partial arguments', (a: TestApi) => {

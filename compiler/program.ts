@@ -307,12 +307,13 @@ export function buildStdlibBundle(
 		const entry = loadLibraryEntry(entryPath);
 		Object.assign(baseTypes, collectTypes(entry.module));
 		for (const path of modulePaths) loadLibraryEntry(path);
-		Object.assign(baseSymbols, collectDefs(entry.module).symbols);
+		const { symbols, state } = collectStdlibEntry(entry.module);
+		Object.assign(baseSymbols, symbols);
 		loadLibraryEntry(testPath);
 		setTraceTypes(BaseTypes.Trace, baseTypes['Frame']?.type);
 		const objects: LibraryObject[] = [];
 		compileWasm({
-			standardState: privateState(entry.module),
+			standardState: state,
 			root: {
 				kind: 'root',
 				children: moduleDefs,
@@ -804,12 +805,26 @@ function materializeModules(
 
 const builtinSymbols = ProgramSymbolTable().globalScope;
 const builtinTypes = TypesSymbolTable().globalScope;
-function privateState(module: Module) {
+
+const privateStdlibNames = new Set([
+	'argumentSnapshot',
+	'internalArgumentMissing',
+	'internalArgumentFailure',
+	'internalSaveArguments',
+	'internalReadArguments',
+	'internalProcessArgs',
+	'internalProcessEnv',
+]);
+
+function collectStdlibEntry(module: Module) {
+	const { symbols, defs } = collectDefs(module);
 	const state = new Map<Symbol, Node>();
-	for (const node of module.root.children)
-		if (node.kind === 'def' && node.symbol.name.startsWith('internal') && isHeapType(node.symbol.type))
-			state.set(node.symbol, node.value);
-	return state;
+	for (const node of defs) {
+		if (node.kind !== 'def' || !privateStdlibNames.has(node.symbol.name)) continue;
+		delete symbols[node.symbol.name];
+		if (isHeapType(node.symbol.type)) state.set(node.symbol, node.value);
+	}
+	return { symbols, state };
 }
 
 let standardExternals = new Set<Symbol>();
@@ -885,12 +900,13 @@ function initializeStdlib(bytes: Uint8Array): void {
 	const test = testEntry ? modules.get(testEntry) : undefined;
 	if (!test) throw new Error('stdlib bundle has no test entry');
 	const indexExports = collectExports(index);
+	const { symbols, state } = collectStdlibEntry(index);
 	const namespaces = collectModuleNamespaces(
 		modules,
 		new Set([entry, testEntry]),
 	);
 	stdlibEntrySymbols = {
-		...Object.fromEntries(Object.entries(collectDefs(index).symbols).filter(([name]) => !name.startsWith('internal'))),
+		...symbols,
 		...indexExports.symbols,
 		...namespaces,
 	};
@@ -899,7 +915,7 @@ function initializeStdlib(bytes: Uint8Array): void {
 		...indexExports.types,
 	};
 	standardExternals = externals(modules.values());
-	standardState = privateState(index);
+	standardState = state;
 	collectStdlibModules(modules, test);
 	setDivByZero(stdlibEntryTypes['DivByZero']?.type);
 	setDivByZeroType(stdlibEntryTypes['DivByZero']?.type);

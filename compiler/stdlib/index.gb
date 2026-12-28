@@ -160,13 +160,13 @@ external argumentHost: (index: Int32, bytes: var Buffer<Uint8>): Int32;
 external environmentHost: (name: String, bytes: var Buffer<Uint8>): Int32;
 external processString: (bytes: own Buffer<Uint8>): own String;
 
-internalArgumentValues = Array<Array<String> >(1);
+argumentSnapshot = Array<Array<String> >(1);
 internalArgumentMissing = Unsupported();
 internalArgumentFailure = IoError();
 
 internalSaveArguments = (items: own Array<String>): Array<String> {
-	set(internalArgumentValues, 0, items);
-	next get(internalArgumentValues, 0)
+	set(argumentSnapshot, 0, items);
+	next get(argumentSnapshot, 0)
 };
 
 internalReadArguments = (count: Int32): Array<String> | Unsupported | IoError {
@@ -184,7 +184,7 @@ internalReadArguments = (count: Int32): Array<String> | Unsupported | IoError {
 };
 
 internalProcessArgs = (): Array<String> | Unsupported | IoError {
-	length(internalArgumentValues) > 0 ? get(internalArgumentValues, 0) : internalReadArguments(argumentCountHost())
+	length(argumentSnapshot) > 0 ? get(argumentSnapshot, 0) : internalReadArguments(argumentCountHost())
 };
 
 internalProcessEnv = (name: String): own String | NotFound | Unsupported | InvalidRange | IoError {
