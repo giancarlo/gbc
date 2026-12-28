@@ -481,6 +481,12 @@ read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value >> Int32 { $
 main { read([ value = 7 ]) >> out }`, ['7']);
 	});
 
+	s.test('nested projected union dispatch returns a scalar constructor without a tag', (a: TestApi) => {
+		checkBorrowedCall(a, `type Item = [ value: Int32 | String ];
+read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value >> Int32 { $ } | String { Int32(0) } } };
+main { read([ value = 7 ]) >> out; read([ value = 'foo' ]) >> out }`, ['7', '0']);
+	});
+
 	s.test('direct union calls tag projected union fields', (a: TestApi) => {
 		checkBorrowedCall(a, `type Item = [ value: Int32 | String ];
 read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value >> Int32 { $ } | String { length($) } } };

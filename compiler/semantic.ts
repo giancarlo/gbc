@@ -1500,6 +1500,11 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 	const inferringReturn = new Set<Symbol>();
 
 	function callEmissionType(node: NodeMap['call']): EmissionShape | undefined {
+		if (node.children[0].kind === 'typeident') {
+			const type = callReturnType(node);
+			if (type && (isIntType(type) || isFloatType(type)))
+				return fixedEmissionShape([type]);
+		}
 		const fn = resolveFunctionType(node.children[0]);
 		if (!fn) return undefined;
 		const args = callArgumentTypes(fn, node.children[1]);
