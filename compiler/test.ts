@@ -4538,6 +4538,30 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		}
 	});
 
+	s.test('formatted output preserves leading U+FEFF in each callback', (a: TestApi) => {
+		const expected = ['prefix', '\uFEFFabc', '\uFEFF', 'a\uFEFFb'];
+		const { bytes, errors } = Program().compile(
+			"main { 'prefix' >> out; '\uFEFFabc' >> out; '\uFEFF' >> out; 'a\uFEFFb' >> out }",
+		);
+		a.equalValues(errors, []);
+		a.assert(bytes);
+		const chunks: string[] = [];
+		const text = runWasm(bytes, chunk => chunks.push(chunk));
+		const output: number[] = [];
+		const binary = runWasm(bytes, undefined, {
+			stdout(chunk) {
+				output.push(...chunk);
+				return chunk.length;
+			},
+		});
+		for (const result of [text, binary]) {
+			a.ok(result.completed);
+			a.equal(result.exitCode, 0);
+		}
+		a.equalValues(chunks, expected);
+		a.equalValues([...new TextEncoder().encode(chunks.join(''))], output);
+	});
+
 	s.test('formatted output requires complete writes', (a: TestApi) => {
 		const { bytes } = Program().compile("main { 'abcd' >> out }");
 		a.assert(bytes);
