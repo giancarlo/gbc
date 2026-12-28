@@ -417,7 +417,7 @@ export function checker({
 			);
 	}
 
-	function checkCtorOperands(node: Node, resolve = resolver, template = false) {
+	function checkCtorOperands(node: Node, resolve: typeof resolver, threadStage: boolean, template = false) {
 		if (node.kind !== 'call') return;
 		const [callee, args] = node.children;
 		if (callee.kind !== 'typeident' || callee.symbol === BufferSymbol) return;
@@ -430,6 +430,7 @@ export function checker({
 			}
 			requireInt32(resolve(args), 'Buffer capacity', node);
 		} else if (type.family === 'vector') checkVectorCtorArg(type, node, resolve, template);
+		else if (!threadStage && isNumericType(type)) checkScalarCtorArg(type, node, resolve);
 	}
 
 	function requireInt32(type: Type, label: string, node: Node) {
@@ -507,8 +508,7 @@ export function checker({
 		);
 	}
 
-	function checkScalarCtorArg(target: Type, node: NodeMap['call']) {
-		if (target.kind !== 'type' || !isNumericType(target)) return;
+	function checkScalarCtorArg(target: ResolvedType, node: NodeMap['call'], resolve: typeof resolver) {
 		const args = node.children[1];
 		if (!args) {
 			error(`"${target.name}" requires a numeric argument`, node);
@@ -518,8 +518,7 @@ export function checker({
 			error(`"${target.name}" takes a single numeric value`, node);
 			return;
 		}
-		checkArgumentOperands(args);
-		const at = resolver(args);
+		const at = resolve(args);
 		if (at.kind === 'type' && at.family !== 'unknown' && !isNumericType(at))
 			error(
 				`Cannot convert "${typeToStr(at)}" to "${target.name}"`,
@@ -580,7 +579,7 @@ export function checker({
 			}
 			for (const child of childNodes(node))
 				if (child) visit(child, isThreadStage(node, child), child.kind === 'fn' ? undefined : dollar);
-			checkCtorOperands(node, resolve);
+			checkCtorOperands(node, resolve, stage);
 			if (!stage) checkSpecializedCalls(node, concrete);
 			checkOperatorOperands(node, resolve);
 			if (node.kind === '?') return requireBoolCond(node.children[0], resolve);
@@ -667,14 +666,9 @@ export function checker({
 
 	function checkArgumentOperands(node: Node): void {
 		if (node.kind === '->') return checkThread(node);
-		if (node.kind === 'call') {
-			const callee = node.children[0];
-			if (callee.kind !== 'typeident') {
-				checkCall(node);
-				return;
-			}
-			if (isNumericType(callee.symbol.type))
-				return checkScalarCtorArg(callee.symbol.type, node);
+		if (node.kind === 'call' && node.children[0].kind !== 'typeident') {
+			checkCall(node);
+			return;
 		}
 		if (node.kind === 'fn' || node.kind === '~' || node.kind === 'negate') return;
 		for (const child of childNodes(node))
@@ -707,7 +701,11 @@ export function checker({
 				} else if (fn.family === 'buffer') return;
 				else if (fn.family === 'vector') checkEach(argumentNodes(node.children[1]));
 				else if (fn.family === 'data') checkDataCtorArg(fn, node);
-				else checkScalarCtorArg(fn, node);
+				else if (isNumericType(fn)) {
+					const args = node.children[1];
+					if (args && args.kind !== ',') checkArgumentOperands(args);
+					if (threadArgCount) checkScalarCtorArg(fn, node, resolver);
+				}
 				return;
 			}
 			error(`This expression is not callable`, node);
@@ -3076,7 +3074,7 @@ export function checker({
 		if (seen.has(node)) return;
 		seen.add(node);
 		if (node.kind === 'fn' && node.typeParameters?.length) template = true;
-		checkCtorOperands(node, resolver, template);
+		checkCtorOperands(node, resolver, stage, template);
 		if (node.kind === '->') checkThread(node);
 		else checkZeroArityCall(node, stage);
 		if (!template && !stage && isCallSite(node))

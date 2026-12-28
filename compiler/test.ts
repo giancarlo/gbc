@@ -986,6 +986,29 @@ export default spec('Language Reference', s => {
 		a.equal(result.checkpoint.done, true);
 	});
 
+	s.test('Int32 checks arguments in nested dispatch arms', (a: TestApi) => {
+		const source = (arg: string) => `type Item = [ value: Int32 | String ];
+read = (x: Int32 | Item): Int32 {
+	x >> Int32 { $ } | Item { $.value >> Int32 { $ } | String { Int32(${arg}) } }
+};
+main { read([ value = 'foo' ]) >> out }`;
+		const program = Program();
+		for (const arg of ["'foo'", '$']) {
+			const src = source(arg);
+			const result = program.compile(src);
+			a.equal(result.errors.length, 1);
+			a.ok(result.errors[0]?.message.includes('Cannot convert'));
+			a.equal(result.errors[0]?.position.start, src.indexOf(`Int32(${arg})`));
+			a.ok(!result.bytes);
+		}
+		const result = program.compile(source('1.5'));
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+		a.equalValues(output, ['1']);
+	});
+
 	([
 		["Int32 { 'hello' } | Bool { 1 }", ['hello', '1', '99']],
 		["Int32 { 1 } | Bool { 'hello' }", ['1', 'hello', '99']],
@@ -8760,6 +8783,14 @@ main { a = Array<Int32>(1); a >> forward >> consume >> out }`,
 			src: `Int32(2.5)`,
 			ast: `(call typeident 2.5)`,
 			out: ['2'],
+		});
+		compileError({
+			src: `main { 'foo' -> Int32() >> out }`,
+			expected: 'Cannot convert',
+		});
+		compileError({
+			src: `main { 1 -> Int32(1.5) >> out }`,
+			expected: 'takes a single numeric value',
 		});
 		compileError({
 			src: `main { Int64('hello') >> out }`,
