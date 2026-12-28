@@ -929,6 +929,42 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		}
 	});
 
+	s.test('copies binary files with process inputs on native and Node Wasm', (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-copy-'));
+		try {
+			const source = join(cwd, 'π input');
+			const dest = join(cwd, 'dest');
+			const bytes = Buffer.from([0xff, 0, 10, 0x80, 1]);
+			const env = { ...process.env, GB_LABEL: 'π:' };
+			writeFileSync(join(cwd, 'copy.gb'), `copy = (src: String, dest: String): Void {
+					@fs.read(src, 1024) >> Buffer<Uint8> { @fs.write(dest, $) >> out }
+						| Error { 'read-error' >> out; runtime.exit(2) }
+				};
+				main {
+					runtime.env('GB_LABEL') >> String { $ >> out } | Error { '-' >> out };
+					runtime.args() >> Array<String> { copy(get($, 0), get($, 1)) } | Error { 'args-error' >> out }
+				}`);
+			execFileSync(process.execPath, [executable, 'build', '--native', '--outdir', cwd, 'copy.gb'], { cwd });
+			for (const [command, ...args] of [[join(cwd, 'copy')], [process.execPath, executable, 'run', 'copy.gb', '--']] as const) {
+				const run = () => spawnSync(command, [...args, 'π input', 'dest'], { cwd, env, encoding: 'utf8' });
+				writeFileSync(dest, 'preserve');
+				const missing = run();
+				a.equal(missing.status, 2);
+				a.equal(missing.stdout, 'π:read-error');
+				a.equal(missing.stderr, '');
+				a.equal(readFileSync(dest, 'utf8'), 'preserve');
+				writeFileSync(source, bytes);
+				const retry = run();
+				a.equal(retry.status, 0);
+				a.equal(retry.stdout, 'π:5');
+				a.equal(retry.stderr, '');
+				a.ok(readFileSync(dest).equals(bytes));
+				unlinkSync(source);
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
 	s.test('reads Unix and monotonic milliseconds on native and Node Wasm', (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-clocks-'));
 		try {

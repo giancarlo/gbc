@@ -1605,6 +1605,7 @@ ${members.join('\n')}
 			}
 			runtime.add(referenceRuntime);
 			runtime.add('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)');
+			runtime.add(memchr);
 			runtime.add(nativeFile);
 			const read = name === 'readFileHost';
 			const count = register(`call i32 @gb.file(ptr ${source}, i32 ${length(path)}, ptr ${data}, i32 ${length(bytes, read)}, i1 ${read})`);
@@ -2546,7 +2547,7 @@ failure:
 
 const memchr = 'declare ptr @memchr(ptr, i32, i64)';
 
-const nativeFile = `${memchr}
+const nativeFile = `
 declare ptr @malloc(i64)
 declare ptr @fopen(ptr, ptr)
 declare i64 @fread(ptr, i64, i64, ptr)
