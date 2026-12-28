@@ -487,6 +487,22 @@ read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value >> Int32 { $
 main { read([ value = 7 ]) >> out; read([ value = 'foo' ]) >> out }`, ['7', '0']);
 	});
 
+	for (const float of ['Float64', 'Float32']) {
+		s.test(`nested dispatch preserves specialized ${float} inputs`, (a: TestApi) => {
+			const zero = float === 'Float64' ? '0.0' : 'Float32(0)';
+			const dispatch = `x >> ${float} { $ } | Item { $.value >> ${float} { $ } | String { ${zero} } }`;
+			checkBorrowedCall(a, `type Item = [ value: ${float} | String ];
+read = (x: ${float} | Item): ${float} { ${dispatch} };
+increment = (x: ${float} | Item): ${float} { (${dispatch}) + ${float}(1) };
+main {
+	read([ value = 'foo' ]) >> out;
+	read([ value = ${float}(2.5) ]) >> out;
+	read(${float}(3.5)) >> out;
+	increment([ value = 'foo' ]) >> out
+}`, ['0', '2.5', '3.5', '1']);
+		});
+	}
+
 	s.test('direct union calls tag projected union fields', (a: TestApi) => {
 		checkBorrowedCall(a, `type Item = [ value: Int32 | String ];
 read = (x: Int32 | Item): Int32 { x >> Int32 { $ } | Item { $.value >> Int32 { $ } | String { length($) } } };

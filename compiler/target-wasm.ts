@@ -6938,17 +6938,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		for (const ds of dispatchStages) {
 			if (ds.kind !== 'fn') continue;
-			const dispatchType = stageDispatchType(ds);
-			if (!dispatchType) continue;
-			const armMember = isUnion ? dispatchType : inputType;
-			emitDispatchMatch(
-				dispatchType,
+			const dispatchType = emitDispatchMatch(
+				ds,
 				inputType,
 				isUnion,
 				valueLocal,
 				tagLocal,
 				fn,
 			);
+			if (!dispatchType) continue;
+			const armMember = isUnion ? dispatchType : inputType;
 			fn.body.push(OP_IF);
 			fn.body.push(0x40);
 			fn.blockDepth++;
@@ -6995,13 +6994,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	// Push an i32 boolean: does the dispatched value match this arm's type?
 	function emitDispatchMatch(
-		dispatchType: ResolvedType,
+		stage: NodeMap['fn'],
 		inputType: Type,
 		isUnion: boolean,
 		valueLocal: number,
 		tagLocal: number,
 		fn: FuncBuilder,
-	): void {
+	): ResolvedType | undefined {
+		const dispatchType = stageDispatchType(stage);
+		if (!dispatchType) return;
 		if (dispatchType.family === 'literal') {
 			fn.body.push(OP_LOCAL_GET);
 			uleb128(valueLocal, fn.body);
@@ -7014,7 +7015,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				dataImm(dispatchType.value, fn);
 			else sleb128(0, fn.body);
 			fn.body.push(0x46); // i32.eq
-			return;
+			return dispatchType;
 		}
 		if (!isUnion) {
 			const matches =
@@ -7022,17 +7023,18 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				(inputType.kind === 'type' &&
 					inputType.family === dispatchType.family &&
 					inputType.name === dispatchType.name);
-			fn.body.push(OP_I32_CONST);
-			sleb128(matches ? 1 : 0, fn.body);
-			return;
+			if (!matches) return;
+			fn.body.push(OP_I32_CONST, 1);
+			return dispatchType;
 		}
 		const ids = matchingTags(inputType, dispatchType);
 		if (namedData(dispatchType) && ids.length === 0) {
 			fn.body.push(OP_I32_CONST);
 			sleb128(0, fn.body);
-			return;
+			return dispatchType;
 		}
 		emitTagAnyMatch(ids, tagLocal, fn);
+		return dispatchType;
 	}
 
 	function emitHostStage(stage: Node, fn: FuncBuilder): Type {
