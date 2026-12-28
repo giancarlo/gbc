@@ -60,7 +60,7 @@ export function preparedInput(input: ProgramInput): PreparedProgram {
 }
 
 export type ThreadResolution = {
-	readonly target: Readonly<SymbolMap['function']>;
+	readonly target?: Readonly<SymbolMap['function']>;
 	readonly output: Type;
 	readonly classification: ReturnType<typeof classifyEmission>;
 };
@@ -123,7 +123,12 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 		select: ResolutionContext['selectOverload'],
 		environment: SpecializationEnvironment,
 	): ThreadResolution | undefined {
-		const declared = resolveFunction(call.children[0]);
+		const callee = call.children[0];
+		if (callee.kind === 'typeident' && isNumericType(typeOf(callee.symbol, environment))) {
+			const output = resolveType(call);
+			return { output, classification: classifyEmission(fixedEmissionType([output])) };
+		}
+		const declared = resolveFunction(callee);
 		if (!declared) return;
 		const target = semantic.selectCallFunction(declared, call.children[1], resolveType, select) ?? declared;
 		const argTypes = semantic.callArgumentTypes(target, call.children[1], resolveType);
@@ -137,7 +142,7 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 	function needsCarrierBinding(stage: NodeMap['call'], resolved: ThreadResolution, type: Type) {
 		const { cardinality, mayEmitVoid } = resolved.classification;
 		return cardinality === 'zero' || mayEmitVoid ||
-			(!!stage.children[1] && !resolved.target.parameters && type.kind === 'type' && type.family === 'unknown');
+			(!!stage.children[1] && !resolved.target?.parameters && type.kind === 'type' && type.family === 'unknown');
 	}
 
 	function prepareThread(

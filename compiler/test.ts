@@ -3543,6 +3543,26 @@ id = { $ };`;
 		}
 	});
 
+	s.test('numeric thread stages convert the carrier once and reject invalid arguments', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const program = Program({ debug });
+			for (const [stage, message] of [
+				["'abc' -> Int32()", 'Cannot convert'],
+				['1.5 -> Int32(2)', 'takes a single numeric value'],
+			] as const) {
+				const { errors } = program.compile(`main { ${stage} >> out }`);
+				a.ok(errors.some(error => error.message.includes(message)));
+			}
+			const { errors, bytes } = program.compile(`mark = (): Int32 { 'once' >> out; next 2 };
+main { 1.5 -> Int32() >> out; mark() -> Uint32() -> Float64() >> out }`);
+			a.equalValues(errors, []);
+			a.assert(bytes);
+			const output: string[] = [];
+			runWasm(bytes, value => output.push(value));
+			a.equalValues(output, ['1', 'once', '2']);
+		}
+	});
+
 	s.test('thread preparation preserves effect ordering and evaluates retained carriers once', (a: TestApi) => {
 		const source = `mark = (n: Int32): Int32 { n >> out; next n };
 touch = (n: Int32, extra: Int32): Void { (n + extra) >> out };
@@ -4923,17 +4943,17 @@ export int64s = (): Buffer<Int64> { integers };`;
 		},
 	);
 
-	s.test('direct and bound conversions preserve origins through overflow and allocation failures', (a: TestApi) => {
+	s.test('direct, bound and threaded conversions preserve origins through overflow and allocation failures', (a: TestApi) => {
 		for (const from of ['Float32', 'Float64']) for (const sign of ['Int', 'Uint'])
 		for (const bits of [8, 16, 32, 64])
-		for (const direct of [false, true]) {
+		for (const mode of ['bound', 'direct', 'thread']) {
 			const target = sign + bits;
 			const limit = 2 ** (bits - (sign === 'Int' ? 1 : 0));
 			const source = `convert = (value: ${from}): own ${target} | NumericOverflow | OutOfMemory {
-	${target}(value)
+	${mode === 'thread' ? `value -> ${target}()` : `${target}(value)`}
 };
 export probe = (value: ${from}) {
-	${direct ? 'convert(value)' : 'result = convert(value); result'} >> ${target} { ($ == ${target}(1) ? 'one' : 'invalid') >> out }
+	${mode !== 'bound' ? 'convert(value)' : 'result = convert(value); result'} >> ${target} { ($ == ${target}(1) ? 'one' : 'invalid') >> out }
 		| NumericOverflow {
 			(origin($).file == 'conversion.gb' && origin($).fn == 'convert' && origin($).line == 2 ? $.operation : 'bad origin') >> out
 		}

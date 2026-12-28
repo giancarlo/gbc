@@ -919,13 +919,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	const lexicalNames = new WeakMap<Node, string>();
 	const inlineOrigins = new WeakMap<Node, string>();
+	function inlineOriginKey(node: Node): Node {
+		return node.kind === 'call' && node.children[0].kind === 'typeident' ? node.children[0] : node;
+	}
+
 	function recordInlineOrigin(source: NodeMap['fn']): string | undefined {
 		const name = lexicalNames.get(source) ?? source.symbol.name;
 		if (!name || inlineOrigins.has(source)) return name;
 		inlineOrigins.set(source, name);
 		const visit = (node: Node): void => {
 			if (node.kind === '/' || node.kind === '%' || node.kind === 'call')
-				inlineOrigins.set(node, name);
+				inlineOrigins.set(inlineOriginKey(node), name);
 			for (const child of childNodes(node)) if (child) visit(child);
 		};
 		for (const stmt of source.statements ?? []) visit(stmt);
@@ -933,7 +937,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function runtimeFrame(name: string, node: Node, fn: FuncBuilder): number {
-		return staticFramePtr(name, inlineOrigins.get(node) ?? fn.name ?? 'main', node.line + 1, sourceFileOf(node));
+		return staticFramePtr(name, inlineOrigins.get(inlineOriginKey(node)) ?? fn.name ?? 'main', node.line + 1, sourceFileOf(node));
 	}
 
 	function sourceFileOf(node: Node): string {
