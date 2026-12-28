@@ -135,7 +135,7 @@ declare const WebAssembly: {
 	Instance: new (module: unknown, imports: object) => { exports: { main(): void } };
 	Module: {
 		new (bytes: Uint8Array): unknown;
-		imports(module: unknown): { name: string }[];
+		imports(module: unknown): { module: string; name: string }[];
 	};
 };
 
@@ -4278,8 +4278,21 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		const args = `runtime.args() >> Array<String> { get($, 1) >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out };`;
 		const env = `runtime.env('key') >> String { $ >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out }
 			| InvalidRange { 'I' >> out } | NotFound { 'N' >> out };`;
-		const result = Program().compile(`main { ${args.repeat(3)} ${env.repeat(2)} 'ok' >> out }`);
+		const source = `main { ${args.repeat(3)} ${env.repeat(2)} 'ok' >> out }`;
+		const result = Program().compile(source);
+		const { ir } = Program().compile(source, { target: 'llvm-wasm' });
+		a.assert(ir);
+		for (const [name, signature] of [
+			['argumentCountHost', ''],
+			['argumentHost', 'i32, ptr, ptr'],
+			['environmentHost', 'ptr, ptr, ptr, ptr'],
+		] as const) {
+			a.ok(ir.includes(`declare i32 @${name}(${signature}) "wasm-import-module"="env" "wasm-import-name"="${name}"`));
+		}
 		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		a.equalValues(WebAssembly.Module.imports(new WebAssembly.Module(result.bytes))
+			.map(i => i.module + '.' + i.name).sort(),
+			['env.argumentCountHost', 'env.argumentHost', 'env.environmentHost', 'env.out_buffer']);
 		let output = '';
 		const write = (chunk: string) => { output += chunk; };
 		runWasm(result.bytes, write);

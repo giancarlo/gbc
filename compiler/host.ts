@@ -1,3 +1,5 @@
+import { createWasmTransfers, WASM_HOST_STATUS } from '@cxl/gbc.sdk';
+
 declare class TextDecoder {
 	constructor(label?: string, options?: { ignoreBOM: boolean; fatal: boolean });
 	decode(input: Uint8Array): string;
@@ -100,10 +102,7 @@ export interface HostOptions extends ByteStreams {
 	env?(name: string): string | undefined;
 }
 
-const unsupported = -1;
-const invalidRange = -2;
-const ioError = -3;
-const notFound = -4;
+const { unsupported, invalidRange, ioError, notFound } = WASM_HOST_STATUS;
 
 function transferSize(name: keyof ByteStreams, capacity: number, length: number) {
 	return name === 'stdin' || name === 'readFile' ? capacity : length;
@@ -140,50 +139,7 @@ function readClock(clock: 'wall' | 'monotonic'): number {
 }
 
 function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) => void, streams: HostOptions = {}) {
-	function region(pointer: number, data = pointer + 8, string = false) {
-		const memory = bound.memory?.buffer;
-		if (!memory || !Number.isInteger(pointer) || !Number.isInteger(data) ||
-			pointer < 0 || pointer % 4 || data < pointer + 8 || data > memory.byteLength) return;
-		const header = new DataView(memory, pointer, 8);
-		const length = header.getUint32(0, true);
-		const capacity = string ? length : header.getUint32(4, true);
-		if (length > capacity || capacity > memory.byteLength - data || capacity > 0x7fffffff) return;
-		return { memory, header, length, capacity, data };
-	}
-
-	let encoder: TextEncoder | undefined;
-	function lookup(index: number | undefined, name: number, pointer: number, nameData?: number, data?: number) {
-		const output = region(pointer, data);
-		if (!output) return invalidRange;
-		try {
-			let value: string | undefined;
-			if (index !== undefined) {
-				const args = streams.args;
-				if (!args) return unsupported;
-				if (index < 0 || index >= args.length) return invalidRange;
-				value = args[index];
-			} else {
-				if (!streams.env) return unsupported;
-				const input = region(name, nameData, true);
-				if (!input?.length) return invalidRange;
-				const key = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-					.decode(new Uint8Array(input.memory, input.data, input.length));
-				if (key.includes('\0') || key.includes('=')) return invalidRange;
-				value = streams.env(key);
-				if (value === undefined) return notFound;
-			}
-			if (typeof value !== 'string' || output.memory !== bound.memory?.buffer) return ioError;
-			const bytes = (encoder ??= new TextEncoder()).encode(value);
-			if (bytes.length > 0x7fffffff - 8) return ioError;
-			if (output.capacity) {
-				if (output.capacity !== bytes.length || output.length !== bytes.length) return ioError;
-				new Uint8Array(output.memory, output.data, bytes.length).set(bytes);
-			}
-			return bytes.length;
-		} catch {
-			return ioError;
-		}
-	}
+	const { region, readString, writeString } = createWasmTransfers(bound);
 
 	function transfer(name: keyof ByteStreams, pointer: number, payload?: number, path = ''): number {
 		const buffer = region(pointer, payload);
@@ -238,9 +194,24 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 				return ioError;
 			}
 		},
-		argumentHost: (index: number, pointer: number, data?: number) => lookup(index, 0, pointer, undefined, data),
+		argumentHost: (index: number, pointer: number, data?: number) =>
+			writeString(pointer, data, () => {
+				const args = streams.args;
+				if (!args) return unsupported;
+				if (index < 0 || index >= args.length) return invalidRange;
+				const value = args[index];
+				return typeof value === 'string' ? value : ioError;
+			}),
 		environmentHost: (name: number, pointer: number, nameData?: number, data?: number) =>
-			lookup(undefined, name, pointer, nameData, data),
+			writeString(pointer, data, () => {
+				if (!streams.env) return unsupported;
+				const key = readString(name, nameData);
+				if (typeof key !== 'string') return key;
+				if (!key || key.includes('\0') || key.includes('=')) return invalidRange;
+				const value = streams.env(key);
+				if (value === undefined) return notFound;
+				return typeof value === 'string' ? value : ioError;
+			}),
 		stdinHost: (pointer: number, data?: number) => transfer('stdin', pointer, data),
 		stdoutHost: (pointer: number, data?: number) => transfer('stdout', pointer, data),
 		stderrHost: (pointer: number, data?: number) => transfer('stderr', pointer, data),

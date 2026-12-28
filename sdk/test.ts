@@ -1,6 +1,8 @@
 import { testPipe } from './test-pipe.js';
 import { spec, type TestApi } from '@cxl/spec';
 import {
+	createWasmTransfers,
+	WASM_HOST_STATUS,
 	astChildNodes,
 	compileLlvm,
 	createSpecializations,
@@ -182,6 +184,40 @@ function moduleBytes(graphs: ModuleGraph[], objects: SerialObject[] = []) {
 }
 
 export default spec('sdk', s => {
+	s.test('Wasm string transfers validate bounds before lookup and retry without partial writes', a => {
+		const memory = { buffer: new ArrayBuffer(24) };
+		const { readString, writeString } = createWasmTransfers({ memory });
+		const header = new DataView(memory.buffer);
+		const bytes = new Uint8Array(memory.buffer, 20);
+		let calls = 0;
+		const lookup = () => { calls++; return '🌍'; };
+		a.equal(writeString(0, undefined, () => ''), 0);
+		a.equal(readString(0), '');
+		a.equal(writeString(0, undefined, lookup), 4);
+		header.setUint32(0, 4, true);
+		header.setUint32(4, 4, true);
+		for (const data of [7, 21, 25, 8.5]) {
+			a.equal(writeString(0, data, lookup), -2);
+			a.equal(readString(0, data), -2);
+		}
+		a.equal(writeString(1, undefined, lookup), -2);
+		a.equal(calls, 1);
+		a.equal(writeString(0, 20, () => WASM_HOST_STATUS.unsupported), -1);
+		a.equal(writeString(0, 20, () => WASM_HOST_STATUS.notFound), -4);
+		a.equal(writeString(0, 20, () => { throw new Error(); }), -3);
+		a.equal(writeString(0, 20, () => 'abc'), -3);
+		const original = memory.buffer;
+		a.equal(writeString(0, 20, () => {
+			memory.buffer = original.slice(0);
+			return 'abcd';
+		}), -3);
+		a.equalValues([...bytes], [0, 0, 0, 0]);
+		a.equal(writeString(0, 20, lookup), 4);
+		a.equal(readString(0, 20), '🌍');
+		new Uint8Array(memory.buffer)[20] = 255;
+		a.equal(readString(0, 20), -3);
+	});
+
 	s.test('owned LLVM pipe lifetime, rollback and unsupported targets', testPipe);
 	s.test('specialization reserves recursive identities and rolls back failed instances', a => {
 		const instances = createSpecializations<string, number>();
