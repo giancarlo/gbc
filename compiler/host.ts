@@ -95,9 +95,15 @@ export interface ByteStreams {
 	stderr?(bytes: Uint8Array): number;
 }
 
+export interface HostOptions extends ByteStreams {
+	args?: readonly string[];
+	env?(name: string): string | undefined;
+}
+
 const unsupported = -1;
 const invalidRange = -2;
 const ioError = -3;
+const notFound = -4;
 
 function transferSize(name: keyof ByteStreams, capacity: number, length: number) {
 	return name === 'stdin' || name === 'readFile' ? capacity : length;
@@ -133,7 +139,7 @@ function readClock(clock: 'wall' | 'monotonic'): number {
 	}
 }
 
-function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) => void, streams: ByteStreams = {}) {
+function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) => void, streams: HostOptions = {}) {
 	function region(pointer: number, data = pointer + 8, string = false) {
 		const memory = bound.memory?.buffer;
 		if (!memory || !Number.isInteger(pointer) || !Number.isInteger(data) ||
@@ -143,6 +149,40 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 		const capacity = string ? length : header.getUint32(4, true);
 		if (length > capacity || capacity > memory.byteLength - data || capacity > 0x7fffffff) return;
 		return { memory, header, length, capacity, data };
+	}
+
+	let encoder: TextEncoder | undefined;
+	function lookup(index: number | undefined, name: number, pointer: number, nameData?: number, data?: number) {
+		const output = region(pointer, data);
+		if (!output) return invalidRange;
+		try {
+			let value: string | undefined;
+			if (index !== undefined) {
+				const args = streams.args;
+				if (!args) return unsupported;
+				if (index < 0 || index >= args.length) return invalidRange;
+				value = args[index];
+			} else {
+				if (!streams.env) return unsupported;
+				const input = region(name, nameData, true);
+				if (!input?.length) return invalidRange;
+				const key = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+					.decode(new Uint8Array(input.memory, input.data, input.length));
+				if (key.includes('\0') || key.includes('=')) return invalidRange;
+				value = streams.env(key);
+				if (value === undefined) return notFound;
+			}
+			if (typeof value !== 'string' || output.memory !== bound.memory?.buffer) return ioError;
+			const bytes = (encoder ??= new TextEncoder()).encode(value);
+			if (bytes.length > 0x7fffffff - 8) return ioError;
+			if (output.capacity) {
+				if (output.capacity !== bytes.length || output.length !== bytes.length) return ioError;
+				new Uint8Array(output.memory, output.data, bytes.length).set(bytes);
+			}
+			return bytes.length;
+		} catch {
+			return ioError;
+		}
 	}
 
 	function transfer(name: keyof ByteStreams, pointer: number, payload?: number, path = ''): number {
@@ -189,6 +229,18 @@ function hostEnvironment(bound: { memory?: WasmMemory }, write: (chunk: string) 
 		readFileHost: file('readFile'),
 		writeFileHost: file('writeFile'),
 		randomHost: (pointer: number, data?: number) => transfer('random', pointer, data),
+		argumentCountHost() {
+			try {
+				const count = streams.args?.length;
+				if (count === undefined) return unsupported;
+				return validCount(count, (0x7fffffff - 8) / 4) ? count : ioError;
+			} catch {
+				return ioError;
+			}
+		},
+		argumentHost: (index: number, pointer: number, data?: number) => lookup(index, 0, pointer, undefined, data),
+		environmentHost: (name: number, pointer: number, nameData?: number, data?: number) =>
+			lookup(undefined, name, pointer, nameData, data),
 		stdinHost: (pointer: number, data?: number) => transfer('stdin', pointer, data),
 		stdoutHost: (pointer: number, data?: number) => transfer('stdout', pointer, data),
 		stderrHost: (pointer: number, data?: number) => transfer('stderr', pointer, data),
@@ -233,7 +285,7 @@ export function validateWasmProgram(bytes: Uint8Array): void {
 export function instantiateWasm(
 	bytes: Uint8Array,
 	write: (chunk: string) => void = () => {},
-	streams?: ByteStreams,
+	streams?: HostOptions,
 ): WasmInstance {
 	const bound: { memory?: WasmMemory } = {};
 	const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
@@ -247,7 +299,7 @@ export function instantiateWasm(
 export function runWasm(
 	bytes: Uint8Array,
 	write: (chunk: string) => void = () => {},
-	streams?: ByteStreams,
+	streams?: HostOptions,
 ): RunResult {
 	const instance = instantiateWasm(bytes, write, streams);
 	const memory = instance.exports.memory;

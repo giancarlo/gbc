@@ -353,6 +353,7 @@ export function parse(
 			returnType: type.symbol.returnType,
 			returnTypes: type.symbol.returnTypes,
 			returnVariants: type.symbol.returnVariants,
+			returnOwnership: type.symbol.returnOwnership,
 			returnOwnerships: type.symbol.returnOwnerships,
 			returnVariantOwnerships: type.symbol.returnVariantOwnerships,
 		});

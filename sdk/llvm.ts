@@ -1463,6 +1463,44 @@ ${members.join('\n')}
 			return emitBuiltin(bound, node, args, delayed);
 		}
 
+		function processOperation(name: NonNullable<CheckedCall<Node>['process']>, args: readonly Value[], node: Node): Value {
+			const [key, output] = args;
+			if (name === 'argumentCountHost') {
+				if (target === 'wasm32') {
+					runtime.add('declare i32 @argumentCountHost() "wasm-import-module"="env" "wasm-import-name"="argumentCountHost"');
+					return value('i32', 'call i32 @argumentCountHost()');
+				}
+				runtime.add(nativeArguments);
+				return value('i32', 'load i32, ptr @gb.argc');
+			}
+			if (!key) return unsupported(node);
+			if (name === 'processString') return { ...key, heap: facts?.types.get(node) };
+			if (!output) return unsupported(node);
+			const data = payload(output.operand);
+			if (target === 'wasm32') {
+				const env = name === 'environmentHost';
+				const types = env ? 'ptr, ptr, ptr, ptr' : 'i32, ptr, ptr';
+				runtime.add(`declare i32 @${name}(${types}) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
+				const input = env ? `ptr ${header(key.operand)}` : `i32 ${key.operand}`;
+				const extra = env ? `, ptr ${payload(key.operand)}` : '';
+				return value('i32', `call i32 @${name}(${input}, ptr ${header(output.operand)}${extra}, ptr ${data})`);
+			}
+			runtime.add('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)');
+			runtime.add(nativeLookup);
+			const destination = `ptr ${data}, i32 ${length(output, true)}`;
+			if (name === 'environmentHost') {
+				runtime.add(memchr);
+				runtime.add(nativeEnvironment);
+				return value('i32', `call i32 @gb.environment(ptr ${payload(key.operand)}, i32 ${length(key)}, ${destination})`);
+			}
+			runtime.add(nativeArguments);
+			const argv = register('load ptr, ptr @gb.argv');
+			const index = register(`add i32 ${key.operand}, 1`);
+			const slot = register(`getelementptr ptr, ptr ${argv}, i32 ${index}`);
+			const argument = register(`load ptr, ptr ${slot}`);
+			return value('i32', `call i32 @gb.lookup(ptr ${argument}, ${destination})`);
+		}
+
 		function emitClock(clock: NonNullable<CheckedCall<Node>['clock']>): Value {
 			const wall = clock === 'wallHost';
 			if (target === 'wasm32') {
@@ -1607,6 +1645,7 @@ ${members.join('\n')}
 		}
 
 		function emitBuiltin(bound: CheckedCall<Node>, node: Node, args: readonly Value[], delayed?: Node): Value | undefined {
+			if (bound.process) return processOperation(bound.process, args, node);
 			if (bound.clock) return emitClock(bound.clock);
 			if (bound.resource) return emitResource(bound.resource, node, args[0]);
 			if (bound.file) return emitFileHost(bound.file, args[0] ?? unsupported(node), args[1] ?? unsupported(node));
@@ -2336,9 +2375,14 @@ ${members.join('\n')}
 				}
 				instruction('ret void');
 			} else {
-				for (const { definition, initial } of plan.globals) {
+				for (const { definition, initial, once } of plan.globals) {
 					if (initial !== (phase === 'initial')) continue;
-					statementScope(definition, () => storeGlobal(definition.symbol, expr(definition.value), definition));
+					const init = () => statementScope(definition, () => storeGlobal(definition.symbol, expr(definition.value), definition));
+					if (once && target === 'wasm32') {
+						const global = globals.get(definition.symbol) ?? unsupported(definition);
+						const prior = register(`load ptr, ptr ${global.name}`);
+						branches(register(`icmp eq ptr ${prior}, null`), init, () => {});
+					} else init();
 				}
 				if (phase !== 'initial') for (const statements of plan.statements) {
 					scoped(() => {
@@ -2381,6 +2425,12 @@ ${members.join('\n')}
 
 		if (phase && entry) emitPhase(phase, entry);
 		else emitFunctionBody();
+		if (isMain && runtime.has(nativeArguments)) {
+			lines[0] = 'define i32 @main(i32 %argc, ptr %argv) {';
+			allocations.unshift('  %nonempty = icmp sgt i32 %argc, 0', '  %tail = sub i32 %argc, 1',
+				'  %count = select i1 %nonempty, i32 %tail, i32 0',
+				'  store i32 %count, ptr @gb.argc', '  store ptr %argv, ptr @gb.argv');
+		}
 		lines.splice(2, 0, ...allocations);
 		lines.push('}');
 		return lines.join('\n');
@@ -2423,7 +2473,7 @@ ${members.join('\n')}
 		} else emitEntry('main', 'main', main?.statements);
 		if (constructors.length) runtime.add(
 			`@llvm.global_ctors = appending global [${constructors.length} x { i32, ptr, ptr }] [${constructors.join(', ')}]`);
-		if ([...globals.values()].some(global => hasHeap(global.type))) {
+		if (target === 'native' && [...globals.values()].some(global => hasHeap(global.type))) {
 			emitEntry('gb.dispose', 'dispose');
 			runtime.add('@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @gb.dispose, ptr null }]');
 		}
@@ -2595,6 +2645,65 @@ check:
   br i1 %last, label %done, label %fill
 done:
   ret i32 %length
+}`;
+
+const nativeArguments = `@gb.argc = internal global i32 -1
+@gb.argv = internal global ptr null`;
+
+const nativeLookup = `declare i64 @strlen(ptr)
+define internal i32 @gb.lookup(ptr %value, ptr %data, i32 %capacity) {
+entry:
+  %missing = icmp eq ptr %value, null
+  br i1 %missing, label %absent, label %measure
+absent:
+  ret i32 -4
+measure:
+  %size = call i64 @strlen(ptr %value)
+  %large = icmp ugt i64 %size, 2147483639
+  br i1 %large, label %fail, label %check
+check:
+  %length = trunc i64 %size to i32
+  %query = icmp eq i32 %capacity, 0
+  br i1 %query, label %done, label %verify
+verify:
+  %same = icmp eq i32 %length, %capacity
+  br i1 %same, label %copy, label %fail
+copy:
+  call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %value, i64 %size, i1 false)
+  br label %done
+done:
+  ret i32 %length
+fail:
+  ret i32 -3
+}`;
+
+const nativeEnvironment = `declare ptr @getenv(ptr)
+define internal i32 @gb.environment(ptr %name, i32 %length, ptr %data, i32 %capacity) {
+entry:
+  %size = zext i32 %length to i64
+  %empty = icmp eq i32 %length, 0
+  %nul = call ptr @memchr(ptr %name, i32 0, i64 %size)
+  %equals = call ptr @memchr(ptr %name, i32 61, i64 %size)
+  %hasnul = icmp ne ptr %nul, null
+  %hasequals = icmp ne ptr %equals, null
+  %bad = or i1 %hasnul, %hasequals
+  %invalid = or i1 %bad, %empty
+  br i1 %invalid, label %reject, label %allocate
+reject:
+  ret i32 -2
+allocate:
+  %bytes = add i64 %size, 1
+  %key = call ptr @calloc(i64 1, i64 %bytes)
+  %failed = icmp eq ptr %key, null
+  br i1 %failed, label %fail, label %read
+fail:
+  ret i32 -3
+read:
+  call void @llvm.memcpy.p0.p0.i64(ptr %key, ptr %name, i64 %size, i1 false)
+  %value = call ptr @getenv(ptr %key)
+  %result = call i32 @gb.lookup(ptr %value, ptr %data, i32 %capacity)
+  call void @free(ptr %key)
+  ret i32 %result
 }`;
 
 const nativeWrite = `declare i64 @write(i32, ptr, i64)

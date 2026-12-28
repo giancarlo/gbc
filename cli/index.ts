@@ -55,7 +55,7 @@ function transferFile(path: string, bytes: Uint8Array, read: boolean): number {
 
 /** `gbc run x.gb | x.wasm` — compile if needed, then execute; each `out`
  * emission is a line. `main` is a run requirement. */
-function runCommand(files: string[], debug = false): number {
+function runCommand(files: string[], args: string[], debug = false): number {
 	for (const srcFile of files) {
 		let bytes: Uint8Array;
 		if (srcFile.endsWith('.wasm')) {
@@ -76,6 +76,8 @@ function runCommand(files: string[], debug = false): number {
 				readFile: (path, bytes) => transferFile(path, bytes, true),
 				writeFile: (path, bytes) => transferFile(path, bytes, false),
 				random: buffer => randomFillSync(buffer).length,
+				args,
+				env: name => Object.hasOwn(process.env, name) ? process.env[name] : undefined,
 				stdin: buffer => readSync(0, buffer, 0, buffer.length, null),
 				stdout: buffer => writeSync(1, buffer),
 				stderr: buffer => writeSync(2, buffer),
@@ -509,7 +511,10 @@ function parseArguments(args: string[]) {
 }
 
 const start = program('gbc', () => {
-	const options = parseArguments(process.argv.slice(2));
+	const argv = process.argv.slice(2);
+	const separator = argv.indexOf('--');
+	const prefix = separator < 0 ? undefined : parseArguments(argv.slice(0, separator));
+	const options = prefix?.$[0] === 'run' ? prefix : parseArguments(argv);
 	const [cmd, ...rest] = options.$;
 	const target = buildTarget(cmd, rest, options);
 	if (!target) {
@@ -517,7 +522,7 @@ const start = program('gbc', () => {
 		return;
 	}
 	if (cmd === 'run' && rest.length) {
-		process.exitCode = runCommand(rest, !!options.debug);
+		process.exitCode = runCommand(rest, separator < 0 ? [] : argv.slice(separator + 1), !!options.debug);
 		return;
 	}
 	if (cmd === 'build' && rest.length) {

@@ -43,6 +43,7 @@ export {
 } from './host.js';
 export type {
 	ByteStreams,
+	HostOptions,
 	TypedBufferViewConstructor,
 	WasmExportFunction,
 	WasmExports,

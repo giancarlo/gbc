@@ -15,6 +15,14 @@ function isFileHost(name: string | undefined): name is NonNullable<CheckedCall<N
 	return name === 'readFileHost' || name === 'writeFileHost';
 }
 
+function isClockHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['clock']> {
+	return name === 'monotonicHost' || name === 'wallHost';
+}
+
+function isProcessHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['process']> {
+	return name === 'argumentCountHost' || name === 'argumentHost' || name === 'environmentHost' || name === 'processString';
+}
+
 function isByteHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['stream']> {
 	return name === 'randomHost' || name === 'stdinHost' || name === 'stdoutHost' || name === 'stderrHost';
 }
@@ -515,7 +523,7 @@ function runtimeGlobals(declarations: readonly Node[]) {
 	});
 }
 
-type RuntimeGlobal = ReturnType<typeof runtimeGlobals>[number];
+type RuntimeGlobal = ReturnType<typeof runtimeGlobals>[number] & { once?: boolean };
 const standardGlobalCache = new WeakMap<readonly Node[], {
 	runtime: readonly RuntimeGlobal[];
 	initial: ReadonlyMap<Symbol, RuntimeGlobal>;
@@ -527,7 +535,9 @@ function standardGlobals(definitions: readonly Node[]) {
 	const runtime: RuntimeGlobal[] = [];
 	const initial = new Map<Symbol, RuntimeGlobal>();
 	for (const global of runtimeGlobals(definitions)) {
-		if (global.initial) initial.set(global.definition.symbol, global);
+		const symbol = global.definition.symbol;
+		if (global.initial) initial.set(symbol, global);
+		else if (isHeapType(symbol.type)) initial.set(symbol, { ...global, once: true });
 		else runtime.push(global);
 	}
 	const result = { runtime, initial };
@@ -747,8 +757,10 @@ export function prepareCheckedProgram(
 			const result = preparation.functionResult(target, typeArguments, BaseTypes.Void);
 			const emitted = emissionTypes(result);
 			if (options.standardExternals?.has(target)) {
-				if (target.name === 'monotonicHost' || target.name === 'wallHost')
+				if (isClockHost(target.name))
 					return { call: { ...bound, clock: target.name }, result: BaseTypes.Float64, emitted: [BaseTypes.Float64] };
+				if (isProcessHost(target.name))
+					return { call: { ...bound, process: target.name }, result: result.type, emitted };
 				if (isFileHost(target.name))
 					return { call: { ...bound, file: target.name }, result: BaseTypes.Int32, emitted: [BaseTypes.Int32] };
 				if (isByteHost(target.name))

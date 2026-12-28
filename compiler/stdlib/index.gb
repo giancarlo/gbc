@@ -150,11 +150,51 @@ export out =
 	| (e: Error) { out_buffer(String(e)) }
 	| (d) { d >> each >> out };
 
-export runtime = [ exit = exitHost, stack = stack ];
-
 type Unsupported = Error;
 type InvalidRange = Error;
 type IoError = Error;
+type NotFound = Error;
+
+external argumentCountHost: (): Int32;
+external argumentHost: (index: Int32, bytes: var Buffer<Uint8>): Int32;
+external environmentHost: (name: String, bytes: var Buffer<Uint8>): Int32;
+external processString: (bytes: own Buffer<Uint8>): own String;
+
+internalArgumentValues = Array<Array<String> >(1);
+internalArgumentMissing = Unsupported();
+internalArgumentFailure = IoError();
+
+internalSaveArguments = (items: own Array<String>): Array<String> {
+	set(internalArgumentValues, 0, items);
+	next get(internalArgumentValues, 0)
+};
+
+internalReadArguments = (count: Int32): Array<String> | Unsupported | IoError {
+	items = Array<String>(count < 0 ? 0 : count);
+	query = Buffer<Uint8>(0);
+	loop >> (i: Int32) {
+		i >= count ? break;
+		n = argumentHost(i, query);
+		n < 0 ? break;
+		bytes = Buffer<Uint8>(n);
+		argumentHost(i, bytes) != n ? break;
+		set(items, i, processString(bytes))
+	};
+	next count == -1 ? internalArgumentMissing : length(items) != count ? internalArgumentFailure : internalSaveArguments(items)
+};
+
+internalProcessArgs = (): Array<String> | Unsupported | IoError {
+	length(internalArgumentValues) > 0 ? get(internalArgumentValues, 0) : internalReadArguments(argumentCountHost())
+};
+
+internalProcessEnv = (name: String): own String | NotFound | Unsupported | InvalidRange | IoError {
+	query = Buffer<Uint8>(0);
+	n = environmentHost(name, query);
+	bytes = Buffer<Uint8>(n < 0 ? 0 : n);
+	next n == -1 ? Unsupported() : n == -2 ? InvalidRange() : n == -4 ? NotFound() : n < 0 || environmentHost(name, bytes) != n ? IoError() : processString(bytes)
+};
+
+export runtime = [ exit = exitHost, stack = stack, args = internalProcessArgs, env = internalProcessEnv ];
 
 external stdinHost: (bytes: var Buffer<Uint8>): Int32;
 external stdoutHost: (bytes: Buffer<Uint8>): Int32;
@@ -172,7 +212,7 @@ export stderr = (bytes: Buffer<Uint8>): own Int32 | Unsupported | InvalidRange |
 	}
 };
 
-export stdin = (): { ...Buffer<Uint8> | Unsupported | InvalidRange | IoError } {
+export stdin = (): { ...own Buffer<Uint8> | Unsupported | InvalidRange | IoError } {
 	loop >> {
 		bytes = Buffer<Uint8>(4096);
 		n = stdinHost(bytes);

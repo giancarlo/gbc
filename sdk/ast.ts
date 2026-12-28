@@ -143,6 +143,7 @@ export interface CheckedCall<Node> {
 	readonly stream?: 'randomHost' | 'stdinHost' | 'stdoutHost' | 'stderrHost';
 	readonly resource?: 'pipeHost' | 'checkHost' | 'closeHost';
 	readonly file?: 'readFileHost' | 'writeFileHost';
+	readonly process?: 'argumentCountHost' | 'argumentHost' | 'environmentHost' | 'processString';
 }
 
 export interface CheckedThread<Node> {
@@ -180,6 +181,7 @@ export interface CheckedProgram<Context extends AstContext> {
 		readonly globals: readonly {
 			readonly definition: AstNodeMap<Context>['def'];
 			readonly initial: boolean;
+			readonly once?: boolean;
 		}[];
 		readonly statements: readonly (readonly AstNode<Context>[])[];
 		readonly exports?: readonly { readonly name: string; readonly target: number; readonly node: AstNodeMap<Context>['def'] }[];

@@ -4202,6 +4202,138 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		a.equal(tokens[5]?.line, 2);
 	});
 
+	s.test('runtime arguments are shared through typed dispatch', (a: TestApi) => {
+		for (const arm of [
+			"Array<String> { set($, 0, 'bad') }",
+			"(items: Array<String>) { set(items, 0, 'bad') }",
+			'Array<String> { takeItems($) }',
+			'Array<String> { takeItems([$]) }',
+			'Array<String> { $ >> takeItems }',
+			'(items: Array<String>) { takeItems(items) }',
+		]) {
+			const take = arm.includes('takeItems') ? 'takeItems = (a: own Array<String>): Void { length(a) >> out };' : '';
+			const source = `${take} main { runtime.args() >> ${arm} | Error { 'failed' >> out } }`;
+			const { errors } = Program().compile(source);
+			a.ok(errors.some(error => /borrow|mutable binding/.test(error.message)), arm);
+		}
+		for (const mode of ['var ', 'own ', '']) {
+			const body = mode === 'var ' ? "set(a, 0, 'bad')" : 'length(a) >> out';
+			const result = Program().compile(`change = (a: ${mode}Array<String>) { ${body} } | (n: Int32) { n >> out };
+				main { runtime.args() >> Array<String> { $ >> change } | Error { 'error' >> out } }`);
+			if (mode) a.ok(result.errors.some(error => /mutable access|shared borrow/.test(error.message)), mode);
+			else a.equalValues(result.errors, []);
+		}
+		for (const value of ['$', 'Array<String>(1)']) {
+			const result = Program().compile(`emit = (n: Int32): Void { n >> out };
+				main { runtime.args() >> Array<String> {
+					alias = emit(7) ?? ${value}; set(alias, 0, 'bad'); next 1
+				} | Error { 0 } >> out }`);
+			if (value === '$') a.ok(result.errors.some(error => error.message.includes('borrow')));
+			else a.equalValues(result.errors, []);
+		}
+		for (const pipeline of [
+			"Array<String> { alias = [$]; set(alias, 0, 'bad'); next 1 } | Error { 0 } >> out",
+			"Array<String> { alias = [$]; next alias -> set(0, 'bad') -> length() } | Error { 0 } >> out",
+			'Array<String> { a = $; b = [a]; takeItems(b); next 1 } | Error { 0 } >> out',
+			'Array<String> { $ } | Error { Array<String>(0) } >> takeItems',
+			'Array<String> { box = [items = $]; next length(box.items) } | Error { 0 } >> out',
+			'Array<String> { [items = $] } | Error { [items = Array<String>(0)] } >> (box) { length(box.items) >> out }',
+		]) {
+			const take = pipeline.includes('takeItems') ? 'takeItems = (a: own Array<String>): Void { length(a) >> out };' : '';
+			const result = Program().compile(`${take} main { runtime.args() >> ${pipeline} }`);
+			a.ok(result.errors.some(error => /borrow|mutable carrier/.test(error.message)), pipeline);
+		}
+		for (const [type, value] of [
+			['Array<String>', '[a]'], ['Array<String>', '[[a]]'], ['String', '[get(a, 0)]'],
+			['[item: String]', '[item = get(a, 0)]'],
+			['[items: Array<String>]', '[[items = a]]'],
+			['[items: Array<String>]', '[[[items = [a]]]]'],
+		]) {
+			const source = `claim = (a: Array<String>): own ${type} { ${value} };
+				main { runtime.args() >> Array<String> { length(claim($)) >> out } | Error { 'error' >> out } }`;
+			a.ok(Program().compile(source).errors.some(error => error.message.includes('borrow')), source);
+		}
+		for (const value of ['[items = a]', '[[items = a]]', '[items = Array<String>(1)]']) {
+			const source = `claim = (a: Array<String>, flag: Bool): own [items: Array<String>] {
+				flag ? ${value} : [items = Array<String>(0)]
+			};
+			main { runtime.args() >> Array<String> { length(claim($, true)) >> out } | Error { 'error' >> out } }`;
+			const result = Program().compile(source);
+			if (value.includes('= a')) a.ok(result.errors.some(e => e.message.includes('cannot embed borrowed')), source);
+			else a.equalValues(result.errors, []);
+		}
+		const local = Program().compile(`main {
+			runtime.args() >> Array<String> { a = Array<Int32>(1); next a -> set(0, length($)) -> get(0) }
+				| Error { 0 } >> out
+		}`);
+		a.assert(local.bytes, local.errors.map(e => e.message).join('; '));
+		let output = '';
+		runWasm(local.bytes, chunk => { output += chunk; }, { args: ['one'] });
+		a.equal(output, '1');
+		for (const op of ['argumentCountHost()', 'internalProcessArgs()', 'length(internalArgumentValues)'])
+			a.ok(Program().compile(`main { ${op} >> out }`).errors.length > 0);
+	});
+
+	s.test('runtime providers deny by default and recover without publishing partial arguments', (a: TestApi) => {
+		const args = `runtime.args() >> Array<String> { get($, 1) >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out };`;
+		const env = `runtime.env('key') >> String { $ >> out } | Unsupported { 'U' >> out } | IoError { 'E' >> out }
+			| InvalidRange { 'I' >> out } | NotFound { 'N' >> out };`;
+		const result = Program().compile(`main { ${args.repeat(3)} ${env.repeat(2)} 'ok' >> out }`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		let output = '';
+		const write = (chunk: string) => { output += chunk; };
+		runWasm(result.bytes, write);
+		a.equal(output, 'UUUUUok');
+		output = '';
+		let reads = 0, lookups = 0;
+		runWasm(result.bytes, write, {
+			args: ['one', 'two'],
+			env(name) {
+				if (!lookups++) throw new Error('retry');
+				return name;
+			},
+		});
+		a.equal(output, 'twotwotwoEkeyok');
+		output = '';
+		const values = ['one', 'two'];
+		Object.defineProperty(values, 1, { get() {
+			if (!reads++) throw new Error('retry');
+			return 'two';
+		} });
+		runWasm(result.bytes, chunk => {
+			write(chunk);
+			if (chunk === 'two') values.length = 0;
+		}, { args: values });
+		a.equal(output, 'EtwotwoUUok');
+	});
+
+	s.test('environment lookup checks memory and imports no argument operations', (a: TestApi) => {
+		const source = `export lookup = (name: String): Int32 {
+			runtime.env(name) >> String { length($) } | NotFound { -4 } | InvalidRange { -2 } | Unsupported { -1 } | IoError { -3 }
+		};`;
+		const result = Program({ sys: {
+			readFile: () => source, readBytes: () => new Uint8Array(),
+		} }).compileFile('env.gb');
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		a.equalValues(WebAssembly.Module.imports(new WebAssembly.Module(result.bytes)).map(i => i.name), ['environmentHost']);
+		let calls = 0;
+		const { memory, lookup } = instantiateWasm(result.bytes, undefined, {
+			env(name) { calls++; return name; },
+		}).exports;
+		a.assert(typeof lookup === 'function');
+		const p = memory.buffer.byteLength - 12;
+		const header = new DataView(memory.buffer, p);
+		header.setUint32(0, 5, true);
+		a.equal(lookup(p), -2);
+		a.equal(lookup(-1), -2);
+		header.setUint32(0, 1, true);
+		header.setUint8(8, 0);
+		a.equal(lookup(p), -2);
+		a.equal(calls, 0);
+		header.setUint8(8, 97);
+		a.equal(lookup(p), 1);
+	});
+
 	s.test('byte stream operations stay private and writer results must be consumed', (a: TestApi) => {
 		for (const source of [
 			"@fs.readFileHost('p', Buffer<Uint8>(1)) >> out",

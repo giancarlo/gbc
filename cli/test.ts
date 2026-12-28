@@ -894,6 +894,41 @@ export dbl = (n: Int32): Int32 { n * 2 };`,
 		a.equal(failures[0], '6 != 7');
 	});
 
+	s.test('shares process arguments and environment across native and Node Wasm', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-process-'));
+		try {
+			const path = join(directory, 'input.gb');
+			const args = ['two words', '', '🌍', '--llvm-wasm', '--'];
+			const env = { ...process.env, GB_EMPTY: '', GB_TEXT: 'café' };
+			const lookup = (name: string) => `runtime.env('${name}') >> String { '[' >> out; $ >> out; ']' >> out }
+				| NotFound { 'N' >> out } | InvalidRange { 'I' >> out } | IoError { 'E' >> out } | Unsupported { 'U' >> out };`;
+			const source = `count = (): Int32 { runtime.args() >> Array<String> { length($) } | Error { -1 } };
+				initial = count();
+				main {
+					initial >> out;
+					${args.map((_, i) => `runtime.args() >> Array<String> { length($) > ${i} ? get($, ${i}) : '-' } | Error { 'err' } >> out; ':' >> out;`).join('\n')}
+					${['', 'a=b', 'GB_MISSING_681', 'GB_EMPTY', 'GB_TEXT'].map(lookup).join('\n')}
+					count() >> out
+				}`;
+			writeFileSync(path, source);
+			const native = join(directory, 'input');
+			const wasm = join(directory, 'input.wasm');
+			const cli = (params: string[]) => execFileSync(process.execPath, [executable, ...params], { env, encoding: 'utf8' });
+			cli(['build', '--native', '--outdir', directory, path]);
+			for (const values of [args, []]) {
+				const expected = values.length ? '5two words::🌍:--llvm-wasm:--:IIN[][café]5' : '0-:-:-:-:-:IIN[][café]0';
+				a.equal(execFileSync(native, values, { env, encoding: 'utf8' }), expected);
+				a.equal(cli(['run', path, '--', ...values]), expected);
+			}
+			for (const flags of hasLinker ? [[], ['--llvm-wasm']] : [[]]) {
+				cli(['build', ...flags, '--outdir', directory, path]);
+				a.equal(cli(['run', wasm, '--', ...args]), '5two words::🌍:--llvm-wasm:--:IIN[][café]5');
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('reads Unix and monotonic milliseconds on native and Node Wasm', (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-clocks-'));
 		try {

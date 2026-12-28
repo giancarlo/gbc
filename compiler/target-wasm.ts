@@ -752,9 +752,8 @@ export interface LibraryObject {
 	relocs: ObjReloc[];
 }
 
-interface FuncBuilder {
+interface FuncBuilder extends ModuleType {
 	deferred?: NodeMap['fn'];
-	typeIdx: number;
 	body: number[];
 	locals: number[];
 	paramCount: number;
@@ -816,6 +815,7 @@ interface FuncBuilder {
 }
 
 export type CompileWasmOptions = ProgramInput & {
+	standardState?: ReadonlyMap<GbcSymbol, Node>;
 	standardExternals?: ReadonlySet<GbcSymbol>;
 	testMode?: boolean;
 	debugBuild?: boolean;
@@ -1065,7 +1065,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	const funcBuilders: FuncBuilder[] = [];
 	const allocBuilderIdx = funcBuilders.length;
 	const allocBuilder: FuncBuilder = {
-		typeIdx: typeIdx([I32], [I32]),
+		params: [I32],
+		results: [I32],
 		body: [],
 		locals: [],
 		paramCount: 1,
@@ -1078,7 +1079,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	funcBuilders.push(allocBuilder);
 	const streqBuilderIdx = funcBuilders.length;
 	const streqBuilder: FuncBuilder = {
-		typeIdx: typeIdx([I32, I32], [I32]),
+		params: [I32, I32],
+		results: [I32],
 		body: [],
 		locals: [I32, I32],
 		paramCount: 2,
@@ -1091,7 +1093,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	funcBuilders.push(streqBuilder);
 	const freeBuilderIdx = funcBuilders.length;
 	const freeBuilder: FuncBuilder = {
-		typeIdx: typeIdx([I32], []),
+		params: [I32],
+		results: [],
 		body: [],
 		locals: [I32],
 		paramCount: 1,
@@ -1106,7 +1109,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	// from the shadow region. Debug builds only.
 	const captureBuilderIdx = funcBuilders.length;
 	const captureBuilder: FuncBuilder = {
-		typeIdx: typeIdx([I32], [I32]),
+		params: [I32],
+		results: [I32],
 		body: [],
 		locals: [I32, I32],
 		paramCount: 1,
@@ -1473,6 +1477,24 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return numberLiteralType(value);
 	}
 
+	function initializeState(sym: GbcSymbol, init: Node, fn: FuncBuilder): number {
+		let index = globalIdx.get(sym);
+		if (index === undefined) {
+			index = globals.length;
+			globals.push({ type: I32, mutable: true, init: [OP_I32_CONST, 0] });
+			globalIdx.set(sym, index);
+		}
+		fn.relocTainted = true;
+		fn.body.push(OP_GLOBAL_GET);
+		uleb128(index, fn.body);
+		fn.body.push(OP_I32_EQZ, OP_IF, 0x40);
+		compileExpr(init, fn);
+		fn.body.push(OP_GLOBAL_SET);
+		uleb128(index, fn.body);
+		fn.body.push(OP_END);
+		return index;
+	}
+
 	function compileIdent(node: NodeMap['ident'], fn: FuncBuilder): Type {
 		const sym = node.symbol;
 		if (sym.kind === 'literal') {
@@ -1509,7 +1531,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				}
 				return typeOf(sym);
 			}
-			const gIdx = globalIdx.get(sym);
+			const init = options.standardState?.get(sym);
+			const gIdx = init ? initializeState(sym, init, fn) : globalIdx.get(sym);
 			if (gIdx !== undefined) {
 				fn.body.push(OP_GLOBAL_GET);
 				emitGlobalIdx(gIdx, sym, fn);
@@ -4733,6 +4756,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (disp) return disp;
 		if (calleeSym.kind === 'function' && !!(calleeSym.flags & Flags.External)) {
 			if (args) compileCallArgs(args, calleeSym, fn);
+			if (calleeSym.name === 'processString' && options.standardExternals?.has(calleeSym)) {
+				const bytes = allocLocal(fn, I32);
+				emitStoreLocal(bytes, fn);
+				emitLoadLocal(bytes, fn);
+				emitConst(1, fn);
+				fn.body.push(OP_I32_STORE, 2, 4);
+				emitLoadLocal(bytes, fn);
+				return BaseTypes.String;
+			}
 			const sig = fnSignature(calleeSym);
 			const field = calleeSym.name === 'monotonicHost' && options.standardExternals?.has(calleeSym)
 				? 'monotonicMilliseconds' : calleeSym.name;
@@ -7404,7 +7436,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			? wasmTypesOf(returnType)
 			: [];
 		const builder: FuncBuilder = {
-			typeIdx: typeIdx(paramTypes, resultTypes),
+			params: paramTypes,
+			results: resultTypes,
 			body: [],
 			locals: [],
 			paramCount: paramTypes.length,
@@ -8166,7 +8199,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (
 				child.kind === 'def' &&
 				child.value.kind !== 'fn' &&
-				!dispatchArms(child.value)
+				!dispatchArms(child.value) && !options.standardState?.has(child.symbol)
 			)
 				compileTopLevelDef(child);
 		}
@@ -8253,13 +8286,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				}
 				relocs.push({ kind: 'call', offset: fix.offset, sym: callee });
 			}
-			const t = types[b.typeIdx];
-			if (!ok || !t) continue;
+			if (!ok) continue;
 			relocs.sort((x, y) => x.offset - y.offset);
 			sink.push({
 				sym,
-				params: [...t.params],
-				results: [...t.results],
+				params: [...b.params],
+				results: [...b.results],
 				locals: [...b.locals],
 				code: [...b.body],
 				relocs,
@@ -8414,7 +8446,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	// Phase 4: compile main
 	const mainBuilder: FuncBuilder = {
-		typeIdx: typeIdx([], []),
+		params: [],
+		results: [],
 		body: [],
 		locals: [],
 		paramCount: 0,
@@ -8841,7 +8874,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		types,
 		imports,
 		functions: funcBuilders.map(b => ({
-			typeIdx: b.typeIdx,
+			// Intern signatures only after unreachable standard functions are removed.
+			typeIdx: typeIdx(b.params, b.results),
 			body: b.body,
 			locals: b.locals,
 			name: b.name,

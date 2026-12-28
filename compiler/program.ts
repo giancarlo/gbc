@@ -10,6 +10,7 @@ import {
 	Flags,
 	FrameAtIntrinsic,
 	FramesIntrinsic,
+	isHeapType,
 	OriginIntrinsic,
 	ProgramSymbolTable,
 	StackIntrinsic,
@@ -311,6 +312,7 @@ export function buildStdlibBundle(
 		setTraceTypes(BaseTypes.Trace, baseTypes['Frame']?.type);
 		const objects: LibraryObject[] = [];
 		compileWasm({
+			standardState: privateState(entry.module),
 			root: {
 				kind: 'root',
 				children: moduleDefs,
@@ -802,7 +804,16 @@ function materializeModules(
 
 const builtinSymbols = ProgramSymbolTable().globalScope;
 const builtinTypes = TypesSymbolTable().globalScope;
+function privateState(module: Module) {
+	const state = new Map<Symbol, Node>();
+	for (const node of module.root.children)
+		if (node.kind === 'def' && node.symbol.name.startsWith('internal') && isHeapType(node.symbol.type))
+			state.set(node.symbol, node.value);
+	return state;
+}
+
 let standardExternals = new Set<Symbol>();
+let standardState = new Map<Symbol, Node>();
 let stdlibEntrySymbols: Record<string, Symbol> = {};
 let stdlibEntryTypes: Record<string, TypeSymbol> = {};
 let stdlibSymbols: Record<string, Symbol> = {};
@@ -879,7 +890,7 @@ function initializeStdlib(bytes: Uint8Array): void {
 		new Set([entry, testEntry]),
 	);
 	stdlibEntrySymbols = {
-		...collectDefs(index).symbols,
+		...Object.fromEntries(Object.entries(collectDefs(index).symbols).filter(([name]) => !name.startsWith('internal'))),
 		...indexExports.symbols,
 		...namespaces,
 	};
@@ -888,6 +899,7 @@ function initializeStdlib(bytes: Uint8Array): void {
 		...indexExports.types,
 	};
 	standardExternals = externals(modules.values());
+	standardState = privateState(index);
 	collectStdlibModules(modules, test);
 	setDivByZero(stdlibEntryTypes['DivByZero']?.type);
 	setDivByZeroType(stdlibEntryTypes['DivByZero']?.type);
@@ -1052,7 +1064,7 @@ export function Program(options?: ProgramOptions) {
 					);
 					ir = compileLlvm(parsed.root, undefined, llvmTarget, modeOptions.nativeOS);
 				} else bytes = compileWasm({
-					standardExternals,
+					standardExternals, standardState,
 					prepared: prepareAst(parsed.root, testMode, modeOptions.moduleDefs),
 					testMode,
 					debugBuild,
@@ -1148,6 +1160,7 @@ export function Program(options?: ProgramOptions) {
 		});
 		const collectObjects = (prepared: ReturnType<typeof prepareAst>): void => {
 			compileWasm({
+				standardState,
 				prepared,
 				standardExternals,
 				sourcePaths,
@@ -1221,7 +1234,7 @@ export function Program(options?: ProgramOptions) {
 
 	function compileAst(root: Node, testMode = false): Uint8Array {
 		return compileWasm({
-			standardExternals,
+			standardExternals, standardState,
 			prepared: prepareAst(root, testMode),
 			testMode,
 			debugBuild: !!options?.debug,

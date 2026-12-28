@@ -26,7 +26,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
+import { argumentNodes, dataItems, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
@@ -89,6 +89,7 @@ export function checker({
 		callTypeBindings,
 	} = semantic;
 	const outputOwnershipChecked = new Set<SymbolMap['function']>();
+	const borrowedInputs = new WeakSet<Node>();
 	const ownershipBlocks = new Set<NodeMap['fn' | 'main' | 'test']>();
 
 	function checkEach(node: Node[]) {
@@ -1256,7 +1257,7 @@ export function checker({
 	// owned local, a fresh value, or a static literal — never a borrow, and
 	// never the same value twice.
 	function ownedHere(def: NodeMap['def']): boolean {
-		const v = def.value;
+		const v = collapsedValue(def.value);
 		if (v.kind === 'ident') return false;
 		const mode = expressionOwnership(v);
 		return mode !== 'borrow' && mode !== 'var' && isHeapType(resolver(v));
@@ -1299,52 +1300,56 @@ export function checker({
 				if (k) flagMovedUses(k, moved, borrowed);
 		}
 	}
+	function collapsedValue(node: Node): Node {
+		while (node.kind === 'data' && !node.nominal) {
+			const [first, second] = dataItems(node);
+			if (!first || second || first.kind === 'propdef') break;
+			node = first;
+		}
+		return node;
+	}
+
 	function walkEmbeds(
 		value: Node,
-		seen: Set<Symbol>,
-		owned: Set<Symbol>,
-		borrowed: Map<BorrowOrigin, ReadonlySet<Symbol>>,
+		owned: ReadonlySet<Symbol>,
 		onMove: (sym: Symbol, position: Position) => void,
 	): void {
-		if (value.kind !== 'data') return;
-		const inner = value.children[0];
-		const items = !inner
-			? []
-			: inner.kind === ','
-				? inner.children
-				: [inner];
-		// A single unlabeled non-nominal block collapses to its value — an
-		// alias, not a fresh record; nothing is embedded.
-		if (items.length === 1 && items[0]?.kind !== 'propdef' && !value.nominal)
-			return;
-		for (const item of items) {
-			const v = item.kind === 'propdef' ? item.value : item;
-			if (!v) continue;
-			if (v.kind === 'data') {
-				walkEmbeds(v, seen, owned, borrowed, onMove);
-				continue;
+		if (value.kind !== 'data' && value.kind !== '?' && value.kind !== '??') return;
+		const moves = new Map<Symbol, Position>();
+
+		function visit(input: Node, seen: Set<Symbol>, member: boolean): void {
+			const node = collapsedValue(input);
+			if (node.kind === '?' || node.kind === '??') {
+				const alternatives = node.kind === '?' ? node.children.slice(1) : node.children;
+				const joined = new Set<Symbol>();
+				for (const branch of alternatives) {
+					if (!branch) continue;
+					const path = new Set(seen);
+					visit(branch, path, member);
+					for (const symbol of path) joined.add(symbol);
+				}
+				for (const symbol of joined) seen.add(symbol);
+				return;
 			}
-			if (v.kind !== 'ident') continue;
-			const t = resolver(v);
-			if (!isHeapType(t)) continue;
-			const name = v.symbol.name ?? '';
-			if (seen.has(v.symbol)) {
-				error(
-					`"${name}" is embedded twice — a record member owns its value`,
-					v,
-				);
-				continue;
+			if (node.kind === 'data') {
+				for (const item of dataItems(node)) visit(itemValue(item), seen, true);
+				return;
 			}
-			seen.add(v.symbol);
-			if (owned.has(v.symbol)) {
-				onMove(v.symbol, v);
-				continue;
-			}
-			error(
-				`cannot embed borrowed "${name}" — record members own their values`,
-				v,
-			);
+			if (!member) return;
+			if (node.kind !== 'ident') return checkEmbeddedBorrow(node);
+			if (!isHeapType(resolver(node))) return;
+			const symbol = node.symbol;
+			const name = symbol.name ?? '';
+			if (seen.has(symbol))
+				error(`"${name}" is embedded twice — a record member owns its value`, node);
+			else if (!owned.has(symbol))
+				error(`cannot embed borrowed "${name}" — record members own their values`, node);
+			else moves.set(symbol, node);
+			seen.add(symbol);
 		}
+
+		visit(value, new Set(), false);
+		for (const [symbol, position] of moves) onMove(symbol, position);
 	}
 
 	function consumingMove(
@@ -1377,9 +1382,12 @@ export function checker({
 		const args = bindCallArguments(fn.parameters ?? [], argumentNodes(node.children[1])).arguments;
 		const seenExclusive = new Set<Symbol>();
 		for (let i = 0; i < args.length; i++) {
-			const arg = args[i];
+			const input = args[i];
+			const arg = input && collapsedValue(input);
 			const mode = fn.parameters?.[i]?.ownership;
 			if (!arg || (arg.kind !== 'ident' && mode !== 'own')) continue;
+			if (mode === 'own')
+				walkEmbeds(arg, owned, (symbol, position) => moved.set(symbol, consumingMove(node, fn, i, position)));
 			const type = resolver(arg);
 			const heap = isHeapType(type);
 			if (!heap || hasHandle(type)) continue;
@@ -1877,7 +1885,7 @@ export function checker({
 			flagMovedUses(s, moved, borrowed);
 			markConsumingMoves(s, owned, moved);
 			if (s.kind === 'def') {
-				walkEmbeds(s.value, new Set(), owned, borrowed, m => {
+				walkEmbeds(s.value, owned, m => {
 					owned.delete(m);
 					borrowed.set(m, new Set([s.symbol]));
 				});
@@ -1904,8 +1912,8 @@ export function checker({
 					});
 				else if (escapingBorrow(v, owned))
 					error('cannot emit borrowed result — it borrows a value that dies with this block', v);
-				else if (v.kind === 'data')
-					walkEmbeds(v, new Set(), owned, borrowed, (m, position) => {
+				else
+					walkEmbeds(v, owned, (m, position) => {
 						owned.delete(m);
 						moved.set(m, {
 							position,
@@ -2019,10 +2027,11 @@ export function checker({
 	}
 
 	function checkOwnedReturn(
-		node: Node,
+		input: Node,
 		owned: Set<Symbol>,
 		fn: SymbolMap['function'],
 	): void {
+		const node = collapsedValue(input);
 		if (node.kind === 'next') {
 			const value = node.children?.[0];
 			if (value) checkOwnedReturn(value, owned, fn);
@@ -2304,7 +2313,6 @@ export function checker({
 			return;
 		}
 		inferPipeStageParams(kids);
-		checkPipeStageOwnership(kids);
 		for (let i = 0; i < kids.length; i++) {
 			const c = kids[i];
 			if (!c) continue;
@@ -2500,8 +2508,21 @@ export function checker({
 		return definition?.kind === 'def' && ownedHere(definition) ? 'own' : 'borrow';
 	}
 
+	function fallbackOwnership(node: NodeMap['??']): OwnershipMode | undefined {
+		const [left, right] = node.children;
+		const result = classifyEmission(resolver(left));
+		if (result.cardinality === 'zero') return expressionOwnership(right);
+		const mode = expressionOwnership(left);
+		return result.mayEmitVoid && mode !== expressionOwnership(right) ? 'borrow' : mode;
+	}
+
 	function expressionOwnership(node: Node): OwnershipMode | undefined {
-		if (node.kind === '.') return 'borrow';
+		if (node.kind === '.' || borrowedInputs.has(node)) return 'borrow';
+		if (node.kind === '??') return fallbackOwnership(node);
+		if (node.kind === 'data') {
+			const value = collapsedValue(node);
+			return value === node ? 'own' : expressionOwnership(value);
+		}
 		if (node.kind === '>>') {
 			const last = node.children[node.children.length - 1];
 			return last ? pipeOutputOwnership(last) : undefined;
@@ -2521,7 +2542,7 @@ export function checker({
 			if (node.children[0].kind === 'typeident') return 'own';
 		}
 		if (node.kind === '->') return threadOwnership(node);
-		if (node.kind === 'string' || node.kind === 'interp' || node.kind === 'data')
+		if (node.kind === 'string' || node.kind === 'interp')
 			return 'own';
 	}
 
@@ -2551,30 +2572,92 @@ export function checker({
 	}
 
 	function pipeOutputOwnership(node: Node): OwnershipMode | undefined {
+		if (node.kind === '|') {
+			const left = pipeOutputOwnership(node.children[0]);
+			const right = pipeOutputOwnership(node.children[1]);
+			return left === right ? left : 'borrow';
+		}
+		if (node.kind === 'call') {
+			const emission = effectiveCallFunction(node)?.emissionType;
+			if (emission?.family === 'emission' && emission.rest && !emission.elements.length)
+				return emission.restOwnership;
+		}
 		const fn = pipeFunctionNode(node);
 		if (fn) return functionOutputOwnership(fn);
 		return expressionOwnership(node);
 	}
 
 	function checkPipeStageOwnership(children: Node[]): void {
+		const source = children[0];
+		if (!source) return;
+		let type: Type | undefined;
+		let next = 1;
 		for (let i = 1; i < children.length; i++) {
 			const stage = children[i];
 			const input = children[i - 1];
 			if (!stage || !input) continue;
-			const parameter = pipeStageFn(stage)?.parameters?.[0];
-			const expected = parameter?.ownership;
-			if (expected !== 'own' && expected !== 'var') continue;
-			const mode = pipeOutputOwnership(input);
-			if (expected === 'var') {
-				if (mode !== 'own' && mode !== 'var')
-					error('a `var` stage requires mutable access from its input', stage);
-				continue;
-			}
-			if (mode === 'var')
-				error('cannot move mutable borrow into `own` stage', stage);
-			else if (mode === 'borrow')
-				error('cannot move shared borrow into `own` stage', stage);
+			checkStageInput(stage, pipeOutputOwnership(input), () => {
+				type ??= pipeSourceType(source, resolver(source));
+				while (next < i) {
+					const prior = children[next++];
+					if (prior) type = stageEmitType(prior, type);
+				}
+				return type;
+			});
 		}
+	}
+
+	function checkStageInput(stage: Node, mode: OwnershipMode | undefined, input: () => Type): void {
+		if (stage.kind === '|') {
+			checkStageInput(stage.children[0], mode, input);
+			checkStageInput(stage.children[1], mode, input);
+			return;
+		}
+		const fn = pipeStageFn(stage);
+		if (fn?.overloads) {
+			const type = input();
+			const members = type.kind === 'type' && type.family === 'union' ? type.members : [type];
+			for (const member of members) {
+				const match = semantic.selectPipeOverload(fn.overloads, member);
+				if (match) checkStageParameter(stage, mode, match);
+			}
+		} else if (fn) checkStageParameter(stage, mode, fn);
+		if (stage.kind === 'fn' && mode === 'borrow')
+			for (const statement of stage.statements ?? []) checkBorrowedInput(statement);
+	}
+
+	function checkStageParameter(stage: Node, mode: OwnershipMode | undefined, fn: SymbolMap['function']) {
+		const expected = fn.parameters?.[0]?.ownership;
+		if (expected === 'var' && mode !== 'own' && mode !== 'var')
+			error('a `var` stage requires mutable access from its input', stage);
+		if (expected === 'own' && mode === 'var')
+			error('cannot move mutable borrow into `own` stage', stage);
+		if (expected === 'own' && mode === 'borrow')
+			error('cannot move shared borrow into `own` stage', stage);
+	}
+
+	function checkEmbeddedBorrow(member: Node) {
+		if (isHeapType(resolver(member)) && expressionOwnership(member) === 'borrow')
+			error('cannot embed borrowed result — record members own their values', member);
+	}
+
+	function checkBorrowedInput(node: Node, threadStage = false): void {
+		if (node.kind === 'fn') return;
+		if (node.kind === '$') borrowedInputs.add(node);
+		if (node.kind === 'ident' && node.symbol.definition?.kind === 'def' && resolver(node) === BT.Unknown)
+			setNodeType(node, resolver(collapsedValue(node.symbol.definition.value)));
+		for (const child of childNodes(node)) if (child) checkBorrowedInput(child, isThreadStage(node, child));
+		if (node.kind === 'data' && collapsedValue(node) === node) {
+			for (const item of dataItems(node)) {
+				const member = collapsedValue(itemValue(item));
+				checkEmbeddedBorrow(member);
+			}
+		}
+		if (threadStage || node.kind !== 'call') return;
+		const fn = effectiveCallFunction(node);
+		if (!fn?.parameters?.some(p => p.ownership === 'var')) return;
+		const args = bindCallArguments(fn.parameters, argumentNodes(node.children[1]));
+		checkMutableCallArgs(fn, node, args.arguments);
 	}
 
 	function requireBoolCond(cond: Node, resolve = resolver) {
@@ -2930,7 +3013,10 @@ export function checker({
 	}
 
 	function walkPipes(node: Node) {
-		if (node.kind === '>>') inferPipeStageParams(node.children);
+		if (node.kind === '>>') {
+			inferPipeStageParams(node.children);
+			checkPipeStageOwnership(node.children);
+		}
 		switch (node.kind) {
 			case 'string':
 			case 'number':
