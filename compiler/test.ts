@@ -5563,6 +5563,33 @@ main { [5,2] >> f >> out; v = [5,2]; v >> f >> out; [3,-5] >> g >> out; v >> h >
 		a.equalValues(output, ['2', '2', '-8', '1']);
 	});
 
+	s.test('tuple pipes widen supplied fields before applying overload defaults', (a: TestApi) => {
+		const program = Program();
+		const f = 'f = (x: Bool, y: Int32): Int32 { y } | (x: Int64, y: Int32, z: Int32 = 8): Int32 { y + z };';
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const source of [
+				`${f.replace('= 8', '= true')} main { v = [5,2]; v >> f >> out }`,
+				`${f} main { v = [5,true]; v >> f >> out }`,
+			]) {
+				const bad = program.compile(source, { target });
+				a.assert(bad.errors.length > 0);
+				a.equal(bad.bytes, undefined);
+				a.equal(bad.ir, undefined);
+			}
+			const result = program.compile(`${f} make = () { [5,2] };
+main { [5,2] >> f >> out; v = [5,2]; v >> f >> out; make() >> f >> out }`, { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['10', '10', '10']);
+			} else {
+				a.equal(result.ir?.match(/call i32 @gb\.fn\.\d+\(i64 %\w+, i32 (?:2|%\w+), i32 8\)/g)?.length, 3);
+			}
+		}
+	});
+
 	s.test('overloaded tuple pipes bind trailing defaults only when needed', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = (x: Bool, y: Int32): Int32 { y } | (x: Int32, y: Int32, z: Int32 = 8): Int32 { x - y + z };';
