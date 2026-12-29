@@ -5473,6 +5473,40 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		return out;
 	};
 
+	s.test('native resources are available only through trusted stdlib calls', (a: TestApi) => {
+		const program = Program();
+		for (const call of ['pipe()', 'check(1)', 'pipeHost()', 'checkHost(1)', 'closeHost(1)', 'handleStatus(0)'])
+			a.ok(program.compile(`main { ${call} >> out }`).errors.some(e => e.message.includes('Identifier not defined')), call);
+		a.ok(program.compile('main { close(NativeHandle()) >> out }').errors.some(e => e.message.includes('opaque')));
+		const test = (body: string) => `#test { ${body} } export target = (): Int32 { 1 };`;
+		for (const [body, message] of [
+			['pipeHost() >> out', 'Identifier not defined'],
+			['pipe() >> Pair { a = $.reader; h = [item = a]; done } | Error { ok(false) }', 'cannot embed borrowed'],
+			['pipe() >> (p: own Pair) { h = p.reader; p >> (q: own Pair) { check(q.reader) >> out; done }; close(h) >> out; done } | Error { ok(false) }', 'used after move'],
+		] as const)
+			a.ok(program.compileTest(test(body)).errors.some(e => e.message.includes(message)), body);
+		const source = test(`pipe() >> Pair { check($.reader) >> out; $.writer -> close() >> out; done }
+			| Unsupported { 'unsupported' >> out } | IoError { ok(false) } | OutOfMemory { ok(false) };
+			'after' >> out`);
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compileTest(source);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const imports = WebAssembly.Module.imports(new WebAssembly.Module(result.bytes));
+			a.equalValues(imports.map(entry => entry.name), ['out_buffer']);
+			const output: string[] = [];
+			runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['unsupported', 'after']);
+		}
+		for (const nativeOS of [undefined, 'darwin', 'linux'] as const) {
+			const result = program.compileTest(source, { target: 'llvm', nativeOS });
+			a.equalValues(result.errors, []);
+			a.assert(result.ir);
+			for (const name of ['pipe2', 'close'])
+				a.equal(result.ir.includes(`@${name}(`), nativeOS === 'linux');
+		}
+	});
+
 	s.test('NativeHandle ownership follows union dispatch arms', (a: TestApi) => {
 		const program = Program();
 		const compile = (body: string) => program.compile(`type Named = [h: NativeHandle, name: String];

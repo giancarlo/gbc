@@ -89,12 +89,12 @@ function fixture(library: boolean): Root {
 
 export function testPipe(a: TestApi) {
 	const root = fixture(true);
-	const disabled = compileLlvm(root, undefined, 'native', 'linux');
-	const wasm = compileLlvm(fixture(false), undefined, 'wasm32', 'linux', true);
-	for (const ir of [disabled, wasm, compileLlvm(root, undefined, 'native', 'darwin', true)]) {
+	const disabled = compileLlvm(root);
+	const wasm = compileLlvm(fixture(false), undefined, 'wasm32', 'linux');
+	for (const ir of [disabled, wasm, compileLlvm(root, undefined, 'native', 'darwin')]) {
 		a.ok(!/@(pipe2|close|gb\.close)\(/.test(ir));
 	}
-	const native = compileLlvm(root, undefined, 'native', 'linux', true);
+	const native = compileLlvm(root, undefined, 'native', 'linux');
 	if (process.platform !== 'linux') return;
 	const dir = mkdtempSync(join(process.cwd(), '.pipe-'));
 	try {

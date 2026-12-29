@@ -235,3 +235,14 @@ fillRandom = (bytes: own Buffer<Uint8>): own Buffer<Uint8> | Unsupported | Inval
 export randomBytes = (length: Int32): own Buffer<Uint8> | Unsupported | InvalidRange | IoError {
 	length < 0 || length > 2147483639 ? InvalidRange() : fillRandom(Buffer<Uint8>(length))
 };
+
+type Closed = Error;
+external closeHost: (h: NativeHandle): Int32;
+
+handleStatus = (n: Int32): own Int32 | Unsupported | Closed | IoError {
+	n == 0 ? n : n == -1 ? Unsupported() : n == -2 ? Closed() : IoError()
+};
+
+export close = (h: NativeHandle): own Int32 | Unsupported | Closed | IoError {
+	handleStatus(closeHost(h))
+};

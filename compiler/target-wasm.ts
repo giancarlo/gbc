@@ -52,7 +52,7 @@ import {
 } from './runtime-errors.js';
 
 import { childNodes } from './node.js';
-import { preparedInput } from './preparation.js';
+import { isResourceHost, preparedInput } from './preparation.js';
 import type { BackendNode as Node, BackendNodeMap as NodeMap, ProgramInput, ExpressionContext } from './preparation.js';
 import type {
 	Symbol as FrontendSymbol,
@@ -4720,7 +4720,21 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (callee.kind === '.') return compileMemberCall(callee, args, fn);
 		if (callee.kind !== 'ident')
 			throw new Error('Indirect call not yet supported');
-		return compileIdentCall(callee.symbol, args, fn);
+		return compileIdentCall(callee, args, fn);
+	}
+
+	function unsupportedResource(symbol: SymbolMap['function'], node: Node, fn: FuncBuilder): Type {
+		if (symbol.name !== 'pipeHost') {
+			fn.body.push(OP_DROP);
+			emitConst(-1, fn);
+			return BaseTypes.Int32;
+		}
+		const result = abiReturnType(symbol);
+		const error = result?.kind === 'type' && result.family === 'union'
+			? result.members.find(member => member.kind === 'type' && member.name === 'Unsupported') : undefined;
+		if (!result || !error) throw new Error('Missing Unsupported pipe result');
+		coerceToUnion(emitErrorValue(error, node, fn), result, fn);
+		return result;
 	}
 
 	function compileMemberCall(
@@ -4746,10 +4760,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function compileIdentCall(
-		calleeSym: GbcSymbol,
+		callee: NodeMap['ident'],
 		args: Node | undefined,
 		fn: FuncBuilder,
 	): Type {
+		const calleeSym = callee.symbol;
 		const bound = boundFunction(calleeSym);
 		if (bound) return compileDirectCall(bound, args, fn);
 		if (calleeSym.kind === 'function' && calleeSym.flags & Flags.Intrinsic)
@@ -4769,6 +4784,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				emitLoadLocal(bytes, fn);
 				return BaseTypes.String;
 			}
+			if (options.standardExternals?.has(calleeSym) && isResourceHost(calleeSym.name))
+				return unsupportedResource(calleeSym, callee, fn);
 			const sig = fnSignature(calleeSym);
 			const field = calleeSym.name === 'monotonicHost' && options.standardExternals?.has(calleeSym)
 				? 'monotonicMilliseconds' : calleeSym.name;
@@ -5408,7 +5425,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			stage.kind === '.'
 				? compileMemberCall(stage, args, fn)
 				: stage.kind === 'ident'
-					? compileIdentCall(stage.symbol, args, fn)
+					? compileIdentCall(stage, args, fn)
 					: BaseTypes.Unknown;
 		const owned = fnSym && isUnionType(result) && calleeCannotRetain(fnSym);
 		return driveStages(stages.slice(1), result, fn, owned ? [] : undefined);

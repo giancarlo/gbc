@@ -260,7 +260,6 @@ export function compileLlvm<Context extends LlvmAstContext>(
 	output?: CheckedSymbol,
 	target: 'native' | 'wasm32' = 'native',
 	nativeOS?: 'linux' | 'darwin',
-	linuxX64 = false,
 ): string {
 	type Node = AstNode<Context>;
 	type Nodes = AstNodeMap<Context>;
@@ -1575,7 +1574,7 @@ ${members.join('\n')}
 		}
 
 		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, handle?: Value): Value {
-			const enabled = target === 'native' && nativeOS === 'linux' && linuxX64;
+			const enabled = target === 'native' && nativeOS === 'linux';
 			if (name === 'pipeHost') return emitPipe(node, enabled);
 			if (!enabled) return { type: 'i32', operand: '-1' };
 			if (!handle) return unsupported(node);

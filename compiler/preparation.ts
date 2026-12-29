@@ -11,6 +11,10 @@ import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType, restEmissionType } from './symbol-table.js';
 import type { ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
+export function isResourceHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['resource']> {
+	return name === 'pipeHost' || name === 'checkHost' || name === 'closeHost';
+}
+
 function isFileHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['file']> {
 	return name === 'readFileHost' || name === 'writeFileHost';
 }
@@ -766,6 +770,8 @@ export function prepareCheckedProgram(
 					return { call: { ...bound, clock: target.name }, result: BaseTypes.Float64, emitted: [BaseTypes.Float64] };
 				if (isProcessHost(target.name))
 					return { call: { ...bound, process: target.name }, result: result.type, emitted };
+				if (isResourceHost(target.name))
+					return { call: { ...bound, resource: target.name }, result: result.type, emitted };
 				if (isFileHost(target.name))
 					return { call: { ...bound, file: target.name }, result: BaseTypes.Int32, emitted: [BaseTypes.Int32] };
 				if (isByteHost(target.name))

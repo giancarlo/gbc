@@ -307,7 +307,7 @@ export function buildStdlibBundle(
 		const entry = loadLibraryEntry(entryPath);
 		Object.assign(baseTypes, collectTypes(entry.module));
 		for (const path of modulePaths) loadLibraryEntry(path);
-		const { symbols, state } = collectStdlibEntry(entry.module);
+		const { symbols, state } = collectStdlibEntry(entry.module, true);
 		Object.assign(baseSymbols, symbols);
 		loadLibraryEntry(testPath);
 		setTraceTypes(BaseTypes.Trace, baseTypes['Frame']?.type);
@@ -814,14 +814,15 @@ const privateStdlibNames = new Set([
 	'internalReadArguments',
 	'internalProcessArgs',
 	'internalProcessEnv',
+	'handleStatus',
 ]);
 
-function collectStdlibEntry(module: Module) {
+function collectStdlibEntry(module: Module, includePrivate = false) {
 	const { symbols, defs } = collectDefs(module);
 	const state = new Map<Symbol, Node>();
 	for (const node of defs) {
 		if (node.kind !== 'def' || !privateStdlibNames.has(node.symbol.name)) continue;
-		delete symbols[node.symbol.name];
+		if (!includePrivate) delete symbols[node.symbol.name];
 		if (isHeapType(node.symbol.type)) state.set(node.symbol, node.value);
 	}
 	return { symbols, state };
@@ -834,6 +835,7 @@ let stdlibEntryTypes: Record<string, TypeSymbol> = {};
 let stdlibSymbols: Record<string, Symbol> = {};
 let stdlibTypes: Record<string, TypeSymbol> = {};
 let testSymbols: Record<string, Symbol> = {};
+const testFallbacks = new Map<string, Symbol>();
 let testTypes: Record<string, TypeSymbol> = {};
 let stdlibDefs: (NodeMap['def'] | NodeMap['extend'])[] = [];
 let testDefs: (NodeMap['def'] | NodeMap['extend'])[] = [];
@@ -849,6 +851,7 @@ function collectStdlibModules(
 	stdlibTypes = {};
 	stdlibDefs = [];
 	testSymbols = {};
+	testFallbacks.clear();
 	testTypes = {};
 	testDefs = [];
 	for (const module of modules.values()) {
@@ -857,7 +860,10 @@ function collectStdlibModules(
 		Object.assign(stdlibTypes, collectTypes(module));
 		if (module === test) {
 			const exports = collectExports(module);
-			testSymbols = exports.symbols;
+			for (const [name, symbol] of Object.entries(exports.symbols)) {
+				if (name === 'pipe' || name === 'check') testFallbacks.set(name, symbol);
+				else testSymbols[name] = symbol;
+			}
 			testTypes = exports.types;
 			testDefs = collected.defs;
 		} else stdlibDefs.push(...collected.defs);
@@ -1030,6 +1036,7 @@ export function Program(options?: ProgramOptions) {
 		const root = parse(api, symbolTable, typesTable, {
 			...parseOptions,
 			testSymbols,
+			testFallbacks,
 			testTypes,
 		});
 		typesTable.pop(typeScope);

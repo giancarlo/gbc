@@ -36,6 +36,7 @@ export interface ParseOptions {
 	module?: boolean;
 	/** Symbols and types visible only inside `#test` blocks. */
 	testSymbols?: Record<string, Symbol>;
+	testFallbacks?: ReadonlyMap<string, Symbol>;
 	testTypes?: Record<string, TypeSymbol>;
 }
 
@@ -456,9 +457,9 @@ export function parse(
 				return symbolTable.withScope(scope => {
 					const testTypeScope = typesTable.push();
 					try {
-						if (options.testSymbols)
-							symbolTable.setSymbols(options.testSymbols);
-						if (options.testTypes) typesTable.setSymbols(options.testTypes);
+						if (options.testSymbols) symbolTable.setSymbols(options.testSymbols);
+						for (const [name, type] of Object.entries(options.testTypes ?? {}))
+							if (!typesTable.get(name)) typesTable.set(name, type);
 						const children = deferred(() =>
 							parseStatementBlock(expression, '}'),
 						);
@@ -574,7 +575,7 @@ export function parse(
 	};
 	if (extendedFunctions.size > 0)
 		for (const child of mergedChildren) replaceExtendedFunction(child);
-	resolveForwardRefs();
+	resolveForwardRefs(options.testFallbacks);
 	validateTestPlacement(mergedChildren);
 	const root = {
 		...node('root'),

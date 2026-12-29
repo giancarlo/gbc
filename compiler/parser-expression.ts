@@ -158,6 +158,7 @@ export function parseExpression(
 		token: Token<'ident'>;
 		name: string;
 		countRef: boolean;
+		inTest: boolean;
 	}[] = [];
 	let deferDepth = 0;
 
@@ -170,9 +171,10 @@ export function parseExpression(
 		}
 	}
 
-	function resolveForwardRefs() {
+	function resolveForwardRefs(testFallbacks?: ReadonlyMap<string, Symbol>) {
 		for (const ref of forwardRefs) {
-			const symbol = symbolTable.get(ref.name);
+			const symbol = symbolTable.get(ref.name) ??
+				(ref.inTest ? testFallbacks?.get(ref.name) : undefined);
 			if (symbol) {
 				ref.node.symbol = symbol;
 				if (ref.countRef) (symbol.references ||= []).push(ref.token);
@@ -1224,6 +1226,7 @@ export function parseExpression(
 								token: n,
 								name,
 								countRef: !symbolTable.ignoreReferences,
+								inTest: symbolTable.localReferenceDepth !== undefined,
 							});
 							return node;
 						}

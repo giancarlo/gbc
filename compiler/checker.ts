@@ -1510,6 +1510,7 @@ export function checker({
 
 			type Continuation = (state: State, carrier: Node, value?: Value) => Value | undefined;
 			let forward: Continuation | undefined;
+			let currentOwner = fn;
 
 			function move(value: Value, node: Node, state: State) {
 				if (!value.own) return error('cannot move borrowed NativeHandle value', node);
@@ -1624,7 +1625,10 @@ export function checker({
 				}
 				if (value) bindStage(stage, stage.symbol, value, state);
 				input = param?.ownership === 'own' ? locals.get(param) : value;
+				const previousOwner = currentOwner;
+				currentOwner = stage;
 				for (const statement of stage.statements ?? []) visit(statement, state);
+				currentOwner = previousOwner;
 				if (continues.length) join(state, [state, ...continues]);
 				continues = outerContinues;
 				forward = outer;
@@ -1835,14 +1839,14 @@ export function checker({
 			}
 
 			function emit(node: NodeMap['next'], state: State): undefined {
+				const owner = currentOwner;
 				const result = node.children?.[0];
 				if (!result) return;
-				const owner = node.owner.definition;
 				emissions(result, state, (path, item, value) => {
 					if (!value) return forward?.(path, item);
 					if (!opaque(value))
 						return forward?.(path, item, { type: value.type, roots: value.roots });
-					if (owner?.kind !== 'fn' || owner.returnOwnership !== 'own') {
+					if (owner?.returnOwnership !== 'own') {
 						error('cannot return a borrowed NativeHandle; explicit own result required', item);
 						return;
 					}

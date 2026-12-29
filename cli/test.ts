@@ -733,6 +733,56 @@ main {
 		}
 	});
 
+	s.test('resource helpers yield to program names without shadowing test assertions', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-test-names-'));
+		try {
+			const path = join(directory, 'names.gb');
+			writeFileSync(path, `type Pair = [n: Int32];
+export pipe = (): Int32 { 42 };
+export equal = (n: Int32): Int32 { n };
+#test { v: Pair = [n = pipe()]; equal(check(v.n), 42); ok(true) }
+export check = (n: Int32): Int32 { n };
+export ok = (n: Int32): Int32 { n };`);
+			for (const flags of [[], ['--native']])
+				a.equal(execFileSync(process.execPath, [executable, 'test', ...flags, path], { encoding: 'utf8' }), 'ok\n');
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	s.test('GB pipe owners close once and invalidate borrowed handles', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-handles-'));
+		try {
+			const path = join(directory, 'handles.gb');
+			for (const flags of [[], ['--native']]) {
+				const enabled = flags.length > 0 && process.platform === 'linux';
+				writeFileSync(path, `#test {
+	loop >> (i: Int32) {
+		i >= 100 ? break;
+		pipe() >> (p: own Pair) {
+			ok(${enabled});
+			h = p.reader;
+			check(h) >> Int32 { equal($, 0) } | Error { ok(false) };
+			h -> close() >> Int32 { equal($, 0) } | Error { ok(false) };
+			check(p.reader) >> Closed { ok(true) } | IoError { ok(false) } | Unsupported { ok(false) } | Int32 { ok(false) };
+			close(p.reader) >> Closed { ok(true) } | IoError { ok(false) } | Unsupported { ok(false) } | Int32 { ok(false) };
+			check(p.writer) >> Int32 { equal($, 0) } | Error { ok(false) }; done
+		} | Unsupported { ok(${!enabled}) } | IoError { ok(false) } | OutOfMemory { ok(false) }; done
+	};
+	loop >> {
+		pipe() >> Pair { check($.reader) >> Int32 { equal($, 0) } | Error { ok(false) }; done }
+			| Unsupported { ok(${!enabled}) } | IoError { ok(false) } | OutOfMemory { ok(false) };
+		break
+	}
+}
+export target = (): Int32 { 1 };`);
+				a.equal(execFileSync(process.execPath, [executable, 'test', ...flags, path], { encoding: 'utf8' }), 'ok\n');
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('copies bounded files with direct calls and pipes across targets', (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-files-'));
 		const source = `copy = (path: String, limit: Int32, dest: String): Void {

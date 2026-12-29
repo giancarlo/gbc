@@ -2,3 +2,16 @@ export ok = (cond: Bool) { cond >> Bool { !$ ? 'assertion failed' } >> out };
 export equal = <T>(actual: T, expected: T) {
 	(actual == expected ? '' : '${actual} != ${expected}') >> String { length($) > 0 ? $ } >> out
 };
+
+export type Pair = [reader: NativeHandle, writer: NativeHandle];
+type PipeResult = Pair | Unsupported | IoError | OutOfMemory;
+external pipeHost: (): own PipeResult;
+external checkHost: (h: NativeHandle): Int32;
+
+export pipe = (): own PipeResult {
+	pipeHost()
+};
+
+export check = (h: NativeHandle): own Int32 | Unsupported | Closed | IoError {
+	handleStatus(checkHost(h))
+};
