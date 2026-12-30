@@ -5475,7 +5475,8 @@ main { recursive(2) >> out; generic(2) >> out }`);
 
 	s.test('native resources are available only through trusted stdlib calls', (a: TestApi) => {
 		const program = Program();
-		for (const call of ['pipe()', 'check(1)', 'pipeHost()', 'checkHost(1)', 'closeHost(1)', 'handleStatus(0)'])
+		for (const call of ['pipe()', 'check(1)', 'pipeHost()', 'checkHost(1)', 'closeHost(1)', 'handleStatus(0)',
+			'nonblockingHost(1)', 'readIntoHost(1)', 'writeFromHost(1)', 'transferStatus(0)'])
 			a.ok(program.compile(`main { ${call} >> out }`).errors.some(e => e.message.includes('Identifier not defined')), call);
 		a.ok(program.compile('main { close(NativeHandle()) >> out }').errors.some(e => e.message.includes('opaque')));
 		const test = (body: string) => `#test { ${body} } export target = (): Int32 { 1 };`;
@@ -5485,7 +5486,18 @@ main { recursive(2) >> out; generic(2) >> out }`);
 			['pipe() >> (p: own Pair) { h = p.reader; p >> (q: own Pair) { check(q.reader) >> out; done }; close(h) >> out; done } | Error { ok(false) }', 'used after move'],
 		] as const)
 			a.ok(program.compileTest(test(body)).errors.some(e => e.message.includes(message)), body);
-		const source = test(`pipe() >> Pair { check($.reader) >> out; $.writer -> close() >> out; done }
+		const immutable = program.compile(`export read = (h: NativeHandle, b: Buffer<Uint8>) {
+			readInto(h, b, 0, 1) >> out
+		}; main { }`);
+		a.ok(immutable.errors.some(e => e.message.includes('cannot mutably borrow shared binding')));
+		const source = test(`pipe() >> (p: Pair) {
+				b = Buffer<Uint8>(1);
+				check(p.reader) >> out;
+				p.reader -> setNonblocking() >> out;
+				readInto(p.reader, b, 0, 1) >> out;
+				writeFrom(p.writer, b, 0, 1) >> out;
+				p.writer -> close() >> out; done
+			}
 			| Unsupported { 'unsupported' >> out } | IoError { ok(false) } | OutOfMemory { ok(false) };
 			'after' >> out`);
 		for (const debug of [false, true]) {
@@ -5502,7 +5514,7 @@ main { recursive(2) >> out; generic(2) >> out }`);
 			const result = program.compileTest(source, { target: 'llvm', nativeOS });
 			a.equalValues(result.errors, []);
 			a.assert(result.ir);
-			for (const name of ['pipe2', 'close'])
+			for (const name of ['pipe2', 'close', 'fcntl', 'read', 'pthread_sigmask', '__errno_location'])
 				a.equal(result.ir.includes(`@${name}(`), nativeOS === 'linux');
 		}
 	});

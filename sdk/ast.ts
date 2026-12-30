@@ -141,7 +141,7 @@ export interface CheckedCall<Node> {
 	readonly exit?: true;
 	readonly clock?: 'monotonicHost' | 'wallHost';
 	readonly stream?: 'randomHost' | 'stdinHost' | 'stdoutHost' | 'stderrHost';
-	readonly resource?: 'pipeHost' | 'checkHost' | 'closeHost';
+	readonly resource?: 'pipeHost' | 'checkHost' | 'closeHost' | 'nonblockingHost' | 'readIntoHost' | 'writeFromHost';
 	readonly file?: 'readFileHost' | 'writeFileHost';
 	readonly process?: 'argumentCountHost' | 'argumentHost' | 'environmentHost' | 'processString';
 }

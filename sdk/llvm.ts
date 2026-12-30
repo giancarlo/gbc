@@ -1573,7 +1573,8 @@ ${members.join('\n')}
 			return endpoint([], reader => endpoint([reader], writer => createPair(reader, writer)));
 		}
 
-		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, handle?: Value): Value {
+		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, args: readonly Value[]): Value {
+			const [handle, bytes, offset, count] = args;
 			const enabled = target === 'native' && nativeOS === 'linux';
 			if (name === 'pipeHost') return emitPipe(node, enabled);
 			if (!enabled) return { type: 'i32', operand: '-1' };
@@ -1584,6 +1585,20 @@ ${members.join('\n')}
 				return value('i32', `call i32 @gb.close(ptr ${handle.operand})`);
 			}
 			const fd = register(`load i32, ptr ${payload(handle.operand)}`);
+			if (name === 'nonblockingHost') {
+				runtime.add(nativeNonblocking);
+				return value('i32', `call i32 @gb.nonblocking(i32 ${fd})`);
+			}
+			if (name === 'readIntoHost' || name === 'writeFromHost') {
+				if (bytes?.heap?.family !== 'buffer' || bytes.heap.elem?.name !== 'Uint8' || !offset || !count)
+					return unsupported(node);
+				const op = name === 'readIntoHost' ? 'read' : 'write';
+				runtime.add(`declare i64 @${op}(i32, ptr, i64)`);
+				runtime.add('declare ptr @__errno_location()');
+				if (op === 'write') runtime.add(nativePipeGuard);
+				runtime.add(nativeTransfer(op));
+				return value('i32', `call i32 @gb.${op}.once(i32 ${fd}, ptr ${payload(bytes.operand)}, i32 ${length(bytes)}, i32 ${offset.operand}, i32 ${count.operand})`);
+			}
 			return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
 		}
 
@@ -1640,6 +1655,7 @@ ${members.join('\n')}
 				branches(valid, () => instruction(`store i32 ${count}, ptr ${header(buffer.operand)}`), () => {});
 				return value('i32', `select i1 ${valid}, i32 ${count}, i32 -3`);
 			}
+			runtime.add('declare i64 @write(i32, ptr, i64)');
 			runtime.add(nativeWrite);
 			return value('i32', `call i32 @gb.write(i32 ${stream === 'stdoutHost' ? 1 : 2}, ptr ${data}, i32 ${length(buffer)})`);
 		}
@@ -1647,7 +1663,7 @@ ${members.join('\n')}
 		function emitBuiltin(bound: CheckedCall<Node>, node: Node, args: readonly Value[], delayed?: Node): Value | undefined {
 			if (bound.process) return processOperation(bound.process, args, node);
 			if (bound.clock) return emitClock(bound.clock);
-			if (bound.resource) return emitResource(bound.resource, node, args[0]);
+			if (bound.resource) return emitResource(bound.resource, node, args);
 			if (bound.file) return emitFileHost(bound.file, args[0] ?? unsupported(node), args[1] ?? unsupported(node));
 			if (bound.stream) return emitByteHost(bound.stream, node, args[0]);
 			if (bound.output) {
@@ -1750,6 +1766,7 @@ ${members.join('\n')}
 			if (input.tag !== undefined || type === float32x4 || type === 'i128') return unsupported(node);
 			if (target === 'wasm32') runtime.add(wasmOutput);
 			else {
+				runtime.add('declare i64 @write(i32, ptr, i64)');
 				runtime.add(nativeWrite);
 				runtime.add('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)');
 				runtime.add(nativeOutput);
@@ -2518,6 +2535,118 @@ define internal void @gb.drop.handle(ptr %object) {
   ret void
 }`;
 
+const nativeNonblocking = `declare i32 @fcntl(i32, i32, ...)
+define internal i32 @gb.nonblocking(i32 %fd) {
+  %closed = icmp eq i32 %fd, -1
+  br i1 %closed, label %stale, label %get
+stale:
+  ret i32 -2
+get:
+  %flags = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 3)
+  %failed = icmp slt i32 %flags, 0
+  br i1 %failed, label %error, label %check
+check:
+  %next = or i32 %flags, 2048
+  %same = icmp eq i32 %flags, %next
+  br i1 %same, label %done, label %set
+set:
+  %status = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 4, i32 %next)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %done, label %error
+done:
+  ret i32 0
+error:
+  ret i32 -3
+}`;
+
+function nativeTransfer(op: 'read' | 'write') {
+	return `define internal i32 @gb.${op}.once(i32 %fd, ptr %data, i32 %length, i32 %offset, i32 %count) {
+  %closed = icmp eq i32 %fd, -1
+  br i1 %closed, label %stale, label %range
+stale:
+  ret i32 -2
+range:
+  %start = icmp ule i32 %offset, %length
+  %remaining = sub i32 %length, %offset
+  %fits = icmp ule i32 %count, %remaining
+  %valid = and i1 %start, %fits
+  br i1 %valid, label %check, label %invalid
+invalid:
+  ret i32 -4
+check:
+  %empty = icmp eq i32 %count, 0
+  br i1 %empty, label %zero, label %transfer
+zero:
+  ret i32 0
+transfer:
+  %ptr = getelementptr i8, ptr %data, i32 %offset
+  %size = zext i32 %count to i64
+  %n = call i64 @${op === 'read' ? 'read' : 'gb.guarded.write'}(i32 %fd, ptr %ptr, i64 %size)
+  %failed = icmp slt i64 %n, 0
+  br i1 %failed, label %error, label %done
+error:
+  %errno = call ptr @__errno_location()
+  %code = load i32, ptr %errno
+  %again = icmp eq i32 %code, 11
+  %interrupted = icmp eq i32 %code, 4
+  %other = select i1 %interrupted, i32 -6, i32 -3
+  %status = select i1 %again, i32 -5, i32 %other
+  ret i32 %status
+done:
+  %result = trunc i64 %n to i32
+  ret i32 %result
+}`;
+}
+
+const nativePipeGuard = `declare i32 @pthread_sigmask(i32, ptr, ptr)
+declare i32 @sigpending(ptr)
+declare i32 @sigtimedwait(ptr, ptr, ptr)
+define internal i64 @gb.guarded.write(i32 %fd, ptr %data, i64 %size) {
+  %mask = alloca [16 x i64]
+  %old = alloca [16 x i64]
+  %pending = alloca [16 x i64]
+  %timeout = alloca [2 x i64]
+  store [16 x i64] zeroinitializer, ptr %mask
+  store i64 4096, ptr %mask
+  %errno = call ptr @__errno_location()
+  %block = call i32 @pthread_sigmask(i32 0, ptr %mask, ptr %old)
+  %blocked = icmp eq i32 %block, 0
+  br i1 %blocked, label %check, label %failure
+check:
+  %status = call i32 @sigpending(ptr %pending)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %transfer, label %abort
+abort:
+  call i32 @pthread_sigmask(i32 2, ptr %old, ptr null)
+  br label %failure
+failure:
+  store i32 5, ptr %errno
+  ret i64 -1
+transfer:
+  %bits = load i64, ptr %pending
+  %pipe = and i64 %bits, 4096
+  %clear = icmp eq i64 %pipe, 0
+  %n = call i64 @write(i32 %fd, ptr %data, i64 %size)
+  %saved = load i32, ptr %errno
+  %failed = icmp slt i64 %n, 0
+  %epipe = icmp eq i32 %saved, 32
+  %broken = and i1 %failed, %epipe
+  %consume = and i1 %broken, %clear
+  br i1 %consume, label %drain, label %restore
+drain:
+  store [2 x i64] zeroinitializer, ptr %timeout
+  %signal = call i32 @sigtimedwait(ptr %mask, ptr null, ptr %timeout)
+  %missed = icmp slt i32 %signal, 0
+  %code = load i32, ptr %errno
+  %eintr = icmp eq i32 %code, 4
+  %retry = and i1 %missed, %eintr
+  br i1 %retry, label %drain, label %restore
+restore:
+  call i32 @pthread_sigmask(i32 2, ptr %old, ptr null)
+  store i32 %saved, ptr %errno
+  ret i64 %n
+}`;
+
 const nativeClock = `declare i32 @clock_gettime(i32, ptr)
 define internal double @gb.clock(i32 %id) {
 entry:
@@ -2706,8 +2835,7 @@ read:
   ret i32 %result
 }`;
 
-const nativeWrite = `declare i64 @write(i32, ptr, i64)
-declare ptr @signal(i32, ptr)
+const nativeWrite = `declare ptr @signal(i32, ptr)
 define internal i32 @gb.write(i32 %fd, ptr %data, i32 %length) {
 entry:
   %empty = icmp eq i32 %length, 0

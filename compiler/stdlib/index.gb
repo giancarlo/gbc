@@ -246,3 +246,29 @@ handleStatus = (n: Int32): own Int32 | Unsupported | Closed | IoError {
 export close = (h: NativeHandle): own Int32 | Unsupported | Closed | IoError {
 	handleStatus(closeHost(h))
 };
+
+type WouldBlock = Error;
+type Interrupted = Error;
+type EndOfFile = Error;
+type TransferResult = Int32 | Unsupported | Closed | InvalidRange | WouldBlock | Interrupted | IoError;
+
+external nonblockingHost: (h: NativeHandle): Int32;
+external readIntoHost: (h: NativeHandle, bytes: var Buffer<Uint8>, offset: Int32, count: Int32): Int32;
+external writeFromHost: (h: NativeHandle, bytes: Buffer<Uint8>, offset: Int32, count: Int32): Int32;
+
+export setNonblocking = (h: NativeHandle): own Int32 | Unsupported | Closed | IoError {
+	handleStatus(nonblockingHost(h))
+};
+
+transferStatus = (n: Int32): own TransferResult {
+	n >= 0 ? n : n == -4 ? InvalidRange() : n == -5 ? WouldBlock() : n == -6 ? Interrupted() : handleStatus(n)
+};
+
+export readInto = (h: NativeHandle, bytes: var Buffer<Uint8>, offset: Int32, count: Int32): own TransferResult | EndOfFile {
+	n = readIntoHost(h, bytes, offset, count);
+	next n == 0 && count > 0 ? EndOfFile() : transferStatus(n)
+};
+
+export writeFrom = (h: NativeHandle, bytes: Buffer<Uint8>, offset: Int32, count: Int32): own TransferResult {
+	transferStatus(writeFromHost(h, bytes, offset, count))
+};

@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import cli from './index.js';
+import { compileLlvm } from '../sdk/index.js';
 import { buildLlvmWasm, buildNative, nativeToolchain } from './llvm.js';
-import { Program } from '../compiler/program.js';
+import { buildStdlibBundle, createCompiler, Program } from '../compiler/program.js';
 import { runWasm } from '../compiler/host.js';
 
 const execute = promisify(execFile);
@@ -19,6 +20,12 @@ declare const WebAssembly: {
 	Module: new (bytes: Uint8Array) => object;
 	Instance: new (module: object, imports: object) => { exports: { memory: TestMemory; main(): void } };
 };
+
+function compileObject(input: string, triple: string, object: string, wasm = false) {
+	const bitcode = execFileSync('opt', [triple, '-passes=default<O2>', '-o', '-', '-'], { input });
+	const flags = wasm ? '-mattr=+simd128,+tail-call' : '-relocation-model=pic';
+	execFileSync('llc', [triple, '-O2', '-filetype=obj', flags, '-o', object, '-'], { input: bitcode });
+}
 
 function conversionTest(a: TestApi, wasm: boolean) {
 	const directory = mkdtempSync(join(process.cwd(), '.gbc-conversion-test-'));
@@ -32,9 +39,7 @@ function conversionTest(a: TestApi, wasm: boolean) {
 			a.equal(errors.length, 0, errors[0]?.message);
 			a.assert(ir);
 			const input = ir.replace(/@(calloc|free|write|isatty)\b/g, '@test$1');
-			const bitcode = execFileSync('opt', [triple, '-passes=default<O2>', '-o', '-', '-'], { input });
-			const flags = wasm ? '-mattr=+simd128,+tail-call' : '-relocation-model=pic';
-			execFileSync('llc', [triple, '-O2', '-filetype=obj', flags, '-o', object, '-'], { input: bitcode });
+			compileObject(input, triple, object, wasm);
 			if (!wasm) {
 				const wrapper = join(directory, 'host.c');
 				writeFileSync(wrapper, `#include <stdio.h>
@@ -745,6 +750,133 @@ export check = (n: Int32): Int32 { n };
 export ok = (n: Int32): Int32 { n };`);
 			for (const flags of [[], ['--native']])
 				a.equal(execFileSync(process.execPath, [executable, 'test', ...flags, path], { encoding: 'utf8' }), 'ok\n');
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	s.test('both Wasm backends evaluate transfer arguments and resume after Unsupported', (a: TestApi) => {
+		const root = new URL('../../compiler/stdlib/', import.meta.url).pathname;
+		const packaged = readFileSync(new URL('./stdlib.gbm', import.meta.url));
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-disabled-'));
+		try {
+			const opaqueTokenBundle = buildStdlibBundle(join(root, 'index.gb'), join(root, 'test.gb'), {
+				readFile: path => readFileSync(path, 'utf8').replaceAll('h: NativeHandle', 'h: IoError'),
+				readBytes: path => readFileSync(path),
+			});
+			const compiler = createCompiler(opaqueTokenBundle);
+			const source = `
+				arg = (i: Int32): Int32 { i >> out; next i };
+				main {
+					token = IoError();
+					b = Buffer<Uint8>(1);
+					setNonblocking(token) >> out;
+					readInto(token, b, arg(1), arg(2)) >> out;
+					writeFrom(token, b, arg(3), arg(4)) >> out;
+					'after' >> out
+				}`;
+			for (const target of ['wasm', 'llvm-wasm'] as const) {
+				if (target === 'llvm-wasm' && !hasLinker) continue;
+				const result = compiler.Program().compile(source, { target, nativeOS: 'linux' });
+				a.equalValues(result.errors, []);
+				const linked = join(directory, 'disabled.wasm');
+				if (result.ir) buildLlvmWasm(result.ir, linked);
+				const output: string[] = [];
+				runWasm(result.bytes ?? readFileSync(linked), text => output.push(text.replace(/ at .*/, '')));
+				a.equalValues(output, ['Unsupported', '1', '2', 'Unsupported', '3', '4', 'Unsupported', 'after']);
+			}
+		} finally {
+			createCompiler(packaged);
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	s.test('checked GB pipe transfers preserve buffers and distinguish errors', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-transfers-'));
+		const path = join(directory, 'transfer.gb');
+		function expect(call: string, result: string) {
+			const cases = ['Int32', 'Closed', 'Unsupported', 'IoError'];
+			if (!call.startsWith('setNonblocking')) cases.push('InvalidRange', 'WouldBlock', 'Interrupted');
+			if (call.startsWith('readInto')) cases.push('EndOfFile');
+			return call + ' >> ' + cases.map(type => type + ' { ok(' + (type === result) + ') }').join(' | ') + ';';
+		}
+		const source = (body: string, enabled: boolean) => `#test {
+			pipe() >> (p: own Pair) {
+				ok(${enabled});
+				b = Buffer<Uint8>(8);
+				setNonblocking(p.reader) >> Int32 { equal($, 0) } | Error { ok(false) };
+				setNonblocking(p.reader) >> Int32 { equal($, 0) } | Error { ok(false) };
+				setNonblocking(p.writer) >> Int32 { equal($, 0) } | Error { ok(false) };
+				${body}
+				done
+			} | Unsupported { ok(${!enabled}) } | IoError { ok(false) } | OutOfMemory { ok(false) }
+		}
+		export target = (): Int32 { 1 };`;
+		const body = `
+			${expect('readInto(p.reader, b, 0, 1)', 'WouldBlock')}
+			${expect('readInto(p.reader, b, -1, 1)', 'InvalidRange')}
+			${expect('readInto(p.reader, b, 1, 2147483647)', 'InvalidRange')}
+			${expect('writeFrom(p.writer, b, 9, 0)', 'InvalidRange')}
+			${expect('writeFrom(p.writer, b, 0, -1)', 'InvalidRange')}
+			${expect('writeFrom(p.writer, b, 7, 2)', 'InvalidRange')}
+			set(b, 2, Uint8(42));
+			set(b, 6, Uint8(99));
+			writeFrom(p.writer, b, 2, 1) >> Int32 { equal($, 1) } | Error { ok(false) };
+			readInto(p.reader, b, 5, 3) >> Int32 { equal($, 1) } | Error { ok(false) };
+			equal(get(b, 2), Uint8(42));
+			equal(get(b, 5), Uint8(42));
+			equal(get(b, 6), Uint8(99));
+			h = p.reader;
+			close(h) >> Int32 { equal($, 0) } | Error { ok(false) };
+			${expect('setNonblocking(p.reader)', 'Closed')}
+			${expect('readInto(h, b, 0, 1)', 'Closed')}
+			writeFrom(p.writer, b, 8, 0) >> Int32 { equal($, 0) } | Error { ok(false) };
+			${expect('writeFrom(p.writer, b, 0, 1)', 'IoError')}
+		`;
+		try {
+			const linux = process.platform === 'linux';
+			for (const flags of [[], ['--native']]) {
+				writeFileSync(path, source(body, linux && flags.length > 0));
+				a.equal(execFileSync(process.execPath, [executable, 'test', ...flags, path], { encoding: 'utf8', timeout: 10000 }), 'ok\n');
+			}
+			if (hasLinker) {
+				const wasm = Program().compileTest(source(body, false) + "\n#test { 'after' >> out } export after = (): Int32 { 2 };", { target: 'llvm' });
+				a.equalValues(wasm.errors, []);
+				const { checked } = wasm.ast;
+				a.assert(checked?.entry);
+				const entry = { ...checked.entry, testMode: false };
+				const ir = compileLlvm({ ...wasm.ast, checked: { ...checked, entry } }, undefined, 'wasm32', 'linux');
+				const linked = join(directory, 'transfer.wasm');
+				buildLlvmWasm(ir, linked);
+				const output: string[] = [];
+				runWasm(readFileSync(linked), message => output.push(message));
+				a.equalValues(output, ['after']);
+			}
+			if (linux) {
+				const native = Program().compileTest(source(`
+					${expect('readInto(p.reader, b, 0, 1)', 'Interrupted')}
+					${expect('writeFrom(p.writer, b, 0, 1)', 'Interrupted')}
+					${expect('writeFrom(p.writer, b, 0, 1)', 'IoError')}
+					large = Buffer<Uint8>(131072);
+					writeFrom(p.writer, large, 0, 131072) >> Int32 { ok($ > 0 && $ < 131072) } | Error { ok(false) };
+					${expect('writeFrom(p.writer, b, 0, 1)', 'WouldBlock')}
+					readInto(p.reader, large, 0, 131072) >> Int32 { ok($ > 0 && $ < 131072) } | Error { ok(false) };
+					close(p.writer) >> Int32 { equal($, 0) } | Error { ok(false) };
+					${expect('writeFrom(p.writer, b, 0, 1)', 'Closed')}
+					readInto(p.reader, b, 8, 0) >> Int32 { equal($, 0) } | Error { ok(false) };
+					${expect('readInto(p.reader, b, 0, 1)', 'EndOfFile')}
+				`, true), { target: 'llvm', nativeOS: 'linux' });
+				a.equalValues(native.errors, []);
+				a.assert(native.ir);
+				const artifact = join(directory, 'transfer');
+				const host = nativeToolchain(process.platform, process.arch);
+				const object = artifact + '.o';
+				if (process.arch !== 'x64') compileObject(native.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
+				compileObject(native.ir, '-mtriple=' + host.target, object);
+				const wrapper = new URL('../../cli/test-transfer.c', import.meta.url).pathname;
+				execFileSync(host.command, [...host.args, wrapper, '-Wl,--wrap=pipe2,--wrap=read,--wrap=write', object, '-o', artifact]);
+				a.equal(execFileSync(artifact, { timeout: 10000 }).length, 0);
+			}
 		} finally {
 			rmSync(directory, { recursive: true, force: true });
 		}

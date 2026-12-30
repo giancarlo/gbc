@@ -815,6 +815,7 @@ const privateStdlibNames = new Set([
 	'internalProcessArgs',
 	'internalProcessEnv',
 	'handleStatus',
+	'transferStatus',
 ]);
 
 function collectStdlibEntry(module: Module, includePrivate = false) {

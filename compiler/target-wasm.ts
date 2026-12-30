@@ -4725,7 +4725,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function unsupportedResource(symbol: SymbolMap['function'], node: Node, fn: FuncBuilder): Type {
 		if (symbol.name !== 'pipeHost') {
-			fn.body.push(OP_DROP);
+			for (let i = fnSignature(symbol).params.length; i; i--) fn.body.push(OP_DROP);
 			emitConst(-1, fn);
 			return BaseTypes.Int32;
 		}
