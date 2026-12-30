@@ -5475,7 +5475,7 @@ main { recursive(2) >> out; generic(2) >> out }`);
 
 	s.test('native resources are available only through trusted stdlib calls', (a: TestApi) => {
 		const program = Program();
-		for (const call of ['pipe()', 'check(1)', 'pipeHost()', 'checkHost(1)', 'closeHost(1)', 'handleStatus(0)',
+		for (const call of ["tryLockHost('x')", 'pipe()', 'check(1)', 'pipeHost()', 'checkHost(1)', 'closeHost(1)', 'handleStatus(0)',
 			'nonblockingHost(1)', 'readIntoHost(1)', 'writeFromHost(1)', 'transferStatus(0)'])
 			a.ok(program.compile(`main { ${call} >> out }`).errors.some(e => e.message.includes('Identifier not defined')), call);
 		a.ok(program.compile('main { close(NativeHandle()) >> out }').errors.some(e => e.message.includes('opaque')));
@@ -5515,6 +5515,31 @@ main { recursive(2) >> out; generic(2) >> out }`);
 			a.equalValues(result.errors, []);
 			a.assert(result.ir);
 			for (const name of ['pipe2', 'close', 'fcntl', 'read', 'pthread_sigmask', '__errno_location'])
+				a.equal(result.ir.includes(`@${name}(`), nativeOS === 'linux');
+		}
+	});
+
+	s.test('only native Linux links file locking', (a: TestApi) => {
+		const source = `path = (): String { 'path' >> out; next 'file' };
+			main {
+				@fs.tryLock(path()) >> NativeHandle { close($) >> out }
+					| Unsupported { 'unsupported' >> out } | Busy { 'failed' >> out } | InvalidRange { 'failed' >> out } | IoError { 'failed' >> out } | OutOfMemory { 'failed' >> out };
+				'after' >> out
+			}`;
+		const program = Program();
+		const direct = program.compile(source);
+		a.equalValues(direct.errors, []);
+		a.assert(direct.bytes);
+		const imports = WebAssembly.Module.imports(new WebAssembly.Module(direct.bytes));
+		a.equalValues(imports.map(entry => entry.name), ['out_buffer']);
+		const output: string[] = [];
+		runWasm(direct.bytes, text => output.push(text));
+		a.equalValues(output, ['path', 'unsupported', 'after']);
+		for (const nativeOS of [undefined, 'darwin', 'linux'] as const) {
+			const result = program.compile(source, { target: 'llvm', nativeOS });
+			a.equalValues(result.errors, []);
+			a.assert(result.ir);
+			for (const name of ['open', 'flock', 'close', '__errno_location'])
 				a.equal(result.ir.includes(`@${name}(`), nativeOS === 'linux');
 		}
 	});

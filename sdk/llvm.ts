@@ -1514,17 +1514,13 @@ ${members.join('\n')}
 			return value('double', `call double @gb.clock(i32 ${id})`);
 		}
 
-		function emitPipe(node: Node, enabled: boolean): Value {
+		function emitAcquisition(node: Node, enabled: boolean, path?: Value): Value {
 			const result = shape(facts?.types.get(node), node);
 			const variant = (name: string) => result.variants?.find(item => item.heap?.name === name)?.heap ?? unsupported(node);
 			const oom = variant('OutOfMemory');
 			if (!enabled) return fallibleError(node, variant('Unsupported'), result);
-			const pair = variant('Pair');
-			const members = recordFields(pair);
-			const handle = members.reader?.type ?? unsupported(node);
-			if (!recordFields(handle).__handle || !recordFields(members.writer?.type).__handle) return unsupported(node);
 			runtime.add(nativeHandle);
-			runtime.add('declare i32 @pipe2(ptr, i32)');
+			const closeOnExec = 0o2000000;
 
 			function acquire(box: Value, previous: Value[], success: () => Value): Value {
 				return branch(register(`icmp eq ptr ${box.operand}, null`), () => {
@@ -1533,7 +1529,7 @@ ${members.join('\n')}
 				}, success, node, result);
 			}
 
-			function endpoint(previous: Value[], next: (cell: Value) => Value): Value {
+			function endpoint(handle: CheckedAstType, previous: Value[], next: (cell: Value) => Value): Value {
 				const cell = allocate(handle, 4, 0, 0, '@gb.drop.handle', true);
 				return acquire(cell, previous, () => {
 					instruction(`store i32 -1, ptr ${payload(cell.operand)}`);
@@ -1541,9 +1537,39 @@ ${members.join('\n')}
 				});
 			}
 
+			if (path) {
+				const handle = variant('NativeHandle');
+				if (!recordFields(handle).__handle) return unsupported(node);
+				useNativePath();
+				runtime.add('declare ptr @__errno_location()');
+				runtime.add(nativeLock(closeOnExec));
+				const error = (name: string) => fallibleError(node, variant(name), result);
+				function failed(fd: string, cell: Value): Value {
+					instruction(`call void @gb.release(ptr ${cell.operand})`);
+					const busy = () => error('Busy');
+					const failure = () => error('IoError');
+					const io = () => branch(register(`icmp eq i32 ${fd}, -5`), busy,
+						failure, node, result);
+					return branch(register(`icmp eq i32 ${fd}, -2`), () => error('InvalidRange'), io, node, result);
+				}
+				return endpoint(handle, [], cell => {
+					const fd = register(`call i32 @gb.tryLock(ptr ${payload(path.operand)}, i32 ${length(path)})`);
+					return branch(register(`icmp sge i32 ${fd}, 0`), () => {
+						instruction(`store i32 ${fd}, ptr ${payload(cell.operand)}`);
+						return track(cell);
+					}, () => failed(fd, cell), node, result);
+				});
+			}
+
+			const pair = variant('Pair');
+			const members = recordFields(pair);
+			const handle = members.reader?.type ?? unsupported(node);
+			if (!recordFields(handle).__handle || !recordFields(members.writer?.type).__handle) return unsupported(node);
+			runtime.add('declare i32 @pipe2(ptr, i32)');
+
 			function open(box: Value, cells: Value[]): Value {
 				const fds = storage('[2 x i32]');
-				const closeOnExec = 0o2000000;
+
 				const status = register(`call i32 @pipe2(ptr ${fds}, i32 ${closeOnExec})`);
 				return branch(register(`icmp ne i32 ${status}, 0`), () => {
 					instruction(`call void @gb.release(ptr ${box.operand})`);
@@ -1570,13 +1596,14 @@ ${members.join('\n')}
 				});
 			}
 
-			return endpoint([], reader => endpoint([reader], writer => createPair(reader, writer)));
+			return endpoint(handle, [], reader => endpoint(handle, [reader], writer => createPair(reader, writer)));
 		}
 
 		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, args: readonly Value[]): Value {
 			const [handle, bytes, offset, count] = args;
 			const enabled = target === 'native' && nativeOS === 'linux';
-			if (name === 'pipeHost') return emitPipe(node, enabled);
+			if (name === 'pipeHost') return emitAcquisition(node, enabled);
+			if (name === 'tryLockHost') return emitAcquisition(node, enabled && !entry?.testMode, args[0] ?? unsupported(node));
 			if (!enabled) return { type: 'i32', operand: '-1' };
 			if (!handle) return unsupported(node);
 			runtime.add(referenceRuntime);
@@ -1602,6 +1629,13 @@ ${members.join('\n')}
 			return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
 		}
 
+		function useNativePath() {
+			runtime.add(referenceRuntime);
+			runtime.add('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)');
+			runtime.add(memchr);
+			runtime.add('declare ptr @malloc(i64)');
+		}
+
 		function emitFileHost(name: NonNullable<CheckedCall<Node>['file']>, path: Value, bytes: Value): Value {
 			const source = payload(path.operand);
 			if (target === 'native' && entry?.testMode) {
@@ -1617,9 +1651,7 @@ ${members.join('\n')}
 				runtime.add(`declare i32 @${name}(ptr, ptr, ptr, ptr) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
 				return value('i32', `call i32 @${name}(ptr ${header(path.operand)}, ptr ${pointer}, ptr ${source}, ptr ${data})`);
 			}
-			runtime.add(referenceRuntime);
-			runtime.add('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)');
-			runtime.add(memchr);
+			useNativePath();
 			runtime.add(nativeFile);
 			const read = name === 'readFileHost';
 			const count = register(`call i32 @gb.file(ptr ${source}, i32 ${length(path)}, ptr ${data}, i32 ${length(bytes, read)}, i1 ${read})`);
@@ -2675,19 +2707,7 @@ failure:
 
 const memchr = 'declare ptr @memchr(ptr, i32, i64)';
 
-const nativeFile = `
-declare ptr @malloc(i64)
-declare ptr @fopen(ptr, ptr)
-declare i64 @fread(ptr, i64, i64, ptr)
-declare i64 @fwrite(ptr, i64, i64, ptr)
-declare i32 @fgetc(ptr)
-declare i32 @feof(ptr)
-declare i32 @ferror(ptr)
-declare i32 @fclose(ptr)
-@gb.rb = private constant [3 x i8] c"rb\\00"
-@gb.wb = private constant [3 x i8] c"wb\\00"
-define internal i32 @gb.file(ptr %path, i32 %length, ptr %data, i32 %size, i1 %read) {
-entry:
+const nativePath = `entry:
   %len = zext i32 %length to i64
   %nul = call ptr @memchr(ptr %path, i32 0, i64 %len)
   %valid = icmp eq ptr %nul, null
@@ -2703,7 +2723,48 @@ open:
   call void @llvm.memcpy.p0.p0.i64(ptr %name, ptr %path, i64 %len, i1 false)
   %end = getelementptr i8, ptr %name, i64 %len
   store i8 0, ptr %end
-  %mode = select i1 %read, ptr @gb.rb, ptr @gb.wb
+`;
+
+function nativeLock(closeOnExec: number) {
+	const createReadWrite = 0o100 | 2;
+	const exclusiveNonblocking = 2 | 4;
+	return `declare i32 @open(ptr, i32, ...)
+declare i32 @flock(i32, i32)
+define internal i32 @gb.tryLock(ptr %path, i32 %length) {
+${nativePath}  %fd = call i32 (ptr, i32, ...) @open(ptr %name, i32 ${createReadWrite | closeOnExec}, i32 ${0o600})
+  call void @free(ptr %name)
+  %missing = icmp slt i32 %fd, 0
+  br i1 %missing, label %failure, label %lock
+lock:
+  %status = call i32 @flock(i32 %fd, i32 ${exclusiveNonblocking})
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %held, label %release
+held:
+  ret i32 %fd
+release:
+  %errno = call ptr @__errno_location()
+  %code = load i32, ptr %errno
+  call i32 @close(i32 %fd)
+  %busy = icmp eq i32 %code, 11
+  %result = select i1 %busy, i32 -5, i32 -3
+  ret i32 %result
+failure:
+  ret i32 -3
+}`;
+}
+
+const nativeFile = `
+declare ptr @fopen(ptr, ptr)
+declare i64 @fread(ptr, i64, i64, ptr)
+declare i64 @fwrite(ptr, i64, i64, ptr)
+declare i32 @fgetc(ptr)
+declare i32 @feof(ptr)
+declare i32 @ferror(ptr)
+declare i32 @fclose(ptr)
+@gb.rb = private constant [3 x i8] c"rb\\00"
+@gb.wb = private constant [3 x i8] c"wb\\00"
+define internal i32 @gb.file(ptr %path, i32 %length, ptr %data, i32 %size, i1 %read) {
+${nativePath}  %mode = select i1 %read, ptr @gb.rb, ptr @gb.wb
   %file = call ptr @fopen(ptr %name, ptr %mode)
   call void @free(ptr %name)
   %missing = icmp eq ptr %file, null

@@ -35,3 +35,21 @@ file); `@name` imports a library through the entry's `#importmap { @name =
 '<path>'; }`. `(a, b) = @…` destructures exports by name; `m = @…` binds a
 namespace. `run` requires `main`; libraries must not declare one. Exit code
 is non-zero on compile errors, a runtime trap, or any failed assertion.
+
+### Coordinating file updates
+
+On native Linux (x86-64 and ARM64), `@fs.tryLock(path)` opens or creates a
+lock file without truncating it and tries to take an exclusive advisory lock.
+All writers must use the same stable lock file. Never delete or replace it,
+even after releasing the lock. Use a separate path for data that may be replaced.
+
+Keep the returned owned `NativeHandle` alive across the entire read, modify
+and write sequence. Call `close(h)` when finished; dropping the last owner or
+exiting the process also releases the lock. Locking does not make writes atomic
+or prevent access by programs that ignore the lock.
+
+`Busy` means another holder prevented acquisition; skip the write and retry
+later. Only lock contention is nonblocking, not filesystem I/O. An embedded
+NUL returns `InvalidRange`, handle allocation failure returns `OutOfMemory`,
+and other file or lock failures return `IoError`. Wasm, macOS and native tests return
+`Unsupported`.

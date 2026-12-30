@@ -15,3 +15,10 @@ export write = (path: String, bytes: Buffer<Uint8>): own Int32 | Unsupported | I
 		n >= 0 ? n : n == -1 ? Unsupported() : n == -2 ? InvalidRange() : IoError()
 	}
 };
+
+type LockResult = NativeHandle | Busy | InvalidRange | IoError | OutOfMemory | Unsupported;
+external tryLockHost: (path: String): own LockResult;
+
+export tryLock = (path: String): own LockResult {
+	tryLockHost(path)
+};

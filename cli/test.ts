@@ -1,8 +1,9 @@
 import { throws } from 'node:assert/strict';
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, readlinkSync, statSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -1618,6 +1619,88 @@ require('node:module').syncBuiltinESMExports();
 	nativeExecutionTests(s);
 	nativeInstructionTests(s);
 	llvmWasmTests(s, hasLinker);
+
+	s.test('GB writers acquire a stable file lock after close and process exit', async (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-lock-'));
+		const writer = join(directory, 'writer');
+		const holder = join(directory, 'holder');
+		const data = join(directory, 'data');
+		const path = join(directory, 'π.lock');
+		const options = { cwd: directory, encoding: 'utf8', timeout: 2000 } as const;
+		const write = () => execFileSync(writer, [], options);
+		const build = (name: string, flag: string) =>
+			execute(process.execPath, [executable, 'build', flag, name + '.gb'], { cwd: directory });
+		try {
+			writeFileSync(writer + '.gb', `main {
+				@fs.tryLock('π.lock') >> (h: own NativeHandle) {
+					@fs.read('input', 16) >> Buffer<Uint8> { @fs.write('data', $) >> out } | Error { 'read failed' >> out };
+					close(h) >> Int32 { } | Error { 'close failed' >> out }; done
+				} | Busy { 'busy' >> out } | Unsupported { 'unsupported' >> out }
+					| InvalidRange { 'range' >> out } | IoError { 'io' >> out } | OutOfMemory { 'oom' >> out };
+				'!' >> out
+			}`);
+			const run = (file: string) => execute(process.execPath, [executable, 'run', file], options);
+			a.equal((await run('writer.gb')).stdout, 'unsupported!');
+			if (hasLinker) {
+				await build('writer', '--llvm-wasm');
+				a.equal((await run('writer.wasm')).stdout, 'unsupported!');
+			}
+			await build('writer', '--native');
+			if (process.platform !== 'linux') a.equal(write(), 'unsupported!');
+			else await verifyContention();
+
+			async function verifyContention() {
+				writeFileSync(holder + '.gb', `probe = (path: String): Int32 {
+					@fs.tryLock(path) >> NativeHandle {
+						@fs.read('missing', 1) >> IoError { 1 } | Unsupported { -1 } | InvalidRange { -1 } | Buffer<Uint8> { -1 }
+					} | Busy { 2 } | InvalidRange { 3 } | IoError { 4 } | OutOfMemory { -1 } | Unsupported { -1 }
+				};
+				main {
+					(probe('π.lock') != 1 ? 'failed' : '') >> out;
+					(probe('π.lock\0extra') != 3 ? 'failed' : '') >> out;
+					(probe('.') != 4 ? 'failed' : '') >> out;
+					@fs.tryLock('π.lock') >> (h: own NativeHandle) {
+						loop >> (i: Int32) { i >= 100 ? break; (probe('π.lock') != 2 ? 'failed' : '') >> out };
+						'ready' >> out;
+						stdin() >> Buffer<Uint8> { close(h) >> out } | Error { 'failed' >> out }; done
+					} | Error { 'error' >> out }
+				}`);
+				await build('holder', '--native');
+				for (const release of ['close', 'exit']) {
+					const bytes = Buffer.from([0, 255, release.length]);
+					writeFileSync(join(directory, 'input'), bytes);
+					writeFileSync(data, 'unchanged');
+					const child = spawn(holder, [], { cwd: directory, timeout: 10000 });
+					const exited = once(child, 'exit');
+					const output = child.stdout[Symbol.asyncIterator]();
+					const descriptors = () => readdirSync(`/proc/${child.pid}/fd`).length;
+					try {
+						a.equal(String((await output.next()).value), 'ready');
+						a.equal(descriptors(), 4);
+						a.equal(write(), 'busy!');
+						a.equal(readFileSync(data, 'utf8'), 'unchanged');
+						if (release === 'close') {
+							child.stdin.write('x');
+							a.equal(String((await output.next()).value), '0');
+							a.equal(descriptors(), 3);
+						} else {
+							child.kill('SIGKILL');
+							await exited;
+						}
+						a.equal(write(), '3!');
+						a.ok(readFileSync(data).equals(bytes));
+						a.equal(readFileSync(path, 'utf8'), release === 'exit' ? 'keep' : '');
+					} finally {
+						child.kill();
+						await exited;
+					}
+					writeFileSync(path, 'keep');
+				}
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
 });
 
 function nativeExecutionTests(s: TestApi) {
@@ -2131,6 +2214,8 @@ export second = (): Int32 { 6 };`);
 	@fs.write(filePath(calls), Buffer<Uint8>(0)) >> Int32 { ok(false) } | Unsupported { ok(true) }
 		| InvalidRange { ok(false) } | IoError { ok(false) };
 	get(calls, 0) >> Int32 { equal($, 1) } | Error { ok(false) };
+	@fs.tryLock('${sentinel}.lock') >> NativeHandle { ok(false) } | Unsupported { ok(true) }
+		| Busy { ok(false) } | InvalidRange { ok(false) } | IoError { ok(false) } | OutOfMemory { ok(false) };
 	@fs.write('${sentinel}', Buffer<Uint8>(1)) >> Int32 { ok(false) } | Unsupported { ok(true) }
 		| InvalidRange { ok(false) } | IoError { ok(false) };
 	@fs.read('${sentinel}', 4) >> Buffer<Uint8> { ok(false) } | Unsupported { ok(true) }
@@ -2145,6 +2230,7 @@ export target = (): Int32 { 5 }`);
 				for (const flags of [[], ['--native']]) {
 					const result = run('test', ...flags, path);
 					a.equal(readFileSync(sentinel, 'utf8'), 'keep');
+					a.ok(!existsSync(sentinel + '.lock'));
 					a.equal(result.stderr, '');
 					a.equal(result.status, assertion ? 1 : 0);
 					a.equal(result.stdout, assertion ? `${path}: 1 != 2\n1 failed\n` : 'ok\n');

@@ -12,7 +12,7 @@ import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, c
 import type { ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
 export function isResourceHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['resource']> {
-	return name === 'pipeHost' || name === 'checkHost' || name === 'closeHost' ||
+	return name === 'tryLockHost' || name === 'pipeHost' || name === 'checkHost' || name === 'closeHost' ||
 		name === 'nonblockingHost' || name === 'readIntoHost' || name === 'writeFromHost';
 }
 

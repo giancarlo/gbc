@@ -4724,15 +4724,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function unsupportedResource(symbol: SymbolMap['function'], node: Node, fn: FuncBuilder): Type {
-		if (symbol.name !== 'pipeHost') {
-			for (let i = fnSignature(symbol).params.length; i; i--) fn.body.push(OP_DROP);
+		for (let i = fnSignature(symbol).params.length; i; i--) fn.body.push(OP_DROP);
+		if (symbol.name !== 'pipeHost' && symbol.name !== 'tryLockHost') {
 			emitConst(-1, fn);
 			return BaseTypes.Int32;
 		}
 		const result = abiReturnType(symbol);
 		const error = result?.kind === 'type' && result.family === 'union'
 			? result.members.find(member => member.kind === 'type' && member.name === 'Unsupported') : undefined;
-		if (!result || !error) throw new Error('Missing Unsupported pipe result');
+		if (!result || !error) throw new Error('Missing Unsupported resource result');
 		coerceToUnion(emitErrorValue(error, node, fn), result, fn);
 		return result;
 	}
