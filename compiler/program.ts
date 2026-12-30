@@ -206,7 +206,7 @@ function loadModule(
 	const module = { root, scope, errors: api.errors };
 	rejectGlobalRedefinitions(symbolTable, scope, api.errors);
 	if (!api.errors.length && !skipCheck)
-		checker({ root, errors: api.errors }).run();
+		checker({ root, errors: api.errors, outputSymbol: extraSymbols?.out }).run();
 	normalizeErrors(api.errors);
 	typesTable.pop(typeScope);
 	symbolTable.pop(scope);
@@ -1061,7 +1061,7 @@ export function Program(options?: ProgramOptions) {
 		const debugBuild = !!options?.debug;
 		const parsed = parser(src, { loader: modeOptions.loader });
 		rejectGlobalRedefinitions(symbolTable, parsed.scope, parsed.errors);
-		const checked = checker(parsed);
+		const checked = checker({ ...parsed, outputSymbol: stdlibEntrySymbols.out });
 		checked.run();
 		const hasMain = parsed.root.children.some(c => c.kind === 'main');
 		if (!testMode && requireMain && !hasMain && parsed.errors.length === 0)

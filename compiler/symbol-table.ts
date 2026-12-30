@@ -687,30 +687,7 @@ export function isOpaqueSlot(key: string): boolean {
 	return key === '__trace' || key === '__handle';
 }
 
-export function isNativeHandle(type: Type): boolean {
-	return type.kind === 'type' && type.family === 'data' && !!type.members.__handle;
-}
-
-export function hasHandle(type: Type | undefined, seen?: Set<Type>): boolean {
-	if (type?.kind !== 'type' || seen?.has(type)) return false;
-	if (type.family !== 'data' && type.family !== 'union' && type.family !== 'emission' &&
-		type.family !== 'buffer' && type.family !== 'vector') return false;
-	(seen ??= new Set()).add(type);
-	switch (type.family) {
-		case 'data':
-			return isNativeHandle(type) ||
-				Object.values(type.members).some(member => hasHandle(member.type, seen));
-		case 'union':
-			return type.members.some(member => hasHandle(member, seen));
-		case 'emission':
-			return type.elements.some(member => hasHandle(member, seen)) || hasHandle(type.rest, seen);
-		case 'buffer':
-		case 'vector':
-			return hasHandle(type.elem, seen);
-		default:
-			return false;
-	}
-}
+export { hasHandle, isNativeHandle } from '@cxl/gbc.sdk';
 
 export const BaseTypes = {
 	Int8: { name: 'Int8', kind: 'type', flags: 0, family: 'int', size: 1 },

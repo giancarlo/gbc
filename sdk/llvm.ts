@@ -2,6 +2,8 @@ import { allocator, debugTrace, dropBuffer, printString, references as reference
 import { CompilerError, Flags, text } from './frontend.js';
 import {
 	astDispatchArms,
+	hasHandle,
+	recordFields,
 	type AstContext,
 	type AstNode,
 	type AstNodeMap,
@@ -44,7 +46,7 @@ const float32x4 = '<4 x float>';
 type Representation = Scalar | typeof float32x4 | 'i128';
 type Variant = { type: Representation; character?: true; heap?: CheckedAstType };
 type Shape = Variant & { variants?: readonly Variant[] };
-type Value = Shape & { operand: string; tag?: string };
+type Value = Shape & { operand: string; tag?: string; slots?: string[] };
 type Function<Context extends LlvmAstContext> = {
 	name: string;
 	frame?: { name: string; line: number };
@@ -79,6 +81,10 @@ function heapKey(type: CheckedAstType | undefined): string {
 
 function hasHeap(shape: Shape): boolean {
 	return shape.type === 'ptr' || (shape.variants?.some(variant => variant.type === 'ptr') ?? false);
+}
+
+function hasResource(shape: Shape): boolean {
+	return hasHandle(shape.heap) || !!shape.variants?.some(v => hasHandle(v.heap));
 }
 
 const floatIntrinsics = new Map([
@@ -164,16 +170,6 @@ function variantBits(type: Exclude<ReturnType<typeof irType>, 'ptr'>) {
 function abiType(shape: Shape): string {
 	const type = irType(shape.type);
 	return shape.variants ? `{ ${type}, i8 }` : type;
-}
-
-type RecordFields = Readonly<Record<string, { readonly type?: CheckedAstType }>>;
-
-function isRecordFields(members: CheckedAstType['members']): members is RecordFields {
-	return members !== undefined && !Array.isArray(members);
-}
-
-function recordFields(type: CheckedAstType | undefined): RecordFields {
-	return type?.family === 'data' && isRecordFields(type.members) ? type.members : {};
 }
 
 function memoryType(shape: Shape): string {
@@ -409,6 +405,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			if (pointer === undefined) return input;
 			const slot = referenceSlot(owner);
 			instruction(`store ptr ${pointer}, ptr ${slot}`);
+			input.slots = [slot];
 			if (binding) (owner.bindings ??= new Map<object, string>()).set(binding, slot);
 			return input;
 		}
@@ -489,24 +486,43 @@ export function compileLlvm<Context extends LlvmAstContext>(
 		function decodeVariant(input: Value, variant: Variant): Value {
 			const ir = irType(variant.type);
 			const from = irType(input.type);
-			if (ir === 'ptr') return { ...variant, operand: register(`inttoptr ${from} ${input.operand} to ptr`) };
+			if (ir === 'ptr') return { ...variant, slots: input.slots, operand: register(`inttoptr ${from} ${input.operand} to ptr`) };
 			const width = variantBits(ir);
 			const bits = resizePayload(input.operand, from, width);
 			return { ...variant, operand: width === ir ? bits : register(`bitcast ${width} ${bits} to ${ir}`) };
 		}
 
 		function normalizeShape(input: Value, target: Shape, node: Node): Value {
+			if (input.variants && target.variants) {
+				const source = input.variants.find(v => v.heap?.name === '__data');
+				if (source && !target.variants.some(v => v.heap?.name === '__data')) {
+					const test = register(`icmp eq i8 ${input.tag}, ${variantTag(source, node)}`);
+					return branch(test, () => decodeVariant(input, source), () => ({ ...input, variants: target.variants }), node, target);
+				}
+			}
 			if (input.heap?.family !== 'data') return input;
 			if (target.heap?.family === 'data') return normalizeRecord(input, target.heap, node);
 			if (!target.variants || target.variants.some(variant => variantKey(variant) === variantKey(input))) return input;
 			const records = target.variants.filter(variant => variant.heap?.family === 'data');
-			const candidate = records.length === 1 ? records[0]?.heap : undefined;
+			const source = input.heap;
+			const candidate = records.length === 1 ? records[0]?.heap :
+				records.find(v => v.heap && root.checked?.canAssign?.(v.heap, source))?.heap;
 			return candidate ? normalizeRecord(input, candidate, node) : input;
 		}
 
-		function pack(input: Value, target: Shape, node: Node, owned = false): string {
+		function pack(input: Value, target: Shape, node: Node, ownership?: 'retain' | 'move'): string {
 			input = normalizeShape(input, target, node);
-			if (owned && hasHeap(target)) retain(input);
+			if (ownership && hasHeap(target)) {
+				const slots = ownership === 'move' && hasResource(input) ? input.slots : undefined;
+				if (slots?.[0]) {
+					instruction(`store ptr null, ptr ${slots[0]}`);
+					for (const prior of slots.slice(1)) release(prior);
+				} else retain(input);
+			}
+			return packNormalized(input, target, node);
+		}
+
+		function packNormalized(input: Value, target: Shape, node: Node): string {
 			if (input.variants && !target.variants) return unsupported(node);
 			if (!target.variants && input.tag !== undefined) return unsupported(node);
 			let payload = input.operand;
@@ -525,10 +541,15 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			return register(`insertvalue ${type} ${packed}, i8 ${tag}, 1`);
 		}
 
-		function unpack(target: Shape, input: string): Value {
-			if (!target.variants) return { ...target, operand: input };
+		function movedValue(input: Value, target: Shape, node: Node): Value {
+			return track(unpack(target, pack(input, target, node, 'move')));
+		}
+
+		function unpack(target: Shape, input: string, owner?: string): Value {
+			const slots = owner ? [owner] : undefined;
+			if (!target.variants) return { ...target, slots, operand: input };
 			const abi = abiType(target);
-			return { ...target, operand: register(`extractvalue ${abi} ${input}, 0`), tag: register(`extractvalue ${abi} ${input}, 1`) };
+			return { ...target, slots, operand: register(`extractvalue ${abi} ${input}, 0`), tag: register(`extractvalue ${abi} ${input}, 1`) };
 		}
 
 		function integer(input: Value, node: Node): Integer {
@@ -774,7 +795,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 
 		function storeMember(input: Value, type: Shape, address: string, node: Node): void {
 			const ir = memoryType(type);
-			const packed = pack(input, type, node, true);
+			const packed = pack(input, type, node, 'move');
 			const stored = ir === 'i8' || ir === 'i16' ? register(`trunc i32 ${packed} to ${ir}`) : packed;
 			instruction(`store ${ir} ${stored}, ptr ${address}${memberAlignment(type)}`);
 		}
@@ -850,6 +871,11 @@ ${members.join('\n')}
 
 		function fieldAddress(layout: string, data: string, index: number): string {
 			return register(`getelementptr ${layout}, ptr ${data}, i32 0, i32 ${index}`);
+		}
+
+		function widerLiteral(node: Nodes['data'], target: CheckedAstType) {
+			const source = facts?.types.get(node);
+			return hasHandle(target) && Object.keys(recordFields(source)).some(key => !Object.hasOwn(recordFields(target), key));
 		}
 
 		function record(node: Nodes['data'], type = facts?.types.get(node)): Value {
@@ -1009,7 +1035,7 @@ ${members.join('\n')}
 			if (sameRecord(source, target, node)) return { ...input, heap: target };
 			if (input.tag !== undefined) return unsupported(node);
 			const { fields, layout } = recordLayout(source, node);
-			const [converted, live, , empty] = branches<string | void>(register(`icmp ne ptr ${input.operand}, null`), () => {
+			const [converted, live, , empty] = branches<Value | undefined>(register(`icmp ne ptr ${input.operand}, null`), () => {
 				const source = payload(input.operand);
 				const destination = allocateRecord(target, node);
 				for (const [index, [key, type]] of destination.fields.entries()) {
@@ -1019,9 +1045,12 @@ ${members.join('\n')}
 					const value = loadMember(actual, fieldAddress(layout, source, from));
 					storeMember(value, type, fieldAddress(destination.layout, destination.data, index), node);
 				}
-				return destination.result.operand;
-			}, () => {});
-			return { type: 'ptr', heap: target, operand: register(`phi ptr [ ${converted}, %${live} ], [ null, %${empty} ]`) };
+				return destination.result;
+			}, () => undefined);
+			if (!converted) return unsupported(node);
+			const operand = register(`phi ptr [ ${converted.operand}, %${live} ], [ null, %${empty} ]`);
+			const slots = converted.slots?.concat(input.slots ?? []);
+			return { type: 'ptr', heap: target, operand, slots };
 		}
 
 		function recordMember(input: Value, field: number | string | undefined, node: Node, fallback?: number): Value {
@@ -1111,6 +1140,14 @@ ${members.join('\n')}
 			return value('float', `fadd float ${left}, ${right}`);
 		}
 
+		function readElement(elem: Shape, slot: string): Value {
+			const input = loadMember(elem, slot);
+			if (hasResource(elem)) trapIf(register(input.tag === undefined
+				? `icmp eq ptr ${input.operand}, null` : `icmp eq i8 ${input.tag}, 0`));
+			retain(input);
+			return track(input);
+		}
+
 		function bufferOperation(node: Node, bound: CheckedCall<Node>, args: readonly Value[], assigned?: Node): Value | undefined {
 			const [first, second, third] = args;
 			if (!first) return unsupported(node);
@@ -1147,11 +1184,7 @@ ${members.join('\n')}
 				trapIf(register(`or i1 ${past}, ${full}`));
 			}
 			const slot = register(`getelementptr ${ir}, ptr ${payload(pointer)}, i32 ${index}`);
-			if (op === 'get') {
-				const input = loadMember(elem, slot);
-				retain(input);
-				return track(input);
-			}
+			if (op === 'get') return readElement(elem, slot);
 			const input = assigned ? expr(assigned) : third;
 			if (!input || op !== 'set') return unsupported(node);
 			const previous = hasHeap(elem) ? heapPointer(loadMember(elem, slot)) : undefined;
@@ -1285,12 +1318,25 @@ ${members.join('\n')}
 			return [lhs, leftBlock, rhs, rightBlock];
 		}
 
+		function joinSlots(left: string[], leftBlock: string, right: string[], rightBlock: string): string[] {
+			return Array.from({ length: Math.max(left.length, right.length) }, (_, index) => {
+				const a = left[index] ?? referenceSlot();
+				const b = right[index] ?? referenceSlot();
+				return register(`phi ptr [ ${a}, %${leftBlock} ], [ ${b}, %${rightBlock} ]`);
+			});
+		}
+
 		function branch(test: string, yes: () => Value, no: () => Value, node: Node, checked = abiShape(facts?.types.get(node))): Value {
 			if (checked && (checked.variants || hasHeap(checked))) {
-				const [left, leftBlock, right, rightBlock] = branches(test,
-					() => pack(yes(), checked, node), () => pack(no(), checked, node));
-				const joined = register(`phi ${abiType(checked)} [ ${left}, %${leftBlock} ], [ ${right}, %${rightBlock} ]`);
-				return unpack(checked, joined);
+				const arm = (input: Value) => {
+					const normalized = normalizeShape(input, checked, node);
+					return { packed: packNormalized(normalized, checked, node), slots: normalized.slots };
+				};
+				const [left, leftBlock, right, rightBlock] = branches(test, () => arm(yes()), () => arm(no()));
+				const joined = register(`phi ${abiType(checked)} [ ${left.packed}, %${leftBlock} ], [ ${right.packed}, %${rightBlock} ]`);
+				const slots = hasResource(checked)
+					? joinSlots(left.slots ?? [], leftBlock, right.slots ?? [], rightBlock) : undefined;
+				return { ...unpack(checked, joined), slots };
 			}
 			let type: Representation;
 			const [lhs, leftBlock, rhs, rightBlock] = branches(test, () => {
@@ -1316,7 +1362,7 @@ ${members.join('\n')}
 				if (!type) return [];
 				const argument = args[index];
 				if (!argument) return unsupported(node);
-				return [`${abiType(type)} ${pack(argument, type, node, target.ownedParameters?.[index])}`];
+				return [`${abiType(type)} ${pack(argument, type, node, target.ownedParameters?.[index] ? 'move' : undefined)}`];
 			});
 			const result = target.result === 'void' ? 'void' : abiType(target.result);
 			const invocation = `call ${result} @${target.name}(${values.join(', ')})`;
@@ -1748,7 +1794,12 @@ ${members.join('\n')}
 				return { type: 'u32', character: true, operand: type === 'u8' ? cp
 					: register(`select i1 ${replace}, i32 65533, i32 ${cp}`) };
 			}
-			if (target?.family === 'data') return arg.kind === 'data' ? record(arg, target) : normalizeRecord(expr(arg), target, node);
+			if (target?.family === 'data') {
+				if (arg.kind === 'data' && !widerLiteral(arg, target)) return record(arg, target);
+				const input = expr(arg);
+				if (!hasHandle(target)) return normalizeRecord(input, target, node);
+				return movedValue(input, shape(target, node), node);
+			}
 			const conversion = facts?.conversions.get(node) ?? node.conversion;
 			if (!conversion) return unsupported(node);
 			return convert(node, arg, conversion.target, conversion.range);
@@ -2053,7 +2104,7 @@ ${members.join('\n')}
 					if (owned) replaceReference(owned, unpack(type, packed));
 					instruction(`store ${abi} ${packed}, ptr ${slot}`);
 				});
-				return unpack(type, register(`load ${abi}, ptr ${slot}`));
+				return unpack(type, register(`load ${abi}, ptr ${slot}`), owned);
 			}
 		}
 
@@ -2127,7 +2178,9 @@ ${members.join('\n')}
 				if (!shape) continue;
 				const arg = args[index];
 				if (!arg) return unsupported(node);
-				concrete[index] = unpack(shape, pack(arg, shape, node));
+				concrete[index] = target.ownedParameters?.[index] && hasResource(shape)
+					? movedValue(arg, shape, node)
+					: unpack(shape, pack(arg, shape, node));
 			}
 			activeStreams.add(target);
 			try {
@@ -2233,7 +2286,7 @@ ${members.join('\n')}
 				instruction(`store ${abi} ${packed}, ptr ${slot}`);
 				instruction(`store i1 true, ptr ${present}`);
 			});
-			return { present: register(`load i1, ptr ${present}`), read: () => unpack(type, register(`load ${abi}, ptr ${slot}`)) };
+			return { present: register(`load i1, ptr ${present}`), read: () => unpack(type, register(`load ${abi}, ptr ${slot}`), owned) };
 		}
 
 		function evaluate(node: Node): Value | undefined {
@@ -2341,7 +2394,7 @@ ${members.join('\n')}
 					const target = shape(facts?.types.get(node.symbol) ?? node.symbol.type, node);
 					const owner = scope;
 					statementScope(node, () => {
-						const input = unpack(target, pack(expr(node.value), target, node, true));
+						const input = unpack(target, pack(expr(node.value), target, node, 'retain'));
 						locals.set(node.symbol, track(input, owner, node.symbol));
 					});
 					return;
@@ -2407,7 +2460,7 @@ ${members.join('\n')}
 				emitReturn(no, result);
 			} else {
 				if (tailCall(node, result)) return;
-				const returned = pack(expr(node), result, node, true);
+				const returned = pack(expr(node), result, node, 'retain');
 				cleanup();
 				instruction(`ret ${abiType(result)} ${returned}`);
 			}

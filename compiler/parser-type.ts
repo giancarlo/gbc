@@ -28,6 +28,7 @@ export function parseType(
 	api: ParserApi<ScannerToken>,
 	symbolTable: TypesSymbolTable,
 	valueSymbols: SymbolTable,
+	buildTypeSymbol: (node: Node, name: string) => Type | undefined,
 	loader?: ModuleLoader,
 ) {
 	const { current, optional } = api;
@@ -428,6 +429,11 @@ export function parseType(
 		return t;
 	}
 
+	function typeArgument(node: Node | undefined) {
+		if (node?.kind === 'data') return buildTypeSymbol(node, '__data');
+		if (node?.kind === 'typeident') return node.symbol.type;
+	}
+
 	function applyTypeArgs(
 		node: NodeMap['typeident'],
 		sym: TypeSymbol,
@@ -451,7 +457,7 @@ export function parseType(
 		// substituted at monomorphization).
 		if (sym === BufferSymbol) {
 			const a = argNodes[0];
-			const elem = a?.kind === 'typeident' ? a.symbol.type : AnyData;
+			const elem = typeArgument(a) ?? AnyData;
 			return {
 				...node,
 				symbol: {
@@ -500,8 +506,8 @@ export function parseType(
 		}
 		const subst = new Map<string, Type>();
 		params.forEach((p, i) => {
-			const a = argNodes[i];
-			if (p.name && a?.kind === 'typeident') subst.set(p.name, a.symbol.type);
+			const a = typeArgument(argNodes[i]);
+			if (p.name && a) subst.set(p.name, a);
 		});
 		return {
 			...node,

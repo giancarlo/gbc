@@ -107,8 +107,39 @@ export interface CheckedAstType {
 	readonly size?: number;
 	readonly elem?: CheckedAstType;
 	readonly components?: readonly unknown[];
-	readonly rest?: unknown;
+	readonly rest?: CheckedAstType;
 	readonly elements?: readonly CheckedAstType[];
+}
+
+type RecordFields = Readonly<Record<string, { readonly type?: CheckedAstType }>>;
+
+function isRecordFields(members: CheckedAstType['members']): members is RecordFields {
+	return members !== undefined && !Array.isArray(members);
+}
+
+export function recordFields(type: CheckedAstType | undefined): RecordFields {
+	return type?.family === 'data' && isRecordFields(type.members) ? type.members : {};
+}
+
+export function isNativeHandle(type: CheckedAstType): boolean {
+	return type.family === 'data' && !!recordFields(type).__handle;
+}
+
+export function hasHandle(type: CheckedAstType | undefined, seen?: Set<CheckedAstType>): boolean {
+	if (!type || seen?.has(type)) return false;
+	if (type.family !== 'data' && type.family !== 'union' && type.family !== 'emission' &&
+		type.family !== 'buffer' && type.family !== 'vector') return false;
+	(seen ??= new Set()).add(type);
+	switch (type.family) {
+		case 'data':
+			return isNativeHandle(type) || Object.values(recordFields(type)).some(member => hasHandle(member.type, seen));
+		case 'union':
+			return !!type.members && !isRecordFields(type.members) && type.members.some(member => hasHandle(member, seen));
+		case 'emission':
+			return !!type.elements?.some(member => hasHandle(member, seen)) || hasHandle(type.rest, seen);
+		default:
+			return hasHandle(type.elem, seen);
+	}
 }
 
 type CheckedComparison = Pick<NumericOperationFacts<CheckedAstType>, 'floatType' | 'wide' | 'unsigned'>;
@@ -204,6 +235,7 @@ export interface CheckedProgram<Context extends AstContext> {
 		};
 		readonly body: CheckedBody<AstNode<Context>>;
 	}[];
+	canAssign?(target: CheckedAstType, source: CheckedAstType): boolean;
 }
 
 interface AstReferences<Context extends AstContext> {

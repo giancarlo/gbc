@@ -56,7 +56,7 @@ export function parse(
 		next,
 		catchAndRecover,
 	} = api;
-	const typeParser = parseType(api, typesTable, symbolTable, options.loader);
+	const typeParser = parseType(api, typesTable, symbolTable, buildTypeSymbol, options.loader);
 
 	/**
 	 * Statement separator: `;` separates statements and the trailing `;` is

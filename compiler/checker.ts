@@ -11,6 +11,7 @@ import {
 	emissionElements,
 	isFloatType,
 	isHeapType,
+	typeOwnsHeap,
 	hasHandle,
 	isOpaqueSlot,
 	isNativeHandle,
@@ -29,6 +30,10 @@ import type {
 import { argumentNodes, dataItems, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
+function requiresOwner(type: Type) {
+	return isHeapType(type) || typeOwnsHeap(type);
+}
+
 export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): void {
 	const value = definition.value;
 	if (definition.symbol.name && value.kind === 'fn' && (isVectorType(value.symbol.returnType) ||
@@ -43,9 +48,11 @@ export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): 
  * Perform semantic analysis
  */
 export function checker({
+	outputSymbol,
 	root,
 	errors,
 }: {
+	outputSymbol?: Symbol;
 	root: Node;
 	errors: CompilerError[];
 }) {
@@ -90,6 +97,7 @@ export function checker({
 	} = semantic;
 	const outputOwnershipChecked = new Set<SymbolMap['function']>();
 	const borrowedInputs = new WeakSet<Node>();
+	const embeddedMembers = new Map<Symbol, Symbol[]>();
 	const ownershipBlocks = new Set<NodeMap['fn' | 'main' | 'test']>();
 
 	function checkEach(node: Node[]) {
@@ -268,6 +276,10 @@ export function checker({
 		}
 	}
 
+	function resourceArmsFit(value: Node | undefined, target: Type) {
+		return value?.kind !== '?' || !hasHandle(target) || branchesFit(value, target);
+	}
+
 	function checkCallArgs(
 		chosen: SymbolMap['function'],
 		argTypes: Type[],
@@ -288,7 +300,7 @@ export function checker({
 			if (!typeA || !parameterType) continue;
 			const typeB = reduceType(parameterType, bindings);
 			if (literalFits(argNodes[i], typeB)) continue;
-			if (!canAssign(typeB, typeA))
+			if (!canAssign(typeB, typeA) || !resourceArmsFit(argNodes[i], typeB))
 				error(
 					`Argument of type "${typeToStr(
 						typeA,
@@ -409,7 +421,7 @@ export function checker({
 		if (
 			at.kind === 'type' &&
 			at.family !== 'unknown' &&
-			!canAssign(target, at)
+			(!canAssign(target, at) || !resourceArmsFit(args, target))
 		)
 			error(
 				`Type "${typeToStr(at)}" is not assignable to "${target.name}"`,
@@ -677,7 +689,7 @@ export function checker({
 	}
 
 	function opaqueConstructor(type: Type) {
-		return type === BT.Trace || hasHandle(type);
+		return type === BT.Trace || isNativeHandle(type);
 	}
 
 	function checkCall(
@@ -1011,28 +1023,25 @@ export function checker({
 		ret: Type,
 		resolve = resolveType,
 	) {
-		if (node.statements?.length !== 1)
-			return;
-		const statement = node.statements[0];
-		const stmt =
-			statement?.kind === 'next' ? statement.children?.[0] : statement;
-		if (
-			!stmt ||
-			stmt.kind === 'done' ||
-			stmt.kind === 'break'
-		)
-			return;
-		const t = resolve(stmt);
-		if (
-			t &&
-			!isTypeParam(t) &&
-			!canAssign(ret, t) &&
-			!branchesFit(stmt, ret, resolve)
-		)
-			error(
-				`Type "${typeToStr(t)}" is not assignable to return type "${typeToStr(ret)}"`,
-				stmt,
-			);
+		if (node.statements?.length !== 1 && !hasHandle(ret)) return;
+		function checkValue(value: Node | undefined) {
+			if (!value || value.kind === 'done' || value.kind === 'break') return;
+			if (value.kind === '?' && hasHandle(ret)) {
+				checkValue(value.children[1]);
+				checkValue(value.children[2]);
+				return;
+			}
+			const type = resolve(value);
+			if (type && !isTypeParam(type) && !canAssign(ret, type) && !branchesFit(value, ret, resolve))
+				error(
+					`Type "${typeToStr(type)}" is not assignable to return type "${typeToStr(ret)}"`,
+					value,
+				);
+		}
+		for (const statement of node.statements ?? []) {
+			if (statement.kind === 'next') checkValue(statement.children?.[0]);
+			else if (node.statements?.length === 1) checkValue(statement);
+		}
 	}
 
 	function checkRestEmissions(
@@ -1258,7 +1267,7 @@ export function checker({
 		const v = collapsedValue(def.value);
 		if (v.kind === 'ident') return false;
 		const mode = expressionOwnership(v);
-		return mode !== 'borrow' && mode !== 'var' && isHeapType(resolver(v));
+		return mode !== 'borrow' && mode !== 'var' && requiresOwner(resolver(v));
 	}
 	type Move = {
 		position: Position;
@@ -1312,8 +1321,14 @@ export function checker({
 		owned: ReadonlySet<Symbol>,
 		onMove: (sym: Symbol, position: Position) => void,
 	): void {
-		if (value.kind !== 'data' && value.kind !== '?' && value.kind !== '??') return;
+		if (value.kind !== 'data' && value.kind !== '?' && value.kind !== '??' && value.kind !== 'call') return;
 		const moves = new Map<Symbol, Position>();
+
+		function recordArgument(node: Node) {
+			if (node.kind !== 'call' || node.children[0].kind !== 'typeident') return;
+			const type = resolver(node);
+			if (type.kind === 'type' && type.family === 'data') return node.children[1];
+		}
 
 		function visit(input: Node, seen: Set<Symbol>, member: boolean): void {
 			const node = collapsedValue(input);
@@ -1329,18 +1344,22 @@ export function checker({
 				for (const symbol of joined) seen.add(symbol);
 				return;
 			}
+			const arg = recordArgument(node);
+			if (arg) return visit(arg, seen, member);
 			if (node.kind === 'data') {
 				for (const item of dataItems(node)) visit(itemValue(item), seen, true);
 				return;
 			}
 			if (!member) return;
 			if (node.kind !== 'ident') return checkEmbeddedBorrow(node);
-			if (!isHeapType(resolver(node))) return;
+			const type = resolver(node);
+			if (!requiresOwner(type)) return;
 			const symbol = node.symbol;
+			const outerOwner = hasHandle(type) && bindingOwnership(symbol) === 'own';
 			const name = symbol.name ?? '';
 			if (seen.has(symbol))
 				error(`"${name}" is embedded twice — a record member owns its value`, node);
-			else if (!owned.has(symbol))
+			else if (!owned.has(symbol) && !outerOwner)
 				error(`cannot embed borrowed "${name}" — record members own their values`, node);
 			else moves.set(symbol, node);
 			seen.add(symbol);
@@ -1387,7 +1406,7 @@ export function checker({
 			if (mode === 'own')
 				walkEmbeds(arg, owned, (symbol, position) => moved.set(symbol, consumingMove(node, fn, i, position)));
 			const type = resolver(arg);
-			const heap = isHeapType(type);
+			const heap = requiresOwner(type);
 			if (!heap || hasHandle(type)) continue;
 			if (arg.kind !== 'ident') {
 				const ownership = expressionOwnership(arg);
@@ -1452,13 +1471,14 @@ export function checker({
 		type Block = NodeMap['fn' | 'main' | 'test'];
 		type Root = Symbol | Node;
 		type Value = { roots: Root[]; type: Type; own?: boolean; fresh?: boolean };
-		type State = { moved: Set<Root>; live: boolean };
+		type State = { ordinary: Set<Symbol>; moved: Set<Root>; live: boolean };
 		const key = createSpecializationKey();
 		const checked = new Set<string>();
-		const fork = (s: State): State => ({ moved: new Set(s.moved), live: s.live });
+		const fork = (s: State): State => ({ ordinary: new Set(s.ordinary), moved: new Set(s.moved), live: s.live });
 		function join(state: State, paths: State[]) {
 			const live = paths.filter(path => path.live);
 			state.live = !!live.length;
+			state.ordinary = new Set(live.flatMap(path => [...path.ordinary]));
 			state.moved = new Set(live.flatMap(path => [...path.moved]));
 		}
 
@@ -1498,6 +1518,7 @@ export function checker({
 			let input: Value | undefined;
 			let inputType: Type | undefined;
 			const pathTypes = new Map<Symbol, Type>();
+			const borrows = new Map<Node, Root[]>();
 
 			function forwardedType(node: Node) {
 				if (node.kind === '$') return inputType;
@@ -1527,12 +1548,50 @@ export function checker({
 				body(definition, actual);
 			}
 
+			const embeddedOwners = new Map<Symbol, Symbol>();
+
+			function variableOrigins(node: Node) {
+				return borrowOrigins(node).filter(root => root.kind === 'variable' || root.kind === 'parameter')
+					.map(root => {
+						let owner: Symbol = root;
+						while (embeddedOwners.has(owner)) owner = embeddedOwners.get(owner) ?? owner;
+						return owner;
+					});
+			}
+
+			function ordinaryUse(arg: Node, state: State, loans?: Set<Root>) {
+				if (isCopyType(typeOf(arg))) return;
+				if (loans) {
+					for (const root of variableOrigins(arg)) loans.add(root);
+				} else if (arg.kind === '?') {
+					const paths = arg.children.slice(1).map(branch => {
+						const path = fork(state);
+						if (branch) ordinaryUse(branch, path);
+						return path;
+					});
+					join(state, paths);
+				} else if (arg.kind === 'ident' && expressionOwnership(arg) === 'own') {
+					if (state.moved.has(arg.symbol) || state.ordinary.has(arg.symbol)) error(`"${arg.symbol.name}" used after move`, arg);
+					state.ordinary.add(arg.symbol);
+				}
+			}
+
+			function invalidateLoans(writes: Set<Root>, state: State) {
+				if (writes.size) {
+					for (const [loan, origins] of borrows)
+						if (!writes.has(loan) && origins.some(root => writes.has(root)))
+							state.moved.add(loan);
+				}
+			}
+
 			function argumentsInOrder(target: SymbolMap['function'], args: Node[], state: State, carrier?: Node, initial?: Value) {
 				const params = target.parameters ?? [];
 				const bound = bindCallArguments(params, args);
 				const values = new Map<Node, Value>();
 				const loans = new Set<Root>();
+				const writes = new Set<Root>();
 				const supplied = new Map<Symbol, Value>();
+				const transfers: Node[] = [];
 				for (const index of bound.evaluationOrder) {
 					const arg = bound.arguments[index];
 					const param = params[index];
@@ -1541,27 +1600,56 @@ export function checker({
 					if (bound.defaulted.includes(index)) defaults = supplied;
 					const value = arg === carrier ? initial : visit(arg, state);
 					defaults = previous;
-					if (!value) continue;
+					if (!value) {
+						if (param.ownership === 'own') transfers.push(arg);
+						else ordinaryUse(arg, state, loans);
+						continue;
+					}
+					if (target.flags & Flags.Intrinsic && target.name === 'length' && isNativeHandle(value.type))
+						error('cannot inspect an opaque NativeHandle', arg);
 					values.set(arg, value);
 					supplied.set(param, { roots: value.roots, type: value.type });
 					if (param.ownership === 'own') move(value, arg, state);
-					else for (const root of value.roots) if (!state.moved.has(root)) loans.add(root);
+					else for (const root of value.roots) {
+						if (state.moved.has(root)) continue;
+						if (writes.has(root) || param.ownership === 'var' && loans.has(root))
+							error('mutable borrow of NativeHandle overlaps another argument', arg);
+						if (param.ownership === 'var') writes.add(root);
+						loans.add(root);
+					}
 				}
+				for (const arg of transfers) ordinaryUse(arg, state);
+				invalidateLoans(writes, state);
 				return { values, loans, bound };
+			}
+
+			function construct(call: NodeMap['call'], state: State): Value | undefined {
+				const [callee, args] = call.children;
+				const type = typeOf(call);
+				const container = callee.kind === 'typeident' && type.kind === 'type' && hasHandle(type) &&
+					(type.family === 'buffer' || type.family === 'data' && !opaqueConstructor(type));
+				for (const arg of argumentNodes(args)) {
+					const value = visit(arg, state);
+					if (!value) continue;
+					if (container && type.family === 'data') move(value, arg, state);
+					else if (opaque(value)) error('cannot cast or inspect an opaque NativeHandle value', arg);
+				}
+				if (container) return { roots: [call], type, own: true, fresh: true };
+				if (hasHandle(type)) error('cannot construct an opaque NativeHandle value', call);
 			}
 
 			function invoke(call: NodeMap['call'], state: State, carrier?: Node, initial?: Value): Value | undefined {
 				const target = effectiveCallFunction(call);
 				const [callee, args] = call.children;
 				const raw = argumentNodes(args);
-				if (!target || callee.kind === 'typeident') {
-					if (raw.map(arg => visit(arg, state)).some(opaque) || hasHandle(typeOf(call)))
-						error('cannot cast or construct an opaque NativeHandle value', call);
-					return;
-				}
+				if (!target || callee.kind === 'typeident') return construct(call, state);
+				if (callee.kind === 'ident' && callee.symbol === outputSymbol &&
+					raw.some(arg => isNativeHandle(arg === carrier && initial ? initial.type : typeOf(arg))))
+					error('cannot inspect an opaque NativeHandle', call);
 				const { values, loans, bound } = argumentsInOrder(target, raw, state, carrier, initial);
 				for (const root of loans)
-					if (state.moved.has(root)) error('conflicting move and borrow of NativeHandle', call);
+					if (state.moved.has(root) || (root.kind === 'variable' && state.ordinary.has(root)))
+						error('conflicting move and borrow of NativeHandle', call);
 				const output = typeOf(call);
 				const resource = hasHandle(output);
 				if (!values.size && !resource) return;
@@ -1575,7 +1663,9 @@ export function checker({
 					if (resource) error('unknown NativeHandle borrow origin', call);
 					return;
 				}
-				return { roots, type: output };
+				borrows.set(call, roots);
+				state.moved.delete(call);
+				return { roots: [...roots, call], type: output };
 			}
 
 			function spreadResult(stage: Node, target: SymbolMap['function'], carrier: Value): Value | undefined {
@@ -1668,7 +1758,7 @@ export function checker({
 							const path = fork(state);
 							paths.push(path);
 							const narrowed = value && !isCopyType(type) ? { ...value, type } : undefined;
-							result = mergeValues(result, advance(arm, carrier, index, path, narrowed, type));
+							result = mergeValues(arm, result, advance(arm, carrier, index, path, narrowed, type));
 						}
 						join(state, paths);
 						return result;
@@ -1747,6 +1837,10 @@ export function checker({
 						else pathTypes.delete(node.symbol);
 						locals.delete(node.symbol);
 						state.moved.delete(node.symbol);
+						state.ordinary.delete(node.symbol);
+						embeddedOwners.delete(node.symbol);
+						for (const member of embeddedMembers.get(node.symbol) ?? [])
+							if (state.ordinary.has(member)) embeddedOwners.set(member, node.symbol);
 						if (value) locals.set(node.symbol, value.fresh
 							? { roots: [node.symbol], type: value.type, own: true }
 							: { roots: value.roots, type: value.type });
@@ -1770,17 +1864,43 @@ export function checker({
 				if (roots?.some(root => state.moved.has(root))) error('NativeHandle used after move', node);
 			}
 
+			function readIdent(node: NodeMap['ident'], state: State) {
+				const value = defaults?.get(node.symbol) ?? locals.get(node.symbol);
+				read(value?.roots ?? [node.symbol], state, node);
+				if (!value && (state.moved.size || state.ordinary.size) && !isCopyType(typeOf(node))) {
+					const origins = variableOrigins(node);
+					read(origins, state, node);
+					if (state.ordinary.has(node.symbol) && !embeddedOwners.has(node.symbol) || origins.some(root => state.ordinary.has(root)))
+						error(`"${node.symbol.name}" used after move`, node);
+				}
+				if (!value && hasHandle(typeOf(node))) error('cannot capture a NativeHandle', node);
+				return value;
+			}
+
 			function expression(node: Node, state: State): Value | undefined {
 				switch (node.kind) {
-					case 'ident': {
-						const value = defaults?.get(node.symbol) ?? locals.get(node.symbol);
-						read(value?.roots, state, node);
-						if (!value && hasHandle(typeOf(node))) error('cannot capture a NativeHandle', node);
-						return value;
-					}
+					case 'ident': return readIdent(node, state);
 					case '$':
 						read(input?.roots, state, node);
 						return input && { roots: input.roots, type: input.type };
+					case 'data': {
+						const collapsed = collapsedValue(node);
+						if (collapsed !== node) return visit(collapsed, state);
+						const type = typeOf(node);
+						for (const item of dataItems(node)) {
+							const field = itemValue(item);
+							const value = visit(field, state);
+							if (!value) {
+								ordinaryUse(field, state);
+								if (hasHandle(type)) checkEmbeddedBorrow(field, typeOf(field));
+								continue;
+							}
+							if (!value.own) error('cannot store a borrowed NativeHandle value', field);
+							else move(value, field, state);
+						}
+						if (hasHandle(type)) return { roots: [node], type, own: true, fresh: true };
+						return;
+					}
 					case '.': {
 						const owner = visit(node.children[0], state);
 						if (!owner) return;
@@ -1801,22 +1921,38 @@ export function checker({
 				}
 			}
 
+			function alternative(node: Node, state: State): Value | undefined {
+				if (node.kind === '?') return branches(node, state, alternative);
+				const value = visit(node, state);
+				if (value || !state.live) return value;
+				const type = typeOf(node);
+				if (isCopyType(type)) return;
+				const own = expressionOwnership(node) === 'own';
+				if (node.kind === 'ident' && state.ordinary.has(node.symbol)) error('NativeHandle used after move', node);
+				const roots = node.kind === 'ident' ? [node.symbol] : [node];
+				return { roots, type, own, fresh: own && node.kind !== 'ident' };
+			}
+
 			function branches(node: NodeMap['?'], state: State, evaluate = visit): Value | undefined {
 				const [condition, yes, no] = node.children;
 				if (opaque(visit(condition, state))) error('cannot inspect an opaque NativeHandle', condition);
 				const left = fork(state), right = fork(state);
-				const a = evaluate(yes, left);
-				const b = no && evaluate(no, right);
+				const arm = evaluate === visit && hasHandle(typeOf(node)) ? alternative : evaluate;
+				const a = arm(yes, left);
+				const b = no && arm(no, right);
 				join(state, [left, right]);
-				return mergeValues(a, b);
+				return mergeValues(node, a, b);
 			}
 
-			function mergeValues(a?: Value, b?: Value): Value | undefined {
+			function mergeValues(node: Node, a?: Value, b?: Value): Value | undefined {
 				if (!a) return b;
 				if (!b) return a;
+				const type = mergeValueTypes(a.type, b.type);
+				if (hasHandle(type) && (!canAssign(type, a.type) || !canAssign(type, b.type)))
+					error('resource alternatives are not assignable to the same type', node);
 				return {
 					roots: [...a.roots, ...b.roots],
-					type: mergeValueTypes(a.type, b.type),
+					type,
 					own: a.own && b.own,
 					fresh: a.fresh && b.fresh,
 				};
@@ -1854,7 +1990,7 @@ export function checker({
 					return forward?.(path, item, { type: value.type, roots: [item], own: true, fresh: true });
 				});
 			}
-			const state: State = { moved: new Set(), live: true };
+			const state: State = { ordinary: new Set(), moved: new Set(), live: true };
 			for (const statement of block.statements ?? []) {
 				if (opaque(visit(statement, state)) && block.kind === 'test')
 					error('unused NativeHandle value', statement);
@@ -1890,6 +2026,9 @@ export function checker({
 				walkEmbeds(s.value, owned, m => {
 					owned.delete(m);
 					borrowed.set(m, new Set([s.symbol]));
+					const members = embeddedMembers.get(s.symbol) ?? [];
+					members.push(m);
+					embeddedMembers.set(s.symbol, members);
 				});
 				const roots = borrowOrigins(s.value);
 				if (ownedHere(s)) {
@@ -2028,6 +2167,13 @@ export function checker({
 		checkOwnedReturn(carrier, owned, fn);
 	}
 
+	function ownedUnionStage(stage: Node): boolean {
+		if (stage.kind === '|') return stage.children.every(ownedUnionStage);
+		if (pipeOutputOwnership(stage) === 'own') return true;
+		const output = pipeFunctionNode(stage)?.symbol.returnType;
+		return !!output && isCopyType(output);
+	}
+
 	function checkOwnedReturn(
 		input: Node,
 		owned: Set<Symbol>,
@@ -2050,9 +2196,13 @@ export function checker({
 			return;
 		}
 		const type = resolver(node);
-		if (!isHeapType(type) || hasHandle(type)) return;
+		if (!requiresOwner(type) || hasHandle(type)) return;
+		if (type.kind === 'type' && type.family === 'union' && node.kind === '>>') {
+			const last = node.children.at(-1);
+			if (last && ownedUnionStage(last)) return;
+		}
 		if (node.kind === 'ident' && owned.has(node.symbol)) return;
-		if (['string', 'interp', 'data'].includes(node.kind))
+		if (['string', 'interp', 'data', '/', '%'].includes(node.kind))
 			return;
 		if (node.kind === 'call') {
 			if (effectiveCallFunction(node)?.returnOwnership === 'own') return;
@@ -2152,7 +2302,7 @@ export function checker({
 		const known = !(t.kind === 'type' && t.family === 'unknown');
 		if (c.symbol.returnType && branchesFit(stmt, c.symbol.returnType))
 			return;
-		if (known && c.symbol.returnType && !canAssign(c.symbol.returnType, t))
+		if (known && c.symbol.returnType && (!canAssign(c.symbol.returnType, t) || !resourceArmsFit(stmt, c.symbol.returnType)))
 			error(
 				`Type "${typeToStr(t)}" is not assignable to return type "${typeToStr(c.symbol.returnType)}"`,
 				stmt,
@@ -2530,7 +2680,9 @@ export function checker({
 			return last ? pipeOutputOwnership(last) : undefined;
 		}
 		if (node.kind === '?') {
-			const modes = node.children.slice(1).map(branch => branch ? expressionOwnership(branch) : undefined);
+			const modes = node.children.slice(1)
+				.filter(branch => !branch || !isCopyType(resolver(branch)))
+				.map(branch => branch ? expressionOwnership(branch) : undefined);
 			return modes.every(mode => mode === modes[0]) ? modes[0] : 'borrow';
 		}
 		if (node.kind === 'next')
@@ -2638,8 +2790,12 @@ export function checker({
 			error('cannot move shared borrow into `own` stage', stage);
 	}
 
-	function checkEmbeddedBorrow(member: Node) {
-		if (isHeapType(resolver(member)) && expressionOwnership(member) === 'borrow')
+	function checkEmbeddedBorrow(member: Node, type = resolver(member)) {
+		if (!requiresOwner(type)) return;
+		const mode = expressionOwnership(member);
+		if (mode === 'borrow' && member.kind === 'call' && type.kind === 'type' && type.family === 'union' &&
+			argumentNodes(member.children[1]).every(arg => isCopyType(resolver(arg)))) return;
+		if (mode === 'borrow' || mode === 'var')
 			error('cannot embed borrowed result — record members own their values', member);
 	}
 

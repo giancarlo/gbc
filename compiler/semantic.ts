@@ -5,6 +5,7 @@ import type { CompilerAstContext, InfixNode, Node, NodeMap } from './node.js';
 import {
 	BaseTypes as BT,
 	hasHandle,
+	isNativeHandle,
 	isOpaqueSlot,
 	BufferSymbol,
 	Flags,
@@ -856,6 +857,29 @@ function canAssignEmission(
 	);
 }
 
+function sameElementStorage(to: Type, from: Type): boolean {
+	if (to === from || isTypeParam(to)) return true;
+	if (to.kind !== 'type' || from.kind !== 'type' || to.family !== from.family) return false;
+	if (to.family === 'data' && from.family === 'data') {
+		const keys = Object.keys(to.members);
+		const source = Object.keys(from.members);
+		return keys.length === source.length && keys.every((key, index) => {
+			const a = to.members[key]?.type, b = from.members[key]?.type;
+			return key === source[index] && (a === b || !!a && !!b && sameElementStorage(a, b));
+		});
+	}
+	if (to.family === 'union' && from.family === 'union')
+		return to.members.length === from.members.length &&
+			to.members.every(a => from.members.some(b => a.name === b.name && sameElementStorage(a, b)));
+	if (to.family === 'buffer' && from.family === 'buffer')
+		return to.name === from.name && sameElementStorage(to.elem, from.elem);
+	return sameScalarType(to, from) || sameType(to, from);
+}
+
+function compatibleElements(to: Type, from: Type) {
+	return canAssign(to, from) && (to === from || !hasHandle(to) && !hasHandle(from) || sameElementStorage(to, from));
+}
+
 function canAssign(to: Type, a: Type): boolean {
 	if (to === a) return true;
 	if (a.components?.some(c => !hasHandle(a) && canAssign(to, c))) return true;
@@ -873,7 +897,7 @@ function canAssign(to: Type, a: Type): boolean {
 	if (to.family === 'buffer' && a.family === 'buffer')
 		return (
 			(!to.components || to.name === a.name) &&
-			canAssign(to.elem, a.elem)
+			compatibleElements(to.elem, a.elem)
 		);
 	if (to.family === 'vector' && a.family === 'vector')
 		return canAssign(to.elem, a.elem);
@@ -1003,7 +1027,7 @@ function canAssignCoercion(to: ResolvedType, a: ResolvedType): boolean {
 
 function canAssignData(to: ResolvedType, a: ResolvedType): boolean {
 	if (to.family !== 'data' || a.family !== 'data') return false;
-	if (hasHandle(to) || hasHandle(a)) return false;
+	if (isNativeHandle(to) || isNativeHandle(a)) return false;
 	// A named type is nominal — its identity is the type-symbol instance,
 	// not its structure. The `to === a` test in `canAssign` is that identity
 	// check, so reaching here means the instances already differ; two types that
@@ -1073,10 +1097,29 @@ function unionOf(types: Type[], preferFirst = false): Type {
 	};
 }
 
+export function conditionalType(node: NodeMap['?'], resolve: (node: Node) => Type): Type {
+	const [, yes, no] = node.children;
+	if (yes.kind === 'break' || yes.kind === 'done') return no ? resolve(no) : BT.Void;
+	const left = resolve(yes);
+	if (!no || no.kind === 'break' || no.kind === 'done') return left;
+	const right = resolve(no);
+	if (right === BT.Unknown) return BT.Unknown;
+	return hasHandle(left) || hasHandle(right) ? mergeValueTypes(left, right) : left;
+}
+
 export function mergeValueTypes(left: Type, right: Type): Type {
 	if (left.kind !== 'type' || right.kind !== 'type') return left;
-	if (left === right || (left.name === right.name && left.family === right.family)) return left;
-	return unionOf([left, right], true);
+	if (left === right) return left;
+	if (left.name !== right.name || left.family !== right.family) return unionOf([left, right], true);
+	if (left.family !== 'data' || right.family !== 'data' || left.name !== '__data' ||
+		(!hasHandle(left) && !hasHandle(right)) || canAssign(left, right)) return left;
+	const members = { ...left.members };
+	for (const [key, field] of Object.entries(members)) {
+		const other = right.members[key]?.type;
+		if (field.kind === 'variable' && field.type && other)
+			members[key] = { ...field, type: mergeValueTypes(field.type, other) };
+	}
+	return { ...left, members };
 }
 
 function fallbackResultType(left: Type, right: Type, rightFirst = false): Type {
@@ -1279,8 +1322,10 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 			const visit = (node: Node): void => {
 				if (seen.has(node)) return;
 				seen.add(node);
-				if (node.kind === 'ident')
+				if (node.kind === 'ident') {
+					uses.set(node.symbol, index);
 					for (const origin of borrowOrigins(node, resolveCall)) uses.set(origin, index);
+				}
 				for (const child of childNodes(node)) if (child) visit(child);
 			};
 			visit(statement);
@@ -1348,6 +1393,11 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		fnSym: SymbolMap['function'],
 		args: Type[],
 	): Type {
+		const origin = fnSym.returnBorrowOrigins?.[0];
+		if (fnSym.flags & Flags.Intrinsic && fnSym.returnOwnership === 'own' && origin !== undefined) {
+			const destination = args[origin];
+			if (destination?.kind === 'type' && destination.family === 'buffer') return destination;
+		}
 		return functionTypeParameters(fnSym).length ? reduceType(rt, callTypeBindings(fnSym, args)) : rt;
 	}
 
@@ -1847,13 +1897,8 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 			case '&&':
 			case '||':
 				return BT.Bool;
-			case '?': {
-				const truthy = node.children[1];
-				const falsy = node.children[2];
-				const result =
-					truthy.kind === 'break' || truthy.kind === 'done' ? falsy : truthy;
-				return result ? resolver(result) : BT.Void;
-			}
+			case '?':
+				return conditionalType(node, resolver);
 			case '??':
 				return fallbackResultType(
 					resolver(node.children[0]),
@@ -1944,13 +1989,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 					rets.push(resolver(n));
 					return;
 				}
-				const statement = n.statements?.[0];
-				if (!statement) {
-					rets.push(BT.Void);
-					return;
-				}
-				const body =
-					statement.kind === 'next' ? statement.children?.[0] : statement;
+				const body = n.statements?.find(item => item.kind === 'next')?.children?.[0];
 				if (!body) {
 					rets.push(BT.Void);
 					return;
@@ -2236,6 +2275,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		isTypeParam,
 		refsAny,
 		canAssign,
+		sameElementStorage,
 		sameType,
 		isVectorArithmetic,
 		valueType,

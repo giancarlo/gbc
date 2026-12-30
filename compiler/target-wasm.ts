@@ -33,6 +33,8 @@ import {
 	classifyEmission,
 	isFloatType,
 	isHeapType,
+	isNativeHandle,
+	hasHandle,
 	typeOwnsHeap,
 	isInt64Type,
 	isIntType,
@@ -752,6 +754,8 @@ export interface LibraryObject {
 	relocs: ObjReloc[];
 }
 
+type OmittedField = { key: string; type: Type | undefined; from: number };
+
 interface FuncBuilder extends ModuleType {
 	deferred?: NodeMap['fn'];
 	body: number[];
@@ -800,6 +804,9 @@ interface FuncBuilder extends ModuleType {
 		 * this body owns it like a temp, but by its real name (moves and
 		 * re-passes release it). Tail calls may free these too. */
 		paramOwned?: boolean;
+		conditionalMove?: boolean;
+		transferred?: number;
+		omitted?: OmittedField[];
 	}[];
 	/** Source line of the fn definition — chain-frame attribution (debug). */
 	originLine?: number;
@@ -1855,22 +1862,49 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function emitOwnedFrees(fn: FuncBuilder, from = 0) {
 		if (!fn.owned) return;
 		for (const o of fn.owned.slice(from)) {
-			const u = o.type;
-			if (
-				o.tagIdx !== undefined &&
-				u?.kind === 'type' &&
-				u.family === 'union'
-			) {
-				emitUnionFree(u, o.localIdx, o.tagIdx, fn);
-				continue;
+			if (o.transferred !== undefined) {
+				emitLoadLocal(o.transferred, fn);
+				fn.body.push(OP_I32_EQZ, OP_IF, 0x40);
 			}
-			const loadPay = () => {
-				fn.body.push(OP_LOCAL_GET);
-				uleb128(o.localIdx, fn.body);
-			};
-			emitDataMemberFrees(loadPay, o.type, fn);
+			emitOwnedFree(o, fn);
+			if (o.transferred !== undefined) {
+				fn.body.push(OP_END);
+				emitConst(0, fn);
+				emitStoreLocal(o.transferred, fn);
+			}
+		}
+	}
+
+	function emitOwnedFree(o: DispatchAliases[number], fn: FuncBuilder) {
+		const u = o.type;
+		if (
+			o.tagIdx !== undefined &&
+			u?.kind === 'type' &&
+			u.family === 'union'
+		) {
+			emitUnionFree(u, o.localIdx, o.tagIdx, fn);
+			if (o.conditionalMove) {
+				emitConst(0, fn);
+				emitStoreLocal(o.tagIdx, fn);
+			}
+			return;
+		}
+		const loadPay = () => {
+			fn.body.push(OP_LOCAL_GET);
+			uleb128(o.localIdx, fn.body);
+		};
+		if (o.conditionalMove) {
 			loadPay();
-			emitFixedCall(fn, freeBuilderIdx);
+			fn.body.push(OP_IF, 0x40);
+		}
+		freeOmitted(o.localIdx, o.omitted, fn);
+		emitDataMemberFrees(loadPay, o.type, fn);
+		loadPay();
+		emitFixedCall(fn, freeBuilderIdx);
+		if (o.conditionalMove) {
+			emitConst(0, fn);
+			emitStoreLocal(o.localIdx, fn);
+			fn.body.push(OP_END);
 		}
 	}
 
@@ -2141,9 +2175,33 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return unionOfTypes(comparisonValueType(yes, fn), comparisonValueType(no, fn));
 	}
 
-	function compileTernaryBranch(branch: Node, fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops): Type {
-		if (drops) return compileComparisonValue(branch, fn, drops);
-		const type = compileExpr(branch, fn, target);
+	function restoreConditionalOwners(before: NonNullable<FuncBuilder['owned']>, fn: FuncBuilder) {
+		const retained = new Set(fn.owned);
+		for (const owner of before) {
+			if (retained.has(owner)) continue;
+			if (fn.paramMap.get(owner.sym) === owner.localIdx && !hasHandle(owner.type)) {
+				owner.transferred ??= allocLocal(fn, I32);
+				emitConst(1, fn);
+				emitStoreLocal(owner.transferred, fn);
+			} else {
+				owner.conditionalMove = true;
+				emitConst(0, fn);
+				emitStoreLocal(owner.tagIdx ?? owner.localIdx, fn);
+			}
+			(fn.owned ??= []).push(owner);
+		}
+	}
+
+	function compileTernaryBranch(branch: Node, fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops, stored = false): Type {
+		if (drops) return target?.family === 'data'
+			? compileInlineView(branch, target, fn, drops)
+			: compileComparisonValue(branch, fn, drops);
+		const before = fn.owned;
+		const type = compileExpr(branch, fn, target, stored);
+		const move = stored || target && hasHandle(target);
+		if (move) releaseOwned(fn, branch);
+		if (before && fn.owned !== before) restoreConditionalOwners(before, fn);
+		if (move && target) return projectOwnedValue(branch, type, target, fn, stored);
 		if (branch.kind === 'string' && target?.family === 'union') {
 			const literal = literalType(branch);
 			if (literal && target.members.some(m => memberKey(m) === memberKey(literal)))
@@ -2152,15 +2210,22 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return type;
 	}
 
-	function compileTernary(node: NodeMap['?'], fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops): Type {
+	function compileTernary(node: NodeMap['?'], fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops, stored = false): Type {
 		const cond = node.children[0];
 		const thenBranch = node.children[1];
 		const elseBranch = node.children[2];
+		const compileArm = (branch: Node, cleanup?: ComparisonDrops) => {
+			const actual = compileTernaryBranch(branch, fn, target, cleanup, stored);
+			const other = branch === thenBranch ? elseBranch : thenBranch;
+			if (!target && !cleanup && other && hasHandle(inferType(node, fn)) &&
+				ownableExpr(branch, fn) && !ownableExpr(other, fn)) trackConditionalTemp(actual, fn);
+			return actual;
+		};
 		const known = compileKnownCondition(cond, fn);
 		if (known !== undefined) {
 			const taken = known ? thenBranch : elseBranch;
 			if (!taken) return BaseTypes.Void;
-			return compileTernaryBranch(taken, fn, target, drops);
+			return compileArm(taken, drops);
 		}
 		compileExpr(cond, fn);
 		const branches = comparisonBranches(fn, drops);
@@ -2168,7 +2233,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (!elseBranch) {
 			fn.body.push(0x40);
 			fn.blockDepth++;
-			const t = compileExpr(thenBranch, fn);
+			const t = compileTernaryBranch(thenBranch, fn);
 			if (fn.fusion && hasRuntimeValue(t)) fn.fusion.emit(t, thenBranch);
 			else if (hasRuntimeValue(t)) fn.body.push(OP_DROP);
 			fn.body.push(OP_END);
@@ -2176,7 +2241,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return BaseTypes.Void;
 		}
 		const inferred = ternaryType(thenBranch, elseBranch, fn);
-		const effective = isStringType(inferred) && target?.family === 'union' &&
+		const effective = target && (stored || drops || hasHandle(target)) ? target : isStringType(inferred) && target?.family === 'union' &&
 			target.members.some(m => m.kind === 'type' && m.family === 'literal' && typeof m.value === 'string')
 			? target : inferred;
 		const savedPipeValue = fn.pipeValue;
@@ -2188,6 +2253,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				effective,
 				fn,
 				target,
+				compileArm,
 				branches?.yes,
 				branches?.no,
 			);
@@ -2196,12 +2262,25 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
+	function trackConditionalTemp(type: Type, fn: FuncBuilder) {
+		if (!typeOwnsHeap(type)) return;
+		const tagIdx = isUnionType(type) ? allocLocal(fn, I32) : undefined;
+		const localIdx = allocLocal(fn, tagIdx === undefined ? I32 : unionPayloadWasm(type));
+		if (tagIdx !== undefined) emitStoreLocal(tagIdx, fn);
+		fn.body.push(OP_LOCAL_TEE);
+		uleb128(localIdx, fn.body);
+		if (tagIdx !== undefined) emitLoadLocal(tagIdx, fn);
+		const sym = fn.bindingSym ?? { kind: 'variable' as const, name: '', flags: 0 };
+		(fn.owned ??= []).push({ sym, localIdx, tagIdx, type, conditionalMove: true });
+	}
+
 	function compileTernaryValue(
 		thenBranch: Node,
 		elseBranch: Node,
 		effective: Type,
 		fn: FuncBuilder,
-		target?: ResolvedType,
+		target: ResolvedType | undefined,
+		compileArm: (branch: Node, drops?: ComparisonDrops) => Type,
 		yes?: ComparisonDrops,
 		no?: ComparisonDrops,
 	): Type {
@@ -2209,7 +2288,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const payloadLocal = allocLocal(fn, unionPayloadWasm(effective));
 			const tagLocal = allocLocal(fn, I32);
 			const emitBranch = (branch: Node, drops?: ComparisonDrops) => {
-				const t = compileTernaryBranch(branch, fn, target, drops);
+				const t = compileArm(branch, drops);
 				if (isBottom(branch)) return;
 				coerceFallbackValue(t, effective, fn);
 				fn.body.push(OP_LOCAL_SET);
@@ -2236,9 +2315,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				: 0x40;
 		fn.body.push(blockType);
 		fn.blockDepth++;
-		compileComparisonValue(thenBranch, fn, yes);
+		const emitValue = (branch: Node, drops?: ComparisonDrops) => {
+			const actual = compileArm(branch, drops);
+			if (!target) projectBorrowedValue(branch, actual, effective, fn, drops);
+		};
+		emitValue(thenBranch, yes);
 		fn.body.push(OP_ELSE);
-		compileComparisonValue(elseBranch, fn, no);
+		emitValue(elseBranch, no);
 		fn.body.push(OP_END);
 		fn.blockDepth--;
 		return effective;
@@ -2305,6 +2388,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	const evaluatedArguments = new Map<FuncBuilder, Map<Node, { type: Type; locals: number[] }>>();
 
+	function compileArgument(arg: Node, fn: FuncBuilder, drops: ComparisonDrops | undefined, param?: GbcSymbol, projection?: RecordType): Type {
+		const target = projection ?? param?.type;
+		if (param?.ownership !== 'own') return compileComparisonValue(arg, fn, drops);
+		const inferred = inferType(arg, fn);
+		if (target?.kind !== 'type' || !hasHandle(target)) return compileStored(arg, inferred, fn, drops);
+		const expected = target.family === 'union' && !isUnionType(inferred)
+			? projectedMember(target, inferred) : target;
+		return compileStored(arg, expected, fn);
+	}
+
 	function withBoundArguments<T>(
 		params: readonly GbcSymbol[],
 		facts: ReturnType<typeof bindCallArguments>,
@@ -2328,7 +2421,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				if (!arg || inferType(arg, fn).kind === 'function') continue;
 				const compile = () => {
 					if (!projections?.has(slot)) stampErrorData(arg, params[slot]?.type);
-					return compileComparisonValue(arg, fn, argumentDrops?.(slot));
+					return compileArgument(arg, fn, argumentDrops?.(slot), params[slot], projections?.get(slot));
 				};
 				const type = facts.defaulted.includes(slot)
 					? inlineEnvironment(fn, preparation.createEnvironment(environment), () => {
@@ -2356,7 +2449,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	function compileExpr(node: Node, fn: FuncBuilder, target?: ResolvedType): Type {
+	function compileExpr(node: Node, fn: FuncBuilder, target?: ResolvedType, stored = false): Type {
 		const evaluated = evaluatedArguments.get(fn)?.get(node);
 		if (evaluated) {
 			for (const local of evaluated.locals) emitLoadLocal(local, fn);
@@ -2446,7 +2539,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					fn,
 				);
 			case '?':
-				return compileTernary(node, fn, target);
+				return compileTernary(node, fn, target, undefined, stored);
 			case '??':
 				return compileFallbackValue(node, fn);
 			case '>>':
@@ -2454,7 +2547,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			case '->':
 				return compileThread(node, fn);
 			case 'data':
-				return compileData(node, fn);
+				return compileData(node, fn, undefined, target);
 			case '.':
 				return compileMember(node, fn);
 			case 'fn':
@@ -3859,14 +3952,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		if (args.kind === 'data') {
 			stampErrorData(args, target, originOf(node));
-			compileExpr(args, fn);
+			compileExpr(args, fn, target);
 			return target;
 		}
 		if (isTraceComposed(target))
 			throw new Error(
 				`${target.name}(…) constructs from a literal block — an existing value has no trace slot`,
 			);
-		compileExpr(args, fn);
+		projectOwnedValue(args, compileExpr(args, fn, target), target, fn);
+		if (hasHandle(target)) releaseOwned(fn, args);
 		return target;
 	}
 
@@ -4292,6 +4386,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return result;
 	}
 
+	function resourceOffset(type: Type): number | undefined {
+		if (type.kind !== 'type') return;
+		if (type.family === 'union' && hasHandle(type)) return fieldAlign(type);
+		if (isNativeHandle(type) || type.family === 'buffer' && hasHandle(type)) return 0;
+		if (type.family !== 'data') return;
+		const { keys, offs } = fieldLayout(type.members);
+		for (const [index, key] of keys.entries()) {
+			const member = type.members[key]?.type;
+			const offset = member && resourceOffset(member);
+			if (offset !== undefined) return (offs[index] ?? 0) + offset;
+		}
+	}
+
 	// `get(b, i): T` — bounds-checked (`i < len`) typed read. Scalar/String
 	// elements load by value; record elements yield an interior pointer.
 	function compileBufferGet(args: Node | undefined, fn: FuncBuilder): Type {
@@ -4319,6 +4426,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.body.push(OP_I32_GE_U);
 		emitTrapIf(fn);
 		emitSlotAddr(base, idx, stride, fn);
+		const offset = resourceOffset(elem);
+		if (offset !== undefined) {
+			fn.body.push(OP_LOCAL_TEE);
+			uleb128(base, fn.body);
+			emitFieldLoad(BaseTypes.Int32, offset, fn);
+			fn.body.push(OP_I32_EQZ);
+			emitTrapIf(fn);
+			emitLoadLocal(base, fn);
+		}
+		if (isUnionType(elem)) {
+			emitStoreLocal(base, fn);
+			return emitFieldRead(base, elem, 0, fn);
+		}
 		if (byValue) emitFieldLoad(elem, 0, fn);
 		return elem;
 	}
@@ -4357,7 +4477,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitSlotAddr(base, idx, stride, fn);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(addrL, fn.body);
-		if (typeOwnsHeap(elem)) {
+		storeMember(xNode, elem, 0, addrL, fn, undefined, () => {
+			if (!typeOwnsHeap(elem)) return;
 			fn.body.push(OP_LOCAL_GET);
 			uleb128(idx, fn.body);
 			emitHeaderRead(base, 0, fn);
@@ -4365,8 +4486,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_IF, 0x40);
 			freeMemberAt(() => emitLoadLocal(addrL, fn), undefined, elem, 0, fn);
 			fn.body.push(OP_END);
-		}
-		storeMember(xNode, elem, 0, addrL, fn);
+		});
 		// Embedding a heap element moves it into the buffer (which now owns it),
 		// so release an owned-ident value arg from this frame — the buffer's
 		// drop-glue frees it. A fresh temp or scalar arg is a no-op here.
@@ -4407,9 +4527,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const source = allocLocal(fn, I32);
 		const destination = allocLocal(fn, I32);
 		const len = allocLocal(fn, I32);
-		compileExpr(sourceNode, fn);
+		compileStored(sourceNode, inferType(sourceNode, fn), fn);
 		emitStoreLocal(source, fn);
-		compileExpr(destinationNode, fn);
+		compileStored(destinationNode, bt, fn);
 		emitStoreLocal(destination, fn);
 		emitLoadLocal(source, fn);
 		emitLoadLocal(destination, fn);
@@ -4437,10 +4557,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		sleb128(stride, fn.body);
 		fn.body.push(OP_I32_MUL);
 		fn.body.push(0xfc, 0x0a, 0x00, 0x00);
-		const sourceOwned =
+		const sourceOwned = hasHandle(bt) || (
 			sourceNode.kind === 'ident'
 				? !!fn.owned?.some(o => o.sym === sourceNode.symbol)
-				: ownableExpr(sourceNode, fn);
+				: ownableExpr(sourceNode, fn));
 		if (sourceOwned) {
 			emitLoadLocal(source, fn);
 			emitFixedCall(fn, freeBuilderIdx);
@@ -4578,7 +4698,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const argTypes = collectArgTypes(args, fn, fnSym);
 		let projections: Map<number, RecordType> | undefined;
 		argTypes.forEach((actual, i) => {
-			const member = recordMember(params[i]?.symbol.type, actual);
+			const param = params[i]?.symbol;
+			const declared = param?.type;
+			if (declared && isUnionType(actual) && isUnionType(declared) && hasHandle(declared))
+				argTypes[i] = declared;
+			const member = recordMember(declared, actual);
 			if (!member) return;
 			(projections ??= new Map()).set(i, member);
 			argTypes[i] = member;
@@ -4896,6 +5020,160 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitFieldStore(BaseTypes.Int32, off + fieldAlign(ft), fn);
 	}
 
+	function compileStored(node: Node, target: Type, fn: FuncBuilder, comparison?: ComparisonDrops) {
+		if (comparison) return compileComparisonValue(node, fn, comparison);
+		if (target.kind !== 'type' || !hasHandle(target)) {
+			const stored = typeOwnsHeap(target);
+			const record = stored && target.kind === 'type' && target.family === 'data' ? target : undefined;
+			const actual = compileExpr(node, fn, record, stored);
+			return record ? projectOwnedValue(node, actual, record, fn, true) : actual;
+		}
+		return projectOwnedValue(node, compileExpr(node, fn, target), target, fn);
+	}
+
+	function compileInlineView(node: Node, target: RecordType, fn: FuncBuilder, drops: ComparisonDrops): Type {
+		if (node.kind === '?' && !evaluatedArguments.get(fn)?.has(node))
+			return compileTernary(node, fn, target, drops);
+		const actual = compileComparisonValue(node, fn, drops);
+		if (actual !== target && actual.kind === 'type' && actual.family === 'data')
+			projectRecordArgument(node, actual, target, fn, false, drops);
+		return target;
+	}
+
+	function freeOmitted(local: number, omitted: OmittedField[] | undefined, fn: FuncBuilder) {
+		for (const { key, type, from } of omitted ?? [])
+			freeMemberAt(() => emitLoadLocal(local, fn), key, type, from, fn);
+	}
+
+	function wrapperOrigins(node: Node, fn: FuncBuilder): BorrowOrigin[] {
+		const context = expressionContext(fn);
+		const origins = new Set<BorrowOrigin>();
+		const seen = new Set<Node>();
+		function visit(value: Node) {
+			if (seen.has(value)) return;
+			seen.add(value);
+			for (const origin of preparation.borrowOrigins(value, context)) {
+				if (origin.kind !== 'static') origins.add(origin);
+				if (origin.kind === 'variable' && origin.definition?.kind === 'def') visit(origin.definition.value);
+			}
+			if (value.kind === 'ident' && value.symbol.definition?.kind === 'def') {
+				origins.add(value.symbol);
+				visit(value.symbol.definition.value);
+			} else if (value.kind === 'data') {
+				for (const item of dataItems(value)) visit(itemValue(item));
+			} else if (value.kind === '?' || value.kind === '??') {
+				for (const arm of value.children.slice(value.kind === '?' ? 1 : 0)) if (arm) visit(arm);
+			} else if (value.kind === 'call' && value.children[0].kind === 'typeident' && value.children[1] &&
+				isInlineData(inferType(value, fn))) {
+				visit(value.children[1]);
+			}
+		}
+		visit(node);
+		return [...origins];
+	}
+
+	function releaseOmittedUnion(node: Node, local: number, offset: number, union: Extract<ResolvedType, { family: 'union' }>, fn: FuncBuilder) {
+		const payload = allocLocal(fn, unionPayloadWasm(union));
+		const tag = allocLocal(fn, I32);
+		emitFieldRead(local, union, offset, fn);
+		emitStoreLocal(tag, fn);
+		emitStoreLocal(payload, fn);
+		for (const member of union.members) {
+			if (!isHeapType(member)) continue;
+			emitLoadLocal(tag, fn);
+			emitTagConst(memberTag(member), memberKey(member), fn);
+			fn.body.push(OP_I32_EQ, OP_IF, 0x40);
+			if (member.kind === 'type' && member.family === 'data') {
+				const wrapper = allocLocal(fn, I32);
+				loadPayload(payload, union, fn);
+				emitStoreLocal(wrapper, fn);
+				const fields: OmittedField[] = [];
+				collectOmitted(fields, '', member, 0);
+				releaseRecordWrapper(node, member, wrapper, fn, fields);
+			} else {
+				const owner = allocLocal(fn, I32);
+				loadPayload(payload, union, fn);
+				emitStoreLocal(owner, fn);
+				if (hasHandle(member)) {
+					emitDataMemberFrees(() => emitLoadLocal(owner, fn), member, fn);
+					emitLoadLocal(owner, fn);
+					emitFixedCall(fn, freeBuilderIdx);
+				} else (fn.owned ??= []).push({
+					sym: { kind: 'variable', name: '', flags: 0 }, temp: true, localIdx: owner,
+					type: member, conditionalMove: true, borrowedOrigins: wrapperOrigins(node, fn),
+				});
+			}
+			fn.body.push(OP_END);
+		}
+	}
+
+	function releaseRecordWrapper(node: Node, type: Type, localIdx: number, fn: FuncBuilder, omitted: OmittedField[] = []) {
+		const deferred: OmittedField[] = [];
+		for (const field of omitted) {
+			const member = field.type;
+			if (member?.kind === 'type' && member.family === 'union' && hasHandle(member))
+				releaseOmittedUnion(node, localIdx, field.from, member, fn);
+			else if (!hasHandle(member) && typeOwnsHeap(member)) deferred.push(field);
+			else freeMemberAt(() => emitLoadLocal(localIdx, fn), field.key, member, field.from, fn);
+		}
+		if (deferred.length || !hasHandle(type) && (node.kind === 'ident' || node.kind === '?')) {
+			(fn.owned ??= []).push({
+				sym: { kind: 'variable', name: '', flags: 0 },
+				temp: true,
+				localIdx,
+				omitted: deferred,
+				conditionalMove: true,
+				borrowedOrigins: wrapperOrigins(node, fn),
+			});
+		} else {
+			emitLoadLocal(localIdx, fn);
+			emitFixedCall(fn, freeBuilderIdx);
+		}
+	}
+
+	function storeInlineMember(
+		itemNode: Node,
+		ft: Type,
+		off: number,
+		bufLocal: number,
+		fn: FuncBuilder,
+		comparison?: ComparisonDrops,
+		beforeWrite?: () => void,
+	) {
+		// A record member embeds by value — the source block is dead
+		// after the copy. Free it (shallow) when this literal owns it:
+		// its heap members now live in the inline copy.
+		const srcDead = !comparison && (
+			hasHandle(ft) || ownableExpr(itemNode, fn) ||
+			(itemNode.kind === '?' && typeOwnsHeap(ft)) ||
+			(itemNode.kind === 'ident' && !!fn.owned?.some(o => o.sym === itemNode.symbol))
+		);
+		const scalar = ft.kind === 'type' && ft.family === 'data' && !typeOwnsHeap(ft) ? ft : undefined;
+		const view = scalar && (!srcDead || itemNode.kind === '?');
+		const drops: ComparisonDrops = [];
+		if (view) compileInlineView(itemNode, scalar, fn, drops);
+		else {
+			const actual = compileStored(itemNode, ft, fn, comparison);
+			if (scalar) projectOwnedValue(itemNode, actual, scalar, fn, true);
+		}
+		const srcLocal = allocLocal(fn, I32);
+		fn.body.push(OP_LOCAL_SET);
+		uleb128(srcLocal, fn.body);
+		beforeWrite?.();
+		fn.body.push(OP_LOCAL_GET);
+		uleb128(bufLocal, fn.body);
+		fn.body.push(OP_I32_CONST);
+		sleb128(off, fn.body);
+		fn.body.push(OP_I32_ADD);
+		fn.body.push(OP_LOCAL_GET);
+		uleb128(srcLocal, fn.body);
+		fn.body.push(OP_I32_CONST);
+		sleb128(fieldBytes(ft), fn.body);
+		fn.body.push(0xfc, 0x0a, 0x00, 0x00);
+		if (view) for (const drop of drops) drop();
+		else if (srcDead) releaseRecordWrapper(itemNode, ft, srcLocal, fn);
+	}
+
 	function storeMember(
 		itemNode: Node,
 		ft: Type,
@@ -4903,50 +5181,30 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		bufLocal: number,
 		fn: FuncBuilder,
 		comparison?: ComparisonDrops,
+		beforeWrite?: () => void,
 	) {
 		if (isUnionType(ft)) {
-			compileComparisonValue(itemNode, fn, comparison);
+			const actual = compileStored(itemNode, ft, fn, comparison);
+			const record = recordMember(ft, actual);
+			if (record && actual.kind === 'type' && actual.family === 'data')
+				projectRecordArgument(itemNode, actual, record, fn, !comparison, comparison);
+			if (isUnionType(actual) && actual !== ft) projectUnion(itemNode, actual, ft, fn, !comparison, comparison);
+			else coerceFallbackValue(record ?? actual, ft, fn);
+			beforeWrite?.();
 			storeUnionField(ft, off, bufLocal, fn);
 			return;
 		}
-		if (isInlineData(ft)) {
-			// A record member embeds by value — the source block is dead
-			// after the copy. Free it (shallow) when this literal owns it:
-			// its heap members now live in the inline copy.
-			const srcDead = !comparison && (
-				ownableExpr(itemNode, fn) ||
-				(itemNode.kind === 'ident' && !!fn.owned?.some(o => o.sym === itemNode.symbol))
-			);
-			compileComparisonValue(itemNode, fn, comparison);
-			const srcLocal = allocLocal(fn, I32);
-			fn.body.push(OP_LOCAL_SET);
-			uleb128(srcLocal, fn.body);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(bufLocal, fn.body);
-			fn.body.push(OP_I32_CONST);
-			sleb128(off, fn.body);
-			fn.body.push(OP_I32_ADD);
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(srcLocal, fn.body);
-			fn.body.push(OP_I32_CONST);
-			sleb128(fieldBytes(ft), fn.body);
-			fn.body.push(0xfc, 0x0a, 0x00, 0x00);
-			if (srcDead) {
-				fn.body.push(OP_LOCAL_GET);
-				uleb128(srcLocal, fn.body);
-				emitFixedCall(fn, freeBuilderIdx);
-			}
-			return;
-		}
+		if (isInlineData(ft)) return storeInlineMember(itemNode, ft, off, bufLocal, fn, comparison, beforeWrite);
 		if (isVoidType(ft)) {
 			if (itemNode.kind !== 'ident') compileComparisonValue(itemNode, fn, comparison);
 			return;
 		}
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(bufLocal, fn.body);
-		const t = compileComparisonValue(itemNode, fn, comparison);
+		const t = compileStored(itemNode, ft, fn, comparison);
 		if (isFloatType(ft) && gbcToWasm(ft) !== gbcToWasm(t))
 			coerceToFloat(t, fn, ft);
+		beforeWrite?.();
 		emitFieldStore(ft, off, fn);
 	}
 
@@ -4959,10 +5217,18 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return ternaryType(yes, no, fn);
 	}
 
-	function compileData(node: NodeMap['data'], fn: FuncBuilder, comparison?: ComparisonDrops): Type {
+	function widerLiteral(items: Node[], target: ResolvedType | undefined) {
+		return target?.family === 'data' && hasHandle(target) && items.some((item, i) =>
+			!Object.hasOwn(target.members, item.kind === 'propdef' && item.symbol.name || String(i)));
+	}
+
+	function compileData(node: NodeMap['data'], fn: FuncBuilder, comparison?: ComparisonDrops, target?: ResolvedType): Type {
 		const items = dataItems(node).flatMap(flattenDataItem);
+		if (target && widerLiteral(items, target))
+			return projectOwnedValue(node, compileData(node, fn), target, fn);
 		const preparedNominal = nominalOf(node);
-		const nominal = isTraceComposed(preparedNominal) ? preparedNominal : undefined;
+		const nominal = isTraceComposed(preparedNominal) ? preparedNominal :
+			target?.family === 'data' && hasHandle(target) ? target : undefined;
 		if (items.length === 0) {
 			fn.body.push(OP_I32_CONST);
 			sleb128(0, fn.body);
@@ -4982,13 +5248,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			? fieldLayout(nominal.members)
 			: undefined;
 		const layout = nomLayout ?? layoutTypes(itemTypes);
-		const nomOff = (item: Node, i: number): number => {
-			if (!nomLayout) return layout.offs[i] ?? 0;
-			const label =
-				item.kind === 'propdef' ? item.symbol.name : undefined;
-			const idx = label ? nomLayout.keys.indexOf(label) : i + 1;
-			return nomLayout.offs[idx >= 0 ? idx : i + 1] ?? 0;
-		};
 		const totalSize = layout.total;
 		fn.body.push(OP_I32_CONST);
 		sleb128(totalSize, fn.body);
@@ -4996,19 +5255,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const bufLocal = allocLocal(fn, I32);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(bufLocal, fn.body);
-		if (nominal && nomLayout) {
+		if (isTraceComposed(nominal) && nomLayout) {
 			const off = nomLayout.offs[nomLayout.keys.indexOf('__trace')] ?? 0;
 			stampNominalTrace(node, nominal, off, bufLocal, fn);
 			comparison?.push(() => freeMemberAt(() => emitLoadLocal(bufLocal, fn), '__trace', nominal, off, fn));
 		}
-		for (let i = 0; i < items.length; i++) {
-			const item = items[i];
-			if (!item) continue;
-			const off = nominal ? nomOff(item, i) : (layout.offs[i] ?? 0);
-			const value = itemValue(item);
-			const type = itemTypes[i] ?? BaseTypes.Int32;
-			storeMember(value, type, off, bufLocal, fn, comparison);
-		}
+		items.forEach((item, i) => {
+			const key = item.kind === 'propdef' && item.symbol.name || String(i);
+			const position = nomLayout?.keys.indexOf(key) ?? -1;
+			const fallback = i + Number(nomLayout?.keys.includes('__trace') ?? false);
+			const off = layout.offs[position >= 0 ? position : fallback] ?? 0;
+			const type = nominal?.members[key]?.type ?? itemTypes[i] ?? BaseTypes.Int32;
+			storeMember(itemValue(item), type, off, bufLocal, fn, comparison);
+		});
 		// Embedding moves ownership into the record — drop glue frees members
 		// with it, so the source's own entry must not free them again.
 		if (comparison) comparison.push(() => {
@@ -5284,6 +5543,23 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Fn;
 	}
 
+	function projectBorrowedValue(node: Node, actual: Type, target: Type | undefined, fn: FuncBuilder, drops?: ComparisonDrops): Type {
+		if (target === actual || target?.kind !== 'type') return actual;
+		if (target.family === 'union' && isUnionType(actual) && hasHandle(target))
+			return projectUnion(node, actual, target, fn, false, drops);
+		if (target.family !== 'data' || actual.kind !== 'type' || actual.family !== 'data') return actual;
+		if (isNativeHandle(actual) || isNativeHandle(target) || !(hasHandle(actual) || hasHandle(target))) return actual;
+		projectRecordArgument(node, actual, target, fn, false, drops);
+		return target;
+	}
+
+	function compileInitializer(node: Node, declared: Type | undefined, fn: FuncBuilder) {
+		const target = declared ?? (node.kind === '?' ? inferType(node, fn) : undefined);
+		if (target && hasHandle(target) && ownableExpr(node, fn)) return compileStored(node, target, fn);
+		const actual = compileExpr(node, fn);
+		return projectBorrowedValue(node, actual, declared, fn);
+	}
+
 	function compileLocalDef(node: NodeMap['def'], fn: FuncBuilder): Type {
 		const sym = node.symbol;
 		const declared = node.type ? resolveTypeFromNode(node.type) : undefined;
@@ -5294,7 +5570,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.pipeValue = true;
 		let rt: Type;
 		try {
-			rt = compileExpr(node.value, fn);
+			rt = compileInitializer(node.value, declared, fn);
 		} finally {
 			fn.bindingSym = savedBinding;
 			fn.pipeValue = savedPipeValue;
@@ -5511,6 +5787,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return original;
 	}
 
+	function resourceStage(source: Node, first: Node | undefined, fn: FuncBuilder) {
+		if (first?.kind !== 'ident') return;
+		const params = directFnTarget(first.symbol)?.fnSym.parameters;
+		if (params?.length === 1 && hasHandle(inferType(source, fn))) return first.symbol;
+	}
+
 	function drivePipeValue(
 		source: Node,
 		stages: Node[],
@@ -5518,7 +5800,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		originalSource: Node,
 		fn: FuncBuilder,
 	): Type {
-		let sourceType = compileExpr(source, fn, originalUnion);
+		const first = resourceStage(source, stages[0], fn);
+		if (first) {
+			const result = compileDirectCall(first, source, fn);
+			return driveStages(stages.slice(1), result, fn);
+		}
+		let sourceType = compileExpr(source, fn, hasHandle(originalUnion) ? undefined : originalUnion);
 		if (
 			originalUnion &&
 			isUnionType(originalUnion) &&
@@ -7138,6 +7425,41 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			namedData(m) && preparation.semantic.canAssign(m, actual));
 	}
 
+	function projectUnion(node: Node, actual: Type, target: Type, fn: FuncBuilder, move: boolean, drops?: ComparisonDrops): Type {
+		if (actual.kind !== 'type' || actual.family !== 'union') return actual;
+		const source = actual.members.find((m): m is RecordType => m.kind === 'type' && m.family === 'data' && m.name === '__data');
+		const record = source && recordMember(target, source);
+		coerceFallbackValue(actual, target, fn);
+		if (!source || !record) return target;
+		const { value, tag } = allocDispatchResult(target, fn);
+		emitStoreLocal(tag, fn);
+		emitStoreLocal(value, fn);
+		emitLoadLocal(tag, fn);
+		emitTagConst(memberTag(source), memberKey(source), fn);
+		fn.body.push(OP_I32_EQ);
+		const branches = comparisonBranches(fn, drops);
+		fn.body.push(OP_IF, 0x40);
+		loadPayload(value, target, fn);
+		projectRecordArgument(node, source, record, fn, move, branches?.yes);
+		coerceToUnion(record, target, fn);
+		emitStoreLocal(tag, fn);
+		emitStoreLocal(value, fn);
+		fn.body.push(OP_END);
+		emitLoadLocal(value, fn);
+		emitLoadLocal(tag, fn);
+		return target;
+	}
+
+	function projectOwnedValue(node: Node, actual: Type, target: Type, fn: FuncBuilder, stored = false): Type {
+		if (actual === target || !stored && !hasHandle(target)) return actual;
+		if (isUnionType(actual) && isUnionType(target)) return projectUnion(node, actual, target, fn, true);
+		if (actual.kind !== 'type' || actual.family !== 'data' || isNativeHandle(actual) || isNativeHandle(target)) return actual;
+		const record = target.kind === 'type' && target.family === 'data' ? target : recordMember(target, actual);
+		if (!record) return actual;
+		projectRecordArgument(node, actual, record, fn, true, undefined);
+		return record;
+	}
+
 	function projectedMember(union: Type, have: Type) {
 		return recordMember(union, have) ?? resolveUnionMember(union, have);
 	}
@@ -7150,6 +7472,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return gbcToWasm(have) === gbcToWasm(want);
 	}
 
+	function collectOmitted(fields: OmittedField[], key: string, type: Type | undefined, from: number) {
+		if (type?.kind !== 'type' || type.family !== 'data' || isNativeHandle(type) || key === '__trace') {
+			fields.push({ key, type, from });
+			return;
+		}
+		const layout = fieldLayout(type.members);
+		layout.keys.forEach((name, i) =>
+			collectOmitted(fields, name, type.members[name]?.type, from + (layout.offs[i] ?? 0)));
+	}
+
 	function projectRecordArgument(
 		node: Node,
 		actual: RecordType,
@@ -7157,11 +7489,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 		move: boolean,
 		drops: ComparisonDrops | undefined,
-		embedded = false,
+		embedded?: { from: number; omitted: OmittedField[] },
 	) {
 		const fields: { from: number; to: number; have: Type; want: Type }[] = [];
 		const traces: { type: RecordType; to: number }[] = [];
-		const omitted: { key: string; type: Type | undefined; from: number }[] = [];
+		const omitted: OmittedField[] = [];
 		function collect(have: RecordType, want: RecordType, src: number, dst: number) {
 			const source = fieldLayout(have.members);
 			const target = fieldLayout(want.members);
@@ -7170,7 +7502,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				const from = src + (source.offs[i] ?? 0);
 				offsets.set(key, from);
 				if (move && !Object.hasOwn(want.members, key))
-					omitted.push({ key, type: have.members[key]?.type, from });
+					collectOmitted(omitted, key, have.members[key]?.type, from);
 			});
 			target.keys.forEach((key, i) => {
 				const to = dst + (target.offs[i] ?? 0);
@@ -7179,9 +7511,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					traces.push({ type: want, to });
 					return;
 				}
-				const a = have.members[key]?.type;
-				const b = want.members[key]?.type;
-				if (from === undefined || !a || !b) throw new Error(`Missing record field: ${key}`);
+				const a = have.members[key]?.type ?? BaseTypes.Int32;
+				const b = want.members[key]?.type ?? BaseTypes.Int32;
+				if (from === undefined) throw new Error(`Missing record field: ${key}`);
 				if (a.kind === 'type' && a.family === 'data' && b.kind === 'type' && b.family === 'data')
 					collect(a, b, from, to);
 				else fields.push({ from, to, have: a, want: b });
@@ -7207,11 +7539,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitStoreLocal(view, fn);
 		for (const { type, to } of traces)
 			stampNominalTrace(node, type, to, view, fn);
-		function storePayload(have: Type, want: Type, to: number, inline: boolean, cleanup?: ComparisonDrops) {
+		function storePayload(have: Type, want: Type, to: number, from: number | undefined, cleanup?: ComparisonDrops) {
 			const selected = isUnionType(want) ? projectedMember(want, have) : want;
 			if (have.kind === 'type' && have.family === 'data' &&
 				selected.kind === 'type' && selected.family === 'data')
-				projectRecordArgument(node, have, selected, fn, move, cleanup, inline);
+				projectRecordArgument(node, have, selected, fn, move, cleanup, from === undefined ? undefined : { from, omitted });
 			if (isUnionType(want)) {
 				coerceToUnion(selected, want, fn);
 				storeUnionField(want, to, view, fn);
@@ -7238,7 +7570,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (!isUnionType(have) || have.kind !== 'type' || have.family !== 'union') {
 				if (scalar) emitLoadLocal(view, fn);
 				emitFieldRead(input, have, from, fn);
-				return storePayload(have, want, to, true, drops);
+				return storePayload(have, want, to, from, drops);
 			}
 			emitFieldRead(input, have, from, fn);
 			const tag = allocLocal(fn, I32);
@@ -7261,19 +7593,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				if (scalar) emitLoadLocal(view, fn);
 				emitLoadLocal(payload, fn);
 				bitcast(unionPayloadWasm(have), gbcToWasm(m), fn);
-				storePayload(m, want, to, false, branch?.yes);
+				storePayload(m, want, to, undefined, branch?.yes);
 				fn.body.push(OP_END);
 			}
 		}
 		for (const { from, to, have, want } of fields) emitField(from, to, have, want);
 		if (move) {
-			const loadInput = () => emitLoadLocal(input, fn);
-			for (const { key, type, from } of omitted)
-				freeMemberAt(loadInput, key, type, from, fn);
-			if (!embedded) {
-				loadInput();
-				emitFixedCall(fn, freeBuilderIdx);
-			}
+			if (!embedded) releaseRecordWrapper(node, actual, input, fn, omitted);
+			else for (const field of omitted) embedded.omitted.push({ ...field, from: embedded.from + field.from });
 		} else if (drops) {
 			drops.push(() => {
 				for (const { type, to } of traces)
@@ -7286,6 +7613,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				sym: fn.bindingSym ?? { kind: 'variable' as const, name: '', flags: 0 },
 				temp: !fn.bindingSym,
 				borrowedOrigins: preparation.borrowOrigins(node, expressionContext(fn)),
+				conditionalMove: true,
 			};
 			(fn.owned ??= []).push({ ...owner, localIdx: view });
 			if (debugBuild) for (const { to } of traces) {
@@ -7336,11 +7664,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				const record = projections?.get(i);
 				if (!record) stampErrorData(a, p.type);
 				const cleanup = argumentDrops(i);
-				const at = compileComparisonValue(a, fn, cleanup);
+				const at = compileArgument(a, fn, cleanup, p, record);
 				if (!cleanup)
 					trackCallArgOwned(a, at, takesOwnership(i), ownArgs, noArgFrees, fn);
 				if (record && at.kind === 'type' && at.family === 'data' && at.name === '__data')
 					projectRecordArgument(a, at, record, fn, !!takesOwnership(i), ownArgs ? drops : undefined);
+				else if (!takesOwnership(i)) projectBorrowedValue(a, at, p.type, fn, cleanup);
 				coerceIntWidth(at, p.type, fn);
 				maybeUpcastAdjust(at, p.type, fn);
 			});
@@ -7565,20 +7894,40 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return preparation.semantic.callArgumentTypes(target, args, node => comparisonValueType(node, fn));
 	}
 
+	function stableTailLoan(node: Node, expected: Type | undefined, fn: FuncBuilder): boolean {
+		if (node.kind === 'string') return true;
+		const actual = inferType(node, fn);
+		if (expected && hasHandle(actual) && !preparation.semantic.sameElementStorage(expected, actual)) return false;
+		if (node.kind === '?')
+			return node.children.slice(1).every(arm => !!arm && stableTailLoan(arm, actual, fn));
+		if (node.kind === '.') return stableTailLoan(node.children[0], undefined, fn);
+		if (node.kind !== 'ident' && hasHandle(actual)) return false;
+		const origins = preparation.borrowOrigins(node, expressionContext(fn));
+		return !fn.owned?.some(owner => node.kind === 'ident' && owner.sym === node.symbol ||
+			origins.includes(owner.sym) || owner.borrowedOrigins?.some(root => origins.includes(root)));
+	}
+
 	// A direct call whose result types match this fn's is emitted as a tail
 	// transfer, so tail recursion doesn't grow the stack.
 	function tailCallOwnedOk(
 		fn: FuncBuilder,
 		target: SymbolMap['function'],
+		args: readonly Node[],
 	): boolean {
-		return (
-			!fn.owned?.length ||
-			fn.owned.every(o => o.temp || o.paramOwned) ||
-			(target.parameters ?? []).every(p => scalarOrVoidReturn(p.type))
-		);
+		const params = target.parameters ?? [];
+		if (params.every(p => scalarOrVoidReturn(p.type))) return true;
+		if (fn.owned?.some(o => !o.temp && !o.paramOwned)) return false;
+		const bound = bindCallArguments(params, args);
+		return params.every((p, i) => {
+			if (p.ownership === 'own' || !isHeapType(p.type) && !typeOwnsHeap(p.type)) return true;
+			const arg = bound.arguments[i];
+			if (!arg) return false;
+			if (arg.kind === 'ident' && arg.symbol === p) return true;
+			return stableTailLoan(arg, p.type, fn);
+		});
 	}
 
-	function tailFnTarget(
+	function directFnTarget(
 		sym: GbcSymbol,
 	): { builderIdx: number; fnSym: SymbolMap['function'] } | undefined {
 		if (boundFunction(sym) || fnTemplates.has(sym)) return undefined;
@@ -7611,7 +7960,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const params = sym.parameters ?? [];
 			if (
 				!params.some(p => p.type && isUnionType(p.type)) ||
-				!tailCallOwnedOk(fn, sym) ||
+				!tailCallOwnedOk(fn, sym, argListFromCall(node.children[1])) ||
 				hasNonScalarEmission(sym)
 			) return false;
 			const types = collectArgTypes(node.children[1], fn, sym);
@@ -7619,10 +7968,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (idx === undefined || funcBuilders[idx] !== fn) return false;
 			return trySelfLoopArgs(argListFromCall(node.children[1]), params, sym, fn, true);
 		}
-		const target = tailFnTarget(callee.symbol);
+		const target = directFnTarget(callee.symbol);
 		if (!target) return false;
 		const { builderIdx, fnSym } = target;
-		if (!tailCallOwnedOk(fn, fnSym)) return false;
+		if (!tailCallOwnedOk(fn, fnSym, argListFromCall(node.children[1]))) return false;
 		if (!sameWasmShape(abiReturnType(fnSym) ?? BaseTypes.Void, fn.returnType))
 			return false;
 		if (
@@ -7724,7 +8073,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const temps = slots.map(s => allocLocal(fn, s.type));
 			for (const [i, slot] of slots.entries()) {
 				stampErrorData(slot.arg, slot.target);
-				const at = compileExpr(slot.arg, fn);
+				const at = slot.owned ? compileStored(slot.arg, slot.target, fn) : compileExpr(slot.arg, fn);
 				trackCallArgOwned(slot.arg, at, slot.owned, false, true, fn);
 				coerceIntWidth(at, slot.target, fn);
 				maybeUpcastAdjust(at, slot.target, fn);
@@ -7757,10 +8106,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const source = flat[0];
 		const last = flat[1];
 		if (!source || last?.kind !== 'ident') return false;
-		const target = tailFnTarget(last.symbol);
+		const target = directFnTarget(last.symbol);
 		if (!target) return false;
 		const { builderIdx, fnSym } = target;
-		if (!tailCallOwnedOk(fn, fnSym)) return false;
+		if (!tailCallOwnedOk(fn, fnSym, [source])) return false;
 		const params = fnSym.parameters ?? [];
 		if (params.length !== 1) return false;
 		if (!sameWasmShape(abiReturnType(fnSym) ?? BaseTypes.Void, fn.returnType))
@@ -7777,30 +8126,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			ownableExpr(source, fn)
 		)
 			return false;
-		const at = compileExpr(source, fn);
+		compileCallArgs(source, fnSym, fn, undefined, undefined, true);
 		if (fn.owned?.length) emitOwnedFrees(fn);
-		maybeUpcastAdjust(at, params[0]?.type, fn);
 		emitFixedCall(fn, builderIdx, true);
 		return true;
-	}
-
-	// Compile `node` as the function's tail/return: emits `return_call` for a
-	// tail call, recurses into `next` and ternary branches, otherwise
-	// leaves the return value on the stack. Returns true when the compiled
-	// path exits via `return_call` (it never falls through) — ownership
-	// bookkeeping only merges the states of branches that can fall through.
-	// The fall-through owned state after a tail ternary: a branch that exits
-	// via `return_call` imposes no constraint, so the survivors are what the
-	// falling-through branches agree on (their intersection).
-	function mergeOwnedTail(
-		b1: { exits: boolean; after: FuncBuilder['owned'] },
-		b2: { exits: boolean; after: FuncBuilder['owned'] },
-	): FuncBuilder['owned'] {
-		if (b1.exits) return b2.after;
-		if (b2.exits) return b1.after;
-		const a1 = b1.after;
-		const a2 = b2.after;
-		return a1 && a2 ? a1.filter(o => a2.includes(o)) : undefined;
 	}
 
 	function scalarTernaryTail(
@@ -7814,17 +8143,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.body.push(OP_IF);
 		fn.body.push(gbcToWasm(rt));
 		fn.blockDepth++;
-		// Ownership releases are per-path: each branch compiles against
-		// its own view of the owned list. The shared fallthrough keeps
-		// what the falling-through branches agree on (a `return_call`
-		// branch never reaches it, so its releases don't count).
-		const snap = fn.owned ? [...fn.owned] : undefined;
+		const snap = fn.owned?.slice();
 		const exits1 = compileTail(thenB, fn);
-		const after1 = fn.owned;
-		fn.owned = snap ? [...snap] : undefined;
+		if (!exits1) emitOwnedFrees(fn);
+		fn.owned = snap;
 		fn.body.push(OP_ELSE);
 		const exits2 = compileTail(elseB, fn);
-		fn.owned = mergeOwnedTail({ exits: exits1, after: after1 }, { exits: exits2, after: fn.owned });
+		if (!exits2) emitOwnedFrees(fn);
+		fn.owned = [];
 		fn.body.push(OP_END);
 		fn.blockDepth--;
 		return exits1 && exits2;
@@ -7902,7 +8228,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function compileTailValue(node: Node, rt: Type, fn: FuncBuilder) {
-		const t = hasRuntimeValue(rt) ? compileValueExpr(node, fn) : compileExpr(node, fn);
+		const t = hasRuntimeValue(rt) ? projectOwnedValue(node, compileValueExpr(node, fn), rt, fn) : compileExpr(node, fn);
 		if (!hasRuntimeValue(rt)) {
 			if (hasRuntimeValue(t)) {
 				fn.body.push(OP_DROP);
@@ -7994,13 +8320,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					// would treat a number as a pointer, so gate on the concrete
 					// element type here.
 					const pt = typeOf(p.symbol);
-					if (!isHeapType(pt)) continue;
+					const tagIdx = builder.tagMap?.get(p.symbol);
+					if (!isHeapType(pt) && !(tagIdx !== undefined && hasHandle(pt))) continue;
 					const localIdx = builder.paramMap.get(p.symbol);
 					if (localIdx === undefined) continue;
 					(builder.owned ??= []).push({
 						sym: p.symbol,
 						localIdx,
-						type: typeOf(p.symbol),
+						type: pt,
+						tagIdx,
 						paramOwned: true,
 					});
 				}

@@ -4041,6 +4041,18 @@ main {
 		}
 	});
 
+	s.test('library modules cannot print stored opaque handles', (a: TestApi) => {
+		const build = (field: string) => Program({
+			sys: {
+				readFile: () => `type Row = [handle:NativeHandle,key:Int32];
+					export inspect = (b:Buffer<Row>) { get(b,0).${field} >> out }`,
+				readBytes: path => { throw new Error(`ENOENT: ${path}`); },
+			},
+		}).buildLibrary('/lib.gb');
+		a.equalValues(build('key').errors, []);
+		a.ok(build('handle').errors.some(e => e.message.includes('cannot inspect')));
+	});
+
 	s.test('GBM imports preserve numeric returns and signed branches', (a: TestApi) => {
 		for (const [type, literal, expected] of [
 			['Int64', '-4503599627370497', 'ret i64 -4503599627370497'],
@@ -5541,6 +5553,267 @@ main { recursive(2) >> out; generic(2) >> out }`);
 			a.assert(result.ir);
 			for (const name of ['open', 'flock', 'close', '__errno_location'])
 				a.equal(result.ir.includes(`@${name}(`), nativeOS === 'linux');
+		}
+	});
+
+	s.test('unset resource slots do not produce handles', (a: TestApi) => {
+		const program = Program();
+		for (const [element, read] of [
+			['NativeHandle', 'close(get(b,0))'],
+			['Row', 'close(get(b,0).handle)'],
+			['Inner', 'length(get(b,0))'],
+			['Holder', 'length(get(b,0).items)'],
+		] as const) {
+			const { bytes, errors } = program.compile(`type Row = [key: Int32, handle: NativeHandle];
+type Inner = Buffer<NativeHandle>;
+type Holder = [key: Int32, items: Inner];
+main { b = Buffer<${element}>(1); ${read} >> out }`);
+			a.equalValues(errors, []);
+			a.assert(bytes);
+			a.throws(() => runWasm(bytes), { message: 'unreachable' });
+		}
+	});
+
+	s.test('tail calls preserve borrowed resource storage without blocking unchanged recursion', (a: TestApi) => {
+		const result = Program().compile(`type Row = [handles:Buffer<NativeHandle>,payload:Buffer<Int32>];
+		read = (x: Buffer<Int32>): Int32 {
+			b = Buffer<Int32>(1); set(b,0,99); next get(x,0) + get(b,0)
+		};
+		loan = (x: own Row): Int32 { read(x.payload) };
+		type Holder = [key:Int32,handles:Buffer<NativeHandle>];
+		check = (x: Holder): Int32 {
+			v = Holder([key=99,handles=Buffer<NativeHandle>(1)]);
+			next x.key + length(x.handles) + v.key
+		};
+		forward = (x: Holder,flag: Bool): Int32 { check(flag ? x : Holder([key=2,handles=Buffer<NativeHandle>(1)])) };
+		project = (a: [item: Holder,key: Int32],b: [key: Int32,item: Holder],flag: Bool): Int32 { check((flag ? a : b).item) };
+		views = (flag: Bool): Int32 {
+			project([item=Holder([key=1,handles=Buffer<NativeHandle>(1)]),key=3],
+				[key=4,item=Holder([key=2,handles=Buffer<NativeHandle>(1)])],flag)
+		};
+		spin = (n: Int32,acc:Int32):Int32 {
+			n == 0 ? acc : spin(n - 1,acc + forward([key=1,handles=Buffer<NativeHandle>(1)],n > 500) + views(n > 500))
+		};
+		select = (a: Buffer<Int32>,b: Buffer<Int32>,flag: Bool,n: Int32): Int32 {
+			n == 0 ? length(a) : select(flag ? a : b,b,flag,n - 1)
+		};
+		scan = (rows: Buffer<Row>, n: Int32): Int32 { n == 0 ? length(rows) : scan(rows,n - 1) };
+		main {
+			b = Buffer<Int32>(1);
+			set(b,0,1);
+			loan([handles=Buffer<NativeHandle>(1),payload=b]) >> out;
+			scan(Buffer<Row>(2),200000) >> out; spin(1000,0) >> out;
+			select(Buffer<Int32>(1),Buffer<Int32>(2),false,200000) >> out
+		}`);
+		a.equalValues(result.errors, []);
+		a.ok(result.bytes);
+		if (result.bytes) {
+			const output: string[] = [];
+			runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['100', '2', '203000', '2']);
+		}
+	});
+
+	s.test('direct inline scalar records use their named destination layout', (a: TestApi) => {
+		const result = Program().compile(`type Payload = [key:Int32,mask:Int32];
+		type Holder = [handles:Buffer<NativeHandle>,payload:Payload];
+		main {
+			b = [mask=8,key=4];
+			r = Holder([handles=Buffer<NativeHandle>(1),payload=b]);
+			s = Holder([handles=Buffer<NativeHandle>(1),payload=[mask=9,key=5]]);
+			r.payload.key >> out; s.payload.key >> out
+		}`);
+		a.equalValues(result.errors, []);
+		a.ok(result.bytes);
+		if (result.bytes) {
+			const output: string[] = [];
+			runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['4', '5']);
+		}
+	});
+
+	s.test('inline scalar views preserve field order across nested choices', (a: TestApi) => {
+		const result = Program().compile(`step = (flag:Bool):Int32 {
+			a = [key=3,mask=7]; b = [mask=8,key=4];
+			r = [handles=Buffer<NativeHandle>(1),payload=(flag ? a : (flag ? a : b))];
+			next r.payload.key
+		};
+		main { step(true) >> out; step(false) >> out }`);
+		a.equalValues(result.errors, []);
+		a.ok(result.bytes);
+		if (result.bytes) {
+			const output: string[] = [];
+			runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['3', '4']);
+		}
+	});
+
+	s.test('inline conditional transfers reclaim the selected record wrapper', (a: TestApi) => {
+		const result = Program().compile(`step = (flag:Bool):Int32 {
+			a = [key=3,items=Buffer<Int32>(1)]; b = [items=Buffer<Int32>(2),key=4];
+			r = [handles=Buffer<NativeHandle>(1),payload=(flag ? a : (flag ? a : b))];
+			next r.payload.key + length(r.payload.items)
+		};
+		main {
+			loop >> (i:Int32) { i >= 20000 ? break; step(i > 10000) > 6 ? break };
+			step(true) >> out; step(false) >> out
+		}`);
+		a.equalValues(result.errors, []);
+		a.ok(result.bytes);
+		if (result.bytes) {
+			const output: string[] = [];
+			const { pages } = runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['4', '6']);
+			a.ok(pages <= 3);
+		}
+	});
+
+	s.test('resource records take only the selected ordinary buffer', (a: TestApi) => {
+		const result = Program().compile(`step = (flag:Bool):Int32 {
+			a = Buffer<Int32>(1); b = Buffer<Int32>(1);
+			set(a,0,3); set(b,0,4);
+			r = [handles=Buffer<NativeHandle>(1),payload=(flag ? a : (flag ? a : b))];
+			next get(r.payload,0)
+		};
+		main { step(true) >> out; step(false) >> out; step(true) >> out }`);
+		a.equalValues(result.errors, []);
+		a.ok(result.bytes);
+		if (result.bytes) {
+			const output: string[] = [];
+			runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['3', '4', '3']);
+		}
+	});
+
+	s.test('one-arm stage moves preserve cleanup when the store is skipped', (a: TestApi) => {
+		const result = Program().compile(`type Row = [key:Int32,items:Buffer<NativeHandle>];
+		step = (flag:Bool) {
+			x = Row([key=3,items=Buffer<NativeHandle>(10)]);
+			rows = Buffer<Row>(1);
+			flag >> { $ ? set(rows,0,x); done }
+		};
+		main { loop >> (i:Int32) { i >= 10000 ? break; step(i > 5000) }; 'ok' >> out }`);
+		a.equalValues(result.errors, []);
+		a.ok(result.bytes);
+		if (result.bytes) {
+			const output: string[] = [];
+			const { pages } = runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['ok']);
+			a.ok(pages <= 3);
+		}
+	});
+
+	s.test('conditional borrowed record views release only on the allocating iteration', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compile(`views = (a: [key:Int32,items:Buffer<NativeHandle>],b: [items:Buffer<NativeHandle>,key:Int32]) {
+				loop >> (i:Int32) {
+					i >= 2 ? break;
+					r = i != 0 ? a : b;
+					r.key >> out; length(r.items) >> out
+				};
+				x = Buffer<Int32>(1); y = Buffer<Int32>(1);
+				set(x,0,4); set(y,0,5); get(x,0) >> out; get(y,0) >> out
+			};
+			main { views([key=1,items=Buffer<NativeHandle>(1)],[items=Buffer<NativeHandle>(2),key=2]) }`);
+			a.equalValues(result.errors, []);
+			a.ok(result.bytes);
+			if (result.bytes) {
+				const output: string[] = [];
+				runWasm(result.bytes, text => output.push(text));
+				a.equalValues(output, ['2', '2', '1', '1', '4', '5']);
+			}
+		}
+	});
+
+	s.test('resource constructors and mixed fresh loans reclaim temporary storage', (a: TestApi) => {
+		const result = Program().compile(`type Holder = [key:Int32,handles:Buffer<NativeHandle>];
+		step = (flag: Bool): Int32 {
+			c = Holder([key=3,handles=Buffer<NativeHandle>(1)]);
+			a = [key=1,handles=Buffer<NativeHandle>(1)];
+			r = flag ? a : [handles=Buffer<NativeHandle>(2),key=2];
+			folded = length([1,2]) == 1 ? a : [key=2,handles=Buffer<NativeHandle>(2)];
+			next c.key + r.key + a.key + folded.key
+		};
+		spin = (n:Int32,acc:Int32):Int32 {n == 0 ? acc : spin(n - 1,acc + step(n > 5000))};
+		main {spin(10000,0) >> out}`);
+		a.equalValues(result.errors, []);
+		a.ok(result.bytes);
+		if (result.bytes) {
+			const output: string[] = [];
+			const { pages } = runWasm(result.bytes, text => output.push(text));
+			a.equalValues(output, ['75000']);
+			a.ok(pages <= 3);
+		}
+	});
+
+	s.test('owned handles move through data and collections without transferring loans', (a: TestApi) => {
+		const program = Program();
+		const compile = (source: string) => program.compile(`type Row = [handle: NativeHandle, key: Int32, mask: Int32];
+export use = (h: NativeHandle) { done };
+export drain = (b: own Buffer<Row>) { done };
+type Other = [handle: NativeHandle, key: Int32, mask: Int32];
+export consume = (mixed: own Row | Buffer<Int32>) { done };
+type Box = [handle: NativeHandle, payload: Buffer<Int32>];
+type MixedBox = [items:Buffer<NativeHandle>,value:Buffer<Int32> | Bool];
+export make = (h: own NativeHandle): own Row { [handle = h, key = 1, mask = 2] };
+${source};
+main { }`).errors.map(error => error.message);
+		for (const source of [
+			"export f = (n:Int32):Int32 { m='x${n}'; r=[msg=m,id=n]; next length(m)+r.id }",
+			'export f = (h:own NativeHandle,b:own Buffer<Int32>):Int32 { r=Box([handle=h,payload=b]); next length(b)+length(r.payload) }',
+			'export f = (p: own Buffer<Int32> | Bool): own MixedBox { MixedBox([items=Buffer<NativeHandle>(1),value=p]) }',
+			'export f = (b: Buffer<[key:Int32,h:NativeHandle]>) { use(get(b,0).h) }',
+			'export f = (r: own Row,b: own Buffer<Int32>,flag: Bool) { consume(flag ? r : b) }',
+			'export f = (h: own NativeHandle, b: own Buffer<Int32>): own Box { Box([handle = h,payload = b]) }',
+			'export f = (h: own NativeHandle) { b = Buffer<Row>(1); set(b,0,make(h)); use(get(b,0).handle); drain(b) }',
+			'export f = (h: own NativeHandle, k: own NativeHandle) { b = Buffer<NativeHandle>(1); set(b,0,h); use(get(b,0)); set(b,0,k); use(get(b,0)) }',
+			'export f = (h: own NativeHandle) { b = push(Array<Row>(0),make(h)); use(get(b,0).handle) }',
+		]) a.equalValues(compile(source), []);
+		for (const [source, expected] of [
+			['eat = (x:own Box):Int32 { 1 }; export f = (h:own NativeHandle,b:own Buffer<Int32>):Int32 { r=Box([handle=h,payload=b]); next eat(r)+get(b,0) }', 'used after move'],
+			['eat = (x:own Box):Int32 { 1 }; export f = (h:own NativeHandle,b:own Buffer<Int32>):Int32 { eat([handle=h,payload=b]) + get(b,0) }', 'used after move'],
+			['eat = (x:own Box):Int32 { 1 }; export f = (h:own NativeHandle,b:own Buffer<Int32>):Int32 { v=b; next eat([handle=h,payload=b]) + get(v,0) }', 'used after move'],
+			['wrap = (p: own Buffer<Int32> | Bool): own MixedBox { MixedBox([items=Buffer<NativeHandle>(1),value=p]) }; pair = (a: own MixedBox,b: own MixedBox) { done }; export f = (p: own Buffer<Int32> | Bool) { pair(wrap(p),wrap(p)) }', 'used after move'],
+			['wrap = (p: own Buffer<Int32> | Bool): own MixedBox { MixedBox([items=Buffer<NativeHandle>(1),value=p]) }; export f = (p: Buffer<Int32> | Bool): own MixedBox { wrap(p) }', 'cannot move borrowed'],
+			['export f = (p: Buffer<Int32> | Bool): own Buffer<Int32> | Bool { p }', 'emits a borrowed value'],
+			['export f = (p: Buffer<Int32> | Bool): own MixedBox { MixedBox([items=Buffer<NativeHandle>(1),value=p]) }', 'cannot embed borrowed'],
+			['export f = (p: own Buffer<Int32> | Bool) { x = [items=Buffer<NativeHandle>(1),a=p,b=p]; length(x.items) >> out }', 'embedded twice'],
+			['export f = (r: own Row,b: Buffer<Int32>,flag: Bool) { consume(flag ? r : b) }', 'cannot move borrowed'],
+			['export f = (r: own Row,b: var Buffer<Int32>,flag: Bool) { consume(flag ? b : r) }', 'cannot move borrowed'],
+			['export f = (r: own Row,b: own Buffer<Int32>,flag: Bool) { consume(flag ? b : r); length(b) >> out }', 'used after move'],
+			['export f = (r: own Row,b: own Buffer<Int32>,flag: Bool) { v = b; consume(flag ? r : b); length(v) >> out }', 'used after move'],
+			['write = (b: var Buffer<[key:Int32]>) { set(b,0,[key=1]) }; export f = (b: var Buffer<Row>) { write(b) }', 'not assignable'],
+			['write = (b: var Array<[key:Int32]>) { set(b,0,[key=1]) }; export f = (b: var Array<Row>) { write(b) }', 'not assignable'],
+			['write = (b: var Buffer<[key:Int32,h:NativeHandle]>) { done }; export f = (b: var Buffer<[h:NativeHandle,key:Int32]>) { write(b) }', 'not assignable'],
+			['pair = (v: own Box,x: own Row | Buffer<Int32>) { done }; export f = (h: own NativeHandle,r: own Row,b: own Buffer<Int32>,flag: Bool) { pair(Box([handle=h,payload=b]),flag ? r : b) }', 'used after move'],
+			['pair = (v: own Buffer<Int32>,x: own Row | Buffer<Int32>) { done }; export f = (r: own Row,b: own Buffer<Int32>,flag: Bool) { pair(b,flag ? r : b) }', 'used after move'],
+			['pair = (v: Buffer<Int32>,x: own Row | Buffer<Int32>) { done }; export f = (r: own Row,b: own Buffer<Int32>,flag: Bool) { pair(b,flag ? r : b) }', 'conflicting move'],
+			['export f = (a: own Row,b: own Other,choose: Bool): own [item: Row] { r = choose ? [item = a] : [item = b]; 1 >> out; next r }', 'not assignable'],
+			['type Wrap = [item: Row]; export f = (a: own Row,b: own Other,choose: Bool): own [nested: Wrap] { r = choose ? [nested = [item = a]] : [nested = [item = b]]; 1 >> out; next r }', 'not assignable'],
+			['external other: (): own Other; export f = (h: own NativeHandle, choose: Bool): own Row { r = choose ? make(h) : other(); 1 >> out; next r }', 'not assignable'],
+			['export f = (a: own Row, b: own Other, choose: Bool): own Row { choose ? a : b }', 'Type "Other" is not assignable'],
+			['export f = (a: own Row, b: own Other, choose: Bool): own Row { 1 >> out; next choose ? b : a }', 'Type "Other" is not assignable'],
+			['export f = (a: own Row, b: own Other, choose: Bool, rows: var Buffer<Row>) { set(rows,0,choose ? a : b) }', 'not assignable'],
+			['export f = (h: own NativeHandle, b: Buffer<Int32>): own Box { Box([handle = h,payload = b]) }', 'cannot embed borrowed'],
+			['export f = (h: own NativeHandle, b: var Buffer<Int32>) { use(Box([handle = h,payload = b]).handle) }', 'cannot embed borrowed'],
+			['export f = (h: NativeHandle): own Row { [handle = h,key = 1,mask = 2] }', 'cannot store'],
+			['export f = (h: own NativeHandle) { r = [a = h,b = h]; use(r.a) }', 'used after move'],
+			['export f = (h: own NativeHandle) { b = Buffer<Row>(1); set(b,0,make(h)); use(h) }', 'used after move'],
+			['export f = (b: own Buffer<Row>) { v = get(b,0).handle; drain(b); use(v) }', 'used after move'],
+			['export f = (b: var Buffer<Row>, k: own Row) { v = get(b,0); set(b,0,k); use(v.handle) }', 'used after move'],
+			['export f = (b: var Buffer<NativeHandle>, k: own NativeHandle) { get(b,0) >> { set(b,0,k); use($); done } }', 'used after move'],
+			['export f = (b: Buffer<Row>): own NativeHandle { get(b,0).handle }', 'cannot move borrowed'],
+			['export f = (b: var Buffer<Row>) { set(b,0,get(b,0)) }', 'overlaps'],
+			['put = <T>(b: var Buffer<T>, t: T) { set(b,0,t) }; export f = (h: own NativeHandle) { b = Buffer<NativeHandle>(1); put(b,h) }', 'cannot move borrowed'],
+			['export f = (p: Row | Bool,b: var Buffer<Row>) { p >> Row { set(b,0,$) } | Bool { 1 >> out } }', 'cannot move borrowed'],
+			['export f = (): own Row { [handle = [fake = 0],key = 1,mask = 2] }', 'not assignable'],
+			['export f = (): own NativeHandle { 1 >> out; next [fake = 1] }', 'not assignable'],
+			['export f = (b: Buffer<Row>) { length(get(b,0).handle) >> out }', 'cannot inspect'],
+			['export f = (b: Buffer<Row>) { get(b,0).handle >> out }', 'cannot inspect'],
+			['export f = (b: Buffer<Row>) { get(b,0).handle.0 >> out }', 'cannot inspect'],
+		] as const) {
+			const errors = compile(source);
+			a.assert(errors.some(error => error.includes(expected)), source + ': ' + errors.join('; '));
 		}
 	});
 

@@ -343,6 +343,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		)
 			return true;
 		const type = typeOf(callee.symbol, context.environment);
+		if (type.kind === 'type' && type.family === 'data' && hasHandle(type)) return true;
 		if (args && type.kind === 'type' && isIntType(type))
 			return !!numericConversion(type, args, expressionType(args, context))?.checked;
 		if (type.kind !== 'type' || type.family !== 'string') return false;

@@ -1620,6 +1620,423 @@ require('node:module').syncBuiltinESMExports();
 	nativeInstructionTests(s);
 	llvmWasmTests(s, hasLinker);
 
+	for (const [title, expected, source] of [
+		['project reordered and wider handle records', '42434411134512false4647', `type Holder = [key: Int32, handles: Buffer<NativeHandle>];
+				type Maybe = Holder | Bool;
+				consume = (x: own Holder) { x.key >> out };
+				union = (x: own Maybe) { x >> Holder { $.key >> out } | Bool { $ >> out } };
+				pick = (flag: Bool) {
+					left = [key = 11,handles = Buffer<NativeHandle>(1)];
+					right = [handles = Buffer<NativeHandle>(2),key = 12];
+					consume(flag ? left : right);
+					m = flag ? [handles = Buffer<NativeHandle>(2),key = 13] : false;
+					union(m);
+					b = Buffer<Maybe>(1);
+					a = [key = 45,handles = Buffer<NativeHandle>(1)];
+					r = [handles = Buffer<NativeHandle>(2),key = 46];
+					set(b,0,Holder(flag ? a : r));
+					get(b,0) >> Holder { $.key >> out } | Bool { $ >> out }
+				};
+				main {
+					b = Buffer<Maybe>(1);
+					set(b,0,[handles = Buffer<NativeHandle>(2),key = 42]);
+					get(b,0) >> Holder { $.key >> out } | Bool { $ >> out };
+					r = [handles = Buffer<NativeHandle>(2),key = 43];
+					set(b,0,Holder(r));
+					get(b,0) >> Holder { $.key >> out } | Bool { $ >> out };
+					rows = Buffer<Holder>(1);
+					s = [handles = Buffer<NativeHandle>(2),key = 44];
+					set(rows,0,s);
+					get(rows,0).key >> out; pick(true); pick(false);
+					consume(Holder([key = 47,handles = Buffer<NativeHandle>(2),extra = 7]))
+				}`],
+		['preserve selected and unselected inline record loans', '31393149', `step = (flag:Bool) {
+					p = [key=3,items=Buffer<Int32>(1)];
+					q = [key=4,items=Buffer<Int32>(2)];
+					r = [handles=Buffer<NativeHandle>(1),payload=(flag ? p : q)];
+					x = Buffer<Int32>(1); set(x,0,9);
+					p.key >> out; length(p.items) >> out; r.payload.key >> out; get(x,0) >> out
+				};
+				main { step(true); step(false) }`],
+		['follow omitted loans through aliases of conditional records', '12291229', `type Row = [handles:Buffer<NativeHandle>];
+				step = (flag:Bool) {
+					p = Buffer<Int32>(2);
+					m = flag ? [key=1,payload=p] : [key=2,payload=p];
+					v = m.payload; r = Row([handles=Buffer<NativeHandle>(1),extra=m]);
+					length(r.handles) >> out;
+					x = Buffer<Int32>(3); set(x,0,9);
+					length(v) >> out; capacity(v) >> out; get(x,0) >> out
+				};
+				main { step(true); step(false) }`],
+		['follow omitted loans through conditional record bindings', '12291229', `type Row = [handles:Buffer<NativeHandle>];
+				step = (flag:Bool) {
+					p = Buffer<Int32>(2);
+					m = flag ? [key=1,payload=p] : [key=2,payload=p];
+					r = Row([handles=Buffer<NativeHandle>(1),extra=m]);
+					length(r.handles) >> out;
+					x = Buffer<Int32>(3); set(x,0,9);
+					length(p) >> out; capacity(p) >> out; get(x,0) >> out
+				};
+				main { step(true); step(false) }`],
+		['follow omitted loans through named constructors', '1229', `type Mixed = [items:Buffer<NativeHandle>,payload:Buffer<Int32>];
+				type Row = [handles:Buffer<NativeHandle>];
+				main {
+					p = Buffer<Int32>(2);
+					r = Row([handles=Buffer<NativeHandle>(1),extra=Mixed([items=Buffer<NativeHandle>(1),payload=p])]);
+					length(r.handles) >> out;
+					x = Buffer<Int32>(3); set(x,0,9);
+					length(p) >> out; capacity(p) >> out; get(x,0) >> out
+				}`],
+		['preserve borrowed payloads of omitted union arms', '22392239', `type Row = [handles:Buffer<NativeHandle>,key:Int32];
+				step = (flag:Bool) {
+					p = Buffer<Int32>(2);
+					r = Row([handles=Buffer<NativeHandle>(1),key=3,extra=(flag ? [items=Buffer<NativeHandle>(1),payload=p] : false)]);
+					x = Buffer<Int32>(3); set(x,0,9);
+					length(p) >> out; capacity(p) >> out; r.key >> out; get(x,0) >> out
+				}; main { step(true); step(false) }`],
+		['preserve borrowed payloads of omitted mixed records', '2239', `type Row = [handles:Buffer<NativeHandle>,key:Int32];
+				main {
+					p = Buffer<Int32>(2);
+					r = Row([handles=Buffer<NativeHandle>(1),key=3,extra=[items=Buffer<NativeHandle>(1),payload=p]]);
+					x = Buffer<Int32>(3); set(x,0,9);
+					length(p) >> out; capacity(p) >> out; r.key >> out; get(x,0) >> out
+				}`],
+		['preserve omitted fields through inline-to-union projections', '2239', `type Payload = [key:Int32,items:Buffer<Int32>];
+				type Row = [handles:Buffer<NativeHandle>,payload:Payload | Bool];
+				main {
+					p = [key=3,items=Buffer<Int32>(1),extra=Buffer<Int32>(2)];
+					r = Row([handles=Buffer<NativeHandle>(1),payload=p,extraKey=7]);
+					x = Buffer<Int32>(3); set(x,0,9);
+					length(p.extra) >> out; capacity(p.extra) >> out; r.payload >> Payload { $.key >> out } | Bool { 0 >> out }; get(x,0) >> out
+				}`],
+		['preserve omitted fields through wider outer projections', '2239', `type Payload = [key:Int32,items:Buffer<Int32>];
+				type Row = [handles:Buffer<NativeHandle>,payload:Payload];
+				main {
+					p = [key=3,items=Buffer<Int32>(1),extra=Buffer<Int32>(2)];
+					r = Row([handles=Buffer<NativeHandle>(1),payload=p,extraKey=7]);
+					x = Buffer<Int32>(3); set(x,0,9);
+					length(p.extra) >> out; capacity(p.extra) >> out; r.payload.key >> out; get(x,0) >> out
+				}`],
+		['preserve omitted fields until the last inline record borrow', '2239', `type Payload = [key:Int32,items:Buffer<Int32>];
+				type Row = [handles:Buffer<NativeHandle>,payload:Payload];
+				main {
+					p = [key=3,items=Buffer<Int32>(1),extra=Buffer<Int32>(2)];
+					r = Row([handles=Buffer<NativeHandle>(1),payload=p]);
+					x = Buffer<Int32>(3); set(x,0,9);
+					length(p.extra) >> out; capacity(p.extra) >> out; r.payload.key >> out; get(x,0) >> out
+				}`],
+		['keep inline record loans readable across allocation', '3139', `main {
+					p = [key=3,items=Buffer<Int32>(1)];
+					r = [handles=Buffer<NativeHandle>(1),payload=p];
+					x = Buffer<Int32>(1); set(x,0,9);
+					p.key >> out; length(p.items) >> out; r.payload.key >> out; get(x,0) >> out
+				}`],
+		['project ordinary union members inside resource records', '474false', `type Payload = [key:Int32,mask:Int32];
+				type Other = [v:Int32];
+				type Row = [items:Buffer<NativeHandle>,value:Payload | Bool];
+				type Pair = [items:Buffer<NativeHandle>,value:Payload | Other];
+				pick = (flag:Bool) {
+					r = Row([items=Buffer<NativeHandle>(1),value=(flag ? [mask=8,key=4] : false)]);
+					r.value >> Payload { $.key >> out } | Bool { $ >> out }
+				};
+				pair = (flag:Bool) {
+					r = Pair([items=Buffer<NativeHandle>(1),value=(flag ? [mask=8,key=4] : Other([v=7]))]);
+					r.value >> Payload { $.key >> out } | Other { $.v >> out }
+				};
+				main { pair(true); pair(false); pick(true); pick(false) }`],
+		['widen ordinary union fields inside resource records', '42false', `type Row = [items:Buffer<NativeHandle>,value:Int32 | Bool | Int64];
+				choose = (flag:Bool): Int32 | Bool { flag ? 42 : false };
+				pick = (flag:Bool) {
+					r = Row([items=Buffer<NativeHandle>(1),value=choose(flag)]);
+					r.value >> Int32 { $ >> out } | Bool { $ >> out } | Int64 { 0 >> out }
+				};
+				main { pick(true); pick(false) }`],
+		['widen resource unions for borrowed calls, typed views and storage', '131313falsefalsefalse', `type Holder = [key:Int32,handles:Buffer<NativeHandle>];
+				type Wide = Holder | Bool | Int64;
+				read = (x: Wide) { x >> Holder { $.key >> out } | Bool { $ >> out } | Int64 { 0 >> out } };
+				pick = (flag:Bool) {
+					m = flag ? Holder([key=13,handles=Buffer<NativeHandle>(2)]) : false;
+					read(m);
+					v: Wide = m;
+					read(v);
+					b = Buffer<Wide>(1); set(b,0,m); read(get(b,0))
+				};
+				main { pick(true); pick(false) }`],
+		['borrow structural union alternatives repeatedly without consuming them', '132132falsefalse', `type Holder = [key:Int32,handles:Buffer<NativeHandle>];
+				read = (x: Holder | Bool) { x >> Holder { $.key >> out; length($.handles) >> out } | Bool { $ >> out } };
+				pick = (flag:Bool) {
+					m = flag ? [handles=Buffer<NativeHandle>(2),key=13] : false;
+					read(m); read(m)
+				};
+				main { pick(true); pick(false) }`],
+		['evaluate replacements while the previous slot is live', '79', `type Row = [key:Int32,items:Buffer<NativeHandle>];
+				main {
+					b = Buffer<Buffer<NativeHandle> >(1);
+					set(b,0,Buffer<NativeHandle>(7));
+					old = get(b,0);
+					set(b,0,Buffer<NativeHandle>(capacity(old)));
+					capacity(get(b,0)) >> out;
+					rows = Buffer<Row>(1);
+					set(rows,0,[key=1,items=Buffer<NativeHandle>(9)]);
+					row = get(rows,0);
+					set(rows,0,[key=2,items=Buffer<NativeHandle>(capacity(row.items))]);
+					capacity(get(rows,0).items) >> out
+				}`],
+		['borrow and store named records in reordered structural layouts', '442', `type Row = [handles:Buffer<NativeHandle>,key:Int32];
+				main {
+					b = Buffer<[key:Int32,handles:Buffer<NativeHandle>]>(1);
+					a = Row([handles=Buffer<NativeHandle>(2),key=4]);
+					v: [key:Int32,handles:Buffer<NativeHandle>] = a;
+					v.key >> out;
+					set(b,0,a);
+					get(b,0).key >> out; length(get(b,0).handles) >> out
+				}`],
+		['borrow reordered records and transfer only the selected buffers', '221121222122', `type Holder = [key: Int32,handles: Buffer<NativeHandle>];
+				read = (row: Holder) { row.key >> out };
+				pick = (flag: Bool) {
+					a = [key=1,handles=Buffer<NativeHandle>(1)];
+					b = [handles=Buffer<NativeHandle>(2),key=2];
+					typed: Holder = b;
+					typed.key >> out; read(b);
+					r = flag ? a : b;
+					r.key >> out; a.key >> out; b.key >> out;
+					left = Buffer<Holder>(1);
+					right = Buffer<Holder>(1);
+					set(left,0,Holder(a)); set(right,0,Holder(b));
+					x = Array<Holder>(1);
+					y = Array<Holder>(1);
+					rows = transfer(destination = flag ? x : y, source = flag ? left : right);
+					get(rows,0).key >> out
+				};
+				main {pick(true);pick(false)}`],
+		['retain borrowing callers and move owning tail-pipe arguments', '204000', `type Holder = [key:Int32,handles:Buffer<NativeHandle>];
+				consume = (x: own Holder): Int32 {
+					b = Holder([key=99,handles=Buffer<NativeHandle>(1)]);
+					next x.key + length(x.handles) + b.key
+				};
+				read = (x: Holder): Int32 {
+					b = Holder([key=99,handles=Buffer<NativeHandle>(1)]);
+					next x.key + length(x.handles) + b.key
+				};
+				forward = (x: own Holder): Int32 { x >> consume };
+				loan = (x: own Holder): Int32 { read(x) };
+				spin = (n: Int32,acc:Int32):Int32 {
+					n == 0 ? acc : spin(n - 1,acc + loan([key=1,handles=Buffer<NativeHandle>(1)]) + forward([key=2,handles=Buffer<NativeHandle>(2)]))
+				};
+				main { spin(1000,0) >> out }`],
+		['transfer selected handle owners through calls and nested stores', '1423579124246802', `type Holder = [key: Int32, handles: Buffer<NativeHandle>];
+				type Other = [name: Int32];
+				type Maybe = Holder | Other;
+				eat = (x: own Holder | Bool) { x >> Holder { $.key >> out } | Bool { $ >> out } };
+				pass = (a: own Holder,b: own Holder,flag: Bool) { eat(flag ? a : b); done };
+				embed = (x: own Buffer<NativeHandle>,y: own Buffer<NativeHandle>,a: own Holder,b: own Holder,flag: Bool) {
+					rows = Buffer<Holder>(1);
+					set(rows,0,flag ? [handles=x,key=7] : [handles=y,key=8]);
+					get(rows,0).key >> out;
+					set(rows,0,flag ? a : b);
+					get(rows,0).key >> out
+				};
+				choose = (a: own Holder,b: own Holder,flag: Bool): own Holder { flag ? a : b };
+				store = (b: var Buffer<Buffer<NativeHandle> >,x: own Buffer<NativeHandle>,y: own Buffer<NativeHandle>,flag: Bool) {
+					set(b,0,flag ? x : y)
+				};
+				pick = (flag: Bool) {
+					r = flag ? [key = 1,handles = Buffer<NativeHandle>(1)] : [handles = Buffer<NativeHandle>(2),key = 2];
+					r.key >> out;
+					rows = Buffer<Maybe>(1);
+					set(rows,0,[handles = Buffer<NativeHandle>(1),key = 42]);
+					get(rows,0) >> Holder { $.key >> out } | Other { $.name >> out };
+					v = choose([key = 3,handles = Buffer<NativeHandle>(1)],[key = 4,handles = Buffer<NativeHandle>(2)],flag);
+					v.key >> out;
+					b = Buffer<Buffer<NativeHandle> >(1);
+					store(b,Buffer<NativeHandle>(5),Buffer<NativeHandle>(6),flag);
+					length(get(b,0)) >> out;
+					embed(Buffer<NativeHandle>(1),Buffer<NativeHandle>(2),[key=9,handles=Buffer<NativeHandle>(1)],[key=0,handles=Buffer<NativeHandle>(1)],flag);
+					pass([key=1,handles=Buffer<NativeHandle>(1)],[key=2,handles=Buffer<NativeHandle>(2)],flag);
+					done
+				};
+				main {pick(true);pick(false)}`],
+	] as const) s.test(title, async (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-record-'));
+		const options = { cwd, encoding: 'utf8', timeout: 5000 } as const;
+		try {
+			writeFileSync(join(cwd, 'record.gb'), source);
+			a.equal((await execute(process.execPath, [executable, 'run', 'record.gb'], options)).stdout, expected);
+			await execute(process.execPath, [executable, 'build', '--native', 'record.gb'], options);
+			a.equal((await execute(join(cwd, 'record'), [], options)).stdout, expected);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('resource union slots distinguish an unset tag from an initialized false payload', async (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-union-'));
+		const options = { cwd, encoding: 'utf8', timeout: 5000 } as const;
+		try {
+			for (const [type, value, field] of [['Maybe', 'false', ''], ['Holder', 'Holder([key = 1,item = false])', '.item']]) {
+				for (const initialized of [false, true]) {
+					writeFileSync(join(cwd, 'slots.gb'), `type Row = [handle: NativeHandle, key: Int32];
+						type Maybe = Row | Bool;
+						type Holder = [key: Int32,item: Maybe];
+						main {
+							b = Buffer<${type}>(1);
+							${initialized ? 'set(b,0,' + value + ');' : ''}
+							get(b,0)${field} >> Row { $.key >> out } | Bool { $ >> out }
+						}`);
+					const check = (file: string) => {
+						const result = spawnSync(process.execPath, [executable, 'run', file], options);
+						if (initialized) a.equal(result.stdout, 'false');
+						else a.ok(result.stderr.includes('unreachable'), result.stderr);
+					};
+					check('slots.gb');
+					if (hasLinker) {
+						await execute(process.execPath, [executable, 'build', '--llvm-wasm', 'slots.gb'], options);
+						check('slots.wasm');
+					}
+					await execute(process.execPath, [executable, 'build', '--native', 'slots.gb'], options);
+					const result = spawnSync(join(cwd, 'slots'), [], options);
+					if (initialized) a.equal(result.stdout, 'false');
+					else a.ok(result.signal === 'SIGTRAP' || result.signal === 'SIGILL');
+				}
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('stored locks survive moves and release on replacement, close, error and break', async (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-owned-'));
+		const options = { cwd: directory, encoding: 'utf8', timeout: 5000 } as const;
+		const disabled = 'disabled33|x3|x3|x3|badbad|badbadbadbad';
+		try {
+			writeFileSync(join(directory, 'owned.gb'), `
+			type Row = [handle: NativeHandle, key: Int32, mask: Int32];
+			probe = (path: String): Int32 {
+				@fs.tryLock(path) >> NativeHandle { 1 } | Busy { 2 } | Unsupported { 3 } | InvalidRange { 3 } | IoError { 3 } | OutOfMemory { 3 }
+			};
+			consume = (x: own Row | Bool) { done };
+			forward = (x: own Row): own Row { x };
+			reversed = (h: own NativeHandle, flag: Bool) {
+				r = flag ? false : forward([handle = h,key = 7,mask = 1]);
+				r >> Row { $.key >> out } | Bool { 0 >> out };
+				done
+			};
+			mixed = (row: own Row, flag: Bool) {
+				consume(flag ? row : false);
+				probe('scalar') >> out;
+				done
+			};
+			selectMixed = (flag: Bool) {
+				@fs.tryLock('scalar') >> (h: own NativeHandle) {
+					mixed([handle = h,key = 0,mask = 0],flag); done
+				} | Error { 'bad' >> out };
+				@fs.tryLock('scalar') >> (h: own NativeHandle) { reversed(h,flag); done } | Error { 'bad' >> out }
+			};
+			choose = (a: own [handle: NativeHandle,key: Int32,mask: Int32],
+				b: own [mask: Int32,key: Int32,handle: NativeHandle],first: Bool) {
+				items = Buffer<Row>(1);
+				set(items,0,Row(first ? a : b));
+				@fs.tryLock('other') >> (h: own NativeHandle) {
+					set(items,0,[handle = h,key = 3,mask = 4]);
+					probe('left') >> out;
+					probe('right') >> out;
+					close(get(items,0).handle) >> out;
+					done
+				} | Error { 'bad' >> out }
+			};
+			selectLock = (first: Bool) {
+				@fs.tryLock('left') >> (a: own NativeHandle) {
+					@fs.tryLock('right') >> (b: own NativeHandle) {
+						choose([handle = a,key = 1,mask = 0],[mask = 0,key = 2,handle = b],first); done
+					} | Error { 'bad' >> out };
+					done
+				} | Error { 'bad' >> out }
+			};
+			pass = <T>(b: own T): own T { b };
+			reuse = (old: NativeHandle) {
+				@fs.tryLock('third') >> (h: own NativeHandle) {
+					close(old) >> Closed { 'closed' >> out } | Int32 { 'bad' >> out } | IoError { 'bad' >> out } | Unsupported { 'bad' >> out };
+					probe('third') >> out;
+					close(h) >> out; done
+				} | Error { 'bad' >> out }
+			};
+			swap = (b: var Buffer<Row>) {
+				@fs.tryLock('second') >> (k: own NativeHandle) {
+					set(b,0,[handle = k,key = 6,mask = 7]);
+					probe('first') >> out;
+					probe('second') >> out;
+					alias = get(b,0).handle;
+					close(get(b,0).handle) >> out;
+					reuse(alias);
+					done
+				} | Error { 'bad' >> out }
+			};
+			install = (r: own [mask: Int32, key: Int32, handle: NativeHandle]) {
+				row = Row(r);
+				forward(row) >> (item: own Row) {
+					a = Buffer<Row>(1);
+					set(a,0,item);
+					b = pass(a);
+					probe('first') >> out;
+					view = get(b,0);
+					alias = view;
+					choice = length(b) > 0 ? alias : false;
+					choice >> Row { $.key >> out } | Bool { 0 >> out };
+					swap(b); done
+				}; done
+			};
+			hold = (h: own NativeHandle, fail: Bool): Int32 {
+				b = Buffer<NativeHandle>(1);
+				set(b,0,h);
+				probe('held') >> out;
+				result = fail ? (@fs.read('missing',1) >> IoError { 4 } | Unsupported { 0 } | InvalidRange { 0 } | Buffer<Uint8> { 0 }) : 5;
+				next result + length(b)
+			};
+			main {
+				@fs.tryLock('first') >> (h: own NativeHandle) {
+					install([mask = 5,key = 4,handle = h]); done
+				} | Error { 'disabled' >> out };
+				probe('first') >> out;
+				probe('second') >> out;
+				'|' >> out;
+				@fs.tryLock('held') >> (h: own NativeHandle) { hold(h,false) >> out } | Error { 'x' >> out };
+				probe('held') >> out;
+				'|' >> out;
+				@fs.tryLock('held') >> (h: own NativeHandle) { hold(h,true) >> out } | Error { 'x' >> out };
+				probe('held') >> out;
+				'|' >> out;
+				loop >> (i: Int32) {
+					@fs.tryLock('held') >> (h: own NativeHandle) {
+						rows = push(Array<Row>(0),Row([handle = h,key = i,mask = 3]));
+						probe('held') >> out;
+						get(rows,0).mask >> out;
+						break
+					} | Error { 'x' >> out; break }
+				};
+				probe('held') >> out;
+				'|' >> out;
+				selectLock(true);
+				selectLock(false);
+				'|' >> out;
+				selectMixed(true);
+				selectMixed(false)
+			}`);
+			const run = (file: string) => execute(process.execPath, [executable, 'run', file], options);
+			a.equal((await run('owned.gb')).stdout, disabled);
+			if (hasLinker) {
+				await execute(process.execPath, [executable, 'build', '--llvm-wasm', 'owned.gb'], options);
+				a.equal((await run('owned.wasm')).stdout, disabled);
+			}
+			for (const flags of [[], ['--debug']]) {
+				await execute(process.execPath, [executable, 'build', '--native', ...flags, 'owned.gb'], options);
+				a.equal(execFileSync(join(directory, 'owned'), [], options),
+					process.platform === 'linux' ? '24120closed2011|261|251|231|120210|1027' : disabled);
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('GB writers acquire a stable file lock after close and process exit', async (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-lock-'));
 		const writer = join(directory, 'writer');

@@ -5,10 +5,10 @@ import { decodeEscapes } from './literals.js';
 import { createOwnershipAnalysis } from './ownership.js';
 import { childNodes } from './node.js';
 import type { CompilerAstContext, Node, NodeMap } from './node.js';
-import { argumentNodes, bindCallArguments, carriedPipeArguments, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
+import { argumentNodes, bindCallArguments, carriedPipeArguments, conditionalType, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
-import { BaseTypes, Flags, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType, restEmissionType } from './symbol-table.js';
+import { BaseTypes, Flags, hasHandle, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType, restEmissionType } from './symbol-table.js';
 import type { ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
 export function isResourceHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['resource']> {
@@ -38,7 +38,7 @@ export type BackendNodeMap = {
 export type BackendNode = BackendNodeMap[keyof BackendNodeMap];
 
 type ResolutionContext = Pick<ReturnType<typeof createSemanticContext>,
-	| 'reduceType' | 'selectOverload' | 'sameType' | 'canAssign'
+	| 'reduceType' | 'selectOverload' | 'sameType' | 'canAssign' | 'sameElementStorage'
 	| 'scalarCtorType' | 'bufferCtorType' | 'resolveMemberType'
 	| 'numericValueType' | 'resolveCallReturn' | 'callArgumentTypes'
 	| 'pipeArgumentTypes' | 'selectPipeOverload' | 'threadCall' | 'fallbackResultType'
@@ -396,7 +396,7 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 			case '&&':
 				return expressionType(node.children[0], context);
 			case '?':
-				return expressionType(node.children[1], context);
+				return conditionalType(node, child => expressionType(child, context));
 			case '??':
 				return valueFallbackType(
 					expressionType(node.children[0], context),
@@ -682,14 +682,20 @@ export function prepareCheckedProgram(
 		const conversions = new Map<Node, { target: Type; range: ReturnType<typeof numericConversion> }>();
 		let context: ExpressionContext = { environment, templates, inputType };
 
+		function retainedBinding(statement: Node): statement is NodeMap['def'] {
+			if (statement.kind !== 'def') return false;
+			const type = types.get(statement.symbol);
+			return isHeapType(type) || hasHandle(type);
+		}
+
 		function visitStatements(body: readonly Node[]): void {
 			for (const statement of body) resolve(statement);
-			if (!body.some(statement => statement.kind === 'def' && isHeapType(types.get(statement.symbol))))
-				return;
+			if (!body.some(retainedBinding)) return;
 			const uses = preparation.borrowLastUses(body, context);
 			body.forEach((statement, index) => {
-				if (statement.kind !== 'def' || !isHeapType(types.get(statement.symbol))) return;
-				const origins = semantic.borrowBindingOrigins(statement.symbol, call => preparation.threadResolution(call, context)?.target);
+				if (!retainedBinding(statement)) return;
+				const origins = hasHandle(types.get(statement.symbol)) ? [statement.symbol]
+					: semantic.borrowBindingOrigins(statement.symbol, call => preparation.threadResolution(call, context)?.target);
 				const end = origins.reduce((last, origin) => Math.max(last, uses.get(origin) ?? -1), index);
 				const last = body[end];
 				if (!last) return;
@@ -1130,7 +1136,7 @@ export function prepareCheckedProgram(
 
 	const body = prepareBody([], mainEnvironment, undefined, undefined, true);
 	return {
-		main: body, output, instances: specializations.finish(),
+		main: body, output, canAssign: semantic.canAssign, instances: specializations.finish(),
 		entry: { globals: [...usedInitial, ...globals], statements: entryStatements, exports: hostExports && exports,
 			debug: options.debug, testMode: options.testMode, sourcePaths: options.sourcePaths,
 			traceType: StackIntrinsic.returnType, errorText },
