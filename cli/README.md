@@ -53,3 +53,9 @@ later. Only lock contention is nonblocking, not filesystem I/O. An embedded
 NUL returns `InvalidRange`, handle allocation failure returns `OutOfMemory`,
 and other file or lock failures return `IoError`. Wasm, macOS and native tests return
 `Unsupported`.
+
+## CLI test coverage
+
+From the repository root, run `npm run build --prefix cli -- test --grep ''`
+to generate the stock runner’s full coverage and JSON/HTML reports in
+`dist/cli`. This mode retains its 60-second suite limit.

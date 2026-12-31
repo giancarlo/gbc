@@ -114,6 +114,66 @@ long testwrite(int fd, const char *bytes, size_t size) {
 }
 
 export default spec('gbc', s => {
+	function runnerFixture(body: string) {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-runner-'));
+		try {
+			writeFileSync(join(cwd, 'test.js'), `
+				import { spec } from '@cxl/spec';
+				export default spec('fixture', s => { ${body} });
+			`);
+			return spawnSync(process.execPath, [join(process.cwd(), '../../cli/run-tests.mjs')], {
+				cwd, encoding: 'utf8', timeout: 10000,
+			});
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	}
+
+	s.test('CLI runner awaits each registration exactly once', a => {
+		const result = runnerFixture(`
+			for (const name of ['first', 'added']) s.test(name, async t => {
+				console.log('start', name);
+				await new Promise(resolve => setImmediate(resolve));
+				console.log('end', name);
+				t.ok(true);
+			});
+		`);
+		a.equal(result.status, 0, result.stderr);
+		a.equal(result.stdout.match(/^(start|end) .+$/gm)?.join(','), 'start first,end first,start added,end added');
+		a.ok(result.stdout.includes('Executed 2/2'));
+	});
+
+	s.test('CLI runner rejects empty and focused suites', a => {
+		for (const body of ['', "s.$test.setOnly(s.createTest('focus', t => t.ok(true)));"]) {
+			const result = runnerFixture(body);
+			a.equal(result.status, 1);
+			a.ok(result.stderr.includes('nonempty, unfocused'), result.stderr);
+		}
+	});
+
+	s.test('CLI runner rejects incomplete tests', a => {
+		const result = runnerFixture("s.test('unfinished', () => {});");
+		a.equal(result.status, 1);
+		a.ok(result.stderr.includes('fixture unfinished'), result.stderr);
+	});
+
+	s.test('CLI runner identifies assertion failures and timeouts', a => {
+		for (const [body, message, count] of [
+			["t.ok(false, 'broken')", 'broken', 2],
+			["t.setTimeout(10); return new Promise(resolve => setTimeout(() => { console.log('late'); resolve(); }, 100))", 'timed out after 10ms', 1],
+		] as const) {
+			const result = runnerFixture(`
+				s.test('failure', t => { ${body} });
+				s.test('next', t => t.ok(true));
+			`);
+			a.ok(result.stdout.includes(`Executed ${count}/2`), result.stdout);
+			a.equal(result.stdout.includes('fixture next'), count === 2);
+			a.ok(!result.stdout.includes('late'));
+			a.equal(result.status, 1);
+			a.ok(result.stderr.includes('fixture failure') && result.stderr.includes(message), result.stderr);
+		}
+	});
+
 	const { error: linkerError } = spawnSync('wasm-ld', ['--version']);
 	const hasLinker = !(linkerError && 'code' in linkerError && linkerError.code === 'ENOENT');
 
