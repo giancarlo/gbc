@@ -858,6 +858,10 @@ export ok = (n: Int32): Int32 { n };`);
 					${expect('readInto(p.reader, b, 0, 1)', 'Interrupted')}
 					${expect('writeFrom(p.writer, b, 0, 1)', 'Interrupted')}
 					${expect('writeFrom(p.writer, b, 0, 1)', 'IoError')}
+					writeFrom(p.writer, b, 0, 8) >> Int32 { equal($, 3) } | Error { ok(false) };
+					${expect('readInto(p.reader, b, 0, 1)', 'Interrupted')}
+					writeFrom(p.writer, b, 0, 8) >> Int32 { equal($, 3) } | Error { ok(false) };
+					${expect('readInto(p.reader, b, 0, 1)', 'Interrupted')}
 					large = Buffer<Uint8>(131072);
 					writeFrom(p.writer, large, 0, 131072) >> Int32 { ok($ > 0 && $ < 131072) } | Error { ok(false) };
 					${expect('writeFrom(p.writer, b, 0, 1)', 'WouldBlock')}

@@ -2716,7 +2716,11 @@ transfer:
   %failed = icmp slt i64 %n, 0
   %epipe = icmp eq i32 %saved, 32
   %broken = and i1 %failed, %epipe
-  %consume = and i1 %broken, %clear
+  %progress = icmp sgt i64 %n, 0
+  %partial = icmp ult i64 %n, %size
+  %short = and i1 %progress, %partial
+  %maySignal = or i1 %broken, %short
+  %consume = and i1 %maySignal, %clear
   br i1 %consume, label %drain, label %restore
 drain:
   store [2 x i64] zeroinitializer, ptr %timeout
