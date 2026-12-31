@@ -1646,7 +1646,7 @@ ${members.join('\n')}
 		}
 
 		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, args: readonly Value[]): Value {
-			const [handle, bytes, offset, count] = args;
+			const [handle] = args;
 			const enabled = target === 'native' && nativeOS === 'linux';
 			if (name === 'pipeHost') return emitAcquisition(node, enabled);
 			if (name === 'tryLockHost') return emitAcquisition(node, enabled && !entry?.testMode, args[0] ?? unsupported(node));
@@ -1658,21 +1658,28 @@ ${members.join('\n')}
 				return value('i32', `call i32 @gb.close(ptr ${handle.operand})`);
 			}
 			const fd = register(`load i32, ptr ${payload(handle.operand)}`);
-			if (name === 'nonblockingHost') {
-				runtime.add(nativeNonblocking);
-				return value('i32', `call i32 @gb.nonblocking(i32 ${fd})`);
+			switch (name) {
+				case 'checkHost':
+					return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
+				case 'nonblockingHost':
+					runtime.add(nativeNonblocking);
+					return value('i32', `call i32 @gb.nonblocking(i32 ${fd})`);
+				case 'readIntoHost': case 'writeFromHost':
+					return emitTransfer(name === 'readIntoHost' ? 'read' : 'write', node, fd, args);
+				default:
+					throw new Error(`Unhandled resource: ${name satisfies never}`);
 			}
-			if (name === 'readIntoHost' || name === 'writeFromHost') {
-				if (bytes?.heap?.family !== 'buffer' || bytes.heap.elem?.name !== 'Uint8' || !offset || !count)
-					return unsupported(node);
-				const op = name === 'readIntoHost' ? 'read' : 'write';
-				runtime.add(`declare i64 @${op}(i32, ptr, i64)`);
-				runtime.add('declare ptr @__errno_location()');
-				if (op === 'write') runtime.add(nativePipeGuard);
-				runtime.add(nativeTransfer(op));
-				return value('i32', `call i32 @gb.${op}.once(i32 ${fd}, ptr ${payload(bytes.operand)}, i32 ${length(bytes)}, i32 ${offset.operand}, i32 ${count.operand})`);
-			}
-			return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
+		}
+
+		function emitTransfer(op: 'read' | 'write', node: Node, fd: string, args: readonly Value[]): Value {
+			const [, bytes, offset, count] = args;
+			if (bytes?.heap?.family !== 'buffer' || bytes.heap.elem?.name !== 'Uint8' || !offset || !count)
+				return unsupported(node);
+			runtime.add(`declare i64 @${op}(i32, ptr, i64)`);
+			runtime.add('declare ptr @__errno_location()');
+			if (op === 'write') runtime.add(nativePipeGuard);
+			runtime.add(nativeTransfer(op));
+			return value('i32', `call i32 @gb.${op}.once(i32 ${fd}, ptr ${payload(bytes.operand)}, i32 ${length(bytes)}, i32 ${offset.operand}, i32 ${count.operand})`);
 		}
 
 		function useNativePath() {

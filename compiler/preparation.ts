@@ -1,4 +1,4 @@
-import { astDispatchArms, CompilerError, createSpecializations, text } from '@cxl/gbc.sdk';
+import { astDispatchArms, CompilerError, createSpecializations, isResourceHost, text } from '@cxl/gbc.sdk';
 import type { CheckedCall, CheckedProgram, CheckedStage, NumericOperationFacts } from '@cxl/gbc.sdk';
 import { checkHostVectorSignature } from './checker.js';
 import { decodeEscapes } from './literals.js';
@@ -10,11 +10,6 @@ import { createSpecializationEnvironment, createSpecializationKey, specializeTyp
 import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, hasHandle, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType, restEmissionType } from './symbol-table.js';
 import type { ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
-
-export function isResourceHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['resource']> {
-	return name === 'tryLockHost' || name === 'pipeHost' || name === 'checkHost' || name === 'closeHost' ||
-		name === 'nonblockingHost' || name === 'readIntoHost' || name === 'writeFromHost';
-}
 
 function isFileHost(name: string | undefined): name is NonNullable<CheckedCall<Node>['file']> {
 	return name === 'readFileHost' || name === 'writeFileHost';

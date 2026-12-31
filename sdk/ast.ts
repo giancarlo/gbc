@@ -159,6 +159,20 @@ interface CheckedNumericCall {
 	};
 }
 
+export const resourceResults = Object.freeze({
+	tryLockHost: 'union',
+	pipeHost: 'union',
+	checkHost: 'scalar',
+	closeHost: 'scalar',
+	nonblockingHost: 'scalar',
+	readIntoHost: 'scalar',
+	writeFromHost: 'scalar',
+} as const satisfies Record<string, 'scalar' | 'union'>);
+
+export function isResourceHost(name: string | undefined): name is keyof typeof resourceResults {
+	return name !== undefined && Object.hasOwn(resourceResults, name);
+}
+
 export interface CheckedCall<Node> {
 	readonly arguments: readonly (Node | undefined)[];
 	readonly evaluationOrder: readonly number[];
@@ -172,7 +186,7 @@ export interface CheckedCall<Node> {
 	readonly exit?: true;
 	readonly clock?: 'monotonicHost' | 'wallHost';
 	readonly stream?: 'randomHost' | 'stdinHost' | 'stdoutHost' | 'stderrHost';
-	readonly resource?: 'tryLockHost' | 'pipeHost' | 'checkHost' | 'closeHost' | 'nonblockingHost' | 'readIntoHost' | 'writeFromHost';
+	readonly resource?: keyof typeof resourceResults;
 	readonly file?: 'readFileHost' | 'writeFileHost';
 	readonly process?: 'argumentCountHost' | 'argumentHost' | 'environmentHost' | 'processString';
 }

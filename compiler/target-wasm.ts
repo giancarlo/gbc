@@ -1,5 +1,5 @@
 import { decodeEscapes } from './literals.js';
-import { sleb128, sleb128big, text, uleb128 } from '@cxl/gbc.sdk';
+import { isResourceHost, resourceResults, sleb128, sleb128big, text, uleb128 } from '@cxl/gbc.sdk';
 import { checkHostVectorSignature } from './checker.js';
 
 import {
@@ -54,7 +54,7 @@ import {
 } from './runtime-errors.js';
 
 import { childNodes } from './node.js';
-import { isResourceHost, preparedInput } from './preparation.js';
+import { preparedInput } from './preparation.js';
 import type { BackendNode as Node, BackendNodeMap as NodeMap, ProgramInput, ExpressionContext } from './preparation.js';
 import type {
 	Symbol as FrontendSymbol,
@@ -4852,9 +4852,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return compileIdentCall(callee, args, fn);
 	}
 
-	function unsupportedResource(symbol: SymbolMap['function'], node: Node, fn: FuncBuilder): Type {
+	function unsupportedResource(symbol: SymbolMap['function'], name: keyof typeof resourceResults, node: Node, fn: FuncBuilder): Type {
 		for (let i = fnSignature(symbol).params.length; i; i--) fn.body.push(OP_DROP);
-		if (symbol.name !== 'pipeHost' && symbol.name !== 'tryLockHost') {
+		if (resourceResults[name] === 'scalar') {
 			emitConst(-1, fn);
 			return BaseTypes.Int32;
 		}
@@ -4914,7 +4914,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				return BaseTypes.String;
 			}
 			if (options.standardExternals?.has(calleeSym) && isResourceHost(calleeSym.name))
-				return unsupportedResource(calleeSym, callee, fn);
+				return unsupportedResource(calleeSym, calleeSym.name, callee, fn);
 			const sig = fnSignature(calleeSym);
 			const field = calleeSym.name === 'monotonicHost' && options.standardExternals?.has(calleeSym)
 				? 'monotonicMilliseconds' : calleeSym.name;

@@ -7,6 +7,7 @@ import {
 	compileLlvm,
 	encodeModuleBundle,
 	materializeModuleGraph,
+	resourceResults,
 	resolveModuleInterfaces,
 	tokenize,
 	uleb128,
@@ -5530,6 +5531,44 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		return out;
 	};
 
+	s.test('user externals cannot impersonate resource hosts', (a: TestApi) => {
+		for (const name of Object.keys(resourceResults)) {
+			const source = `external ${name}: (): Int32; main { ${name}() >> out }`;
+			const direct = Program().compile(source);
+			a.assert(direct.bytes);
+			a.ok(WebAssembly.Module.imports(new WebAssembly.Module(direct.bytes)).some(i => i.name === name), name);
+			a.ok(Program().compile(source, { target: 'llvm', nativeOS: 'linux' }).errors.length > 0, name);
+		}
+	});
+
+	s.test('disabled resource operations evaluate arguments once in order and return scalar -1', (a: TestApi) => {
+		const names = ['checkHost', 'closeHost', 'nonblockingHost', 'readIntoHost', 'writeFromHost'];
+		const index = `export out = (n: Int32) { out_buffer(n == -1 ? 'U' : n == 1 ? 'A' : 'B') };` + names.map(name => `
+			external ${name}: (h: Int32, n: Int32): Int32;
+			export ${name}Probe = (h: Int32, n: Int32): Int32 { ${name}(h, n) };`).join('');
+		const bundle = buildStdlibBundle('/index.gb', '/test.gb', {
+			readFile: path => path === '/index.gb' ? index : 'export verify = (n: Int32) { n };',
+			readBytes(path) { throw new Error(path); },
+		});
+		try {
+			const program = createCompiler(bundle).Program();
+			const source = `arg = (x: Int32): Int32 { x >> out; next x };
+				main { ${names.map(name => name + 'Probe(arg(1), arg(2)) >> out').join('; ')} }`;
+			const direct = program.compile(source);
+			a.assert(direct.bytes);
+			const output: string[] = [];
+			runWasm(direct.bytes, text => output.push(text));
+			a.equal(output.join(''), 'ABU'.repeat(names.length));
+			for (const target of ['llvm', 'llvm-wasm'] as const) {
+				const result = program.compile(source, { target });
+				a.assert(result.ir);
+				a.equal(result.ir.match(/ret i32 -1\b/g)?.length, names.length);
+			}
+		} finally {
+			createCompiler(packagedStdlib);
+		}
+	});
+
 	s.test('native resources are available only through trusted stdlib calls', (a: TestApi) => {
 		const program = Program();
 		for (const call of ["tryLockHost('x')", 'pipe()', 'check(1)', 'pipeHost()', 'checkHost(1)', 'closeHost(1)', 'handleStatus(0)',
@@ -5571,7 +5610,7 @@ main { recursive(2) >> out; generic(2) >> out }`);
 			const result = program.compileTest(source, { target: 'llvm', nativeOS });
 			a.equalValues(result.errors, []);
 			a.assert(result.ir);
-			for (const name of ['pipe2', 'close', 'fcntl', 'read', 'pthread_sigmask', '__errno_location'])
+			for (const name of ['pipe2', 'close', 'fcntl', 'read', 'gb.read.once', 'gb.write.once', 'pthread_sigmask', '__errno_location'])
 				a.equal(result.ir.includes(`@${name}(`), nativeOS === 'linux');
 		}
 	});
