@@ -1,0 +1,112 @@
+expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out };
+listen = (s: String, n: Int32): Int32 {
+	@unix.listen(s,n) >> Listener { 0 } | InvalidRange { 1 } | IoError { 2 } | OutOfMemory { 3 } | Unsupported { 4 }
+};
+connect = (s: String): Int32 {
+	@unix.connect(s) >> NativeHandle { 0 } | InvalidRange { 1 } | IoError { 2 } | OutOfMemory { 3 } | Unsupported { 4 } | WouldBlock { 5 }
+};
+shutdown = (l: Listener): Int32 {
+	close(l) >> Int32 { $ } | Closed { -2 } | IoError { -3 } | Unsupported { -1 }
+};
+port = (l: Listener): Int32 {
+	@tcp.localPort(l) >> Int32 { $ } | Closed { -2 } | Unsupported { -1 } | IoError { -3 }
+};
+wait = (b: var Buffer<PollEntry>): Int32 {
+	poll(b,2000) >> Int32 { $ } | Error { -1 }
+};
+accept = (l: Listener): Int32 {
+	@socket.accept(l) >> NativeHandle { 0 } | Closed { -2 } | IoError { -3 } | WouldBlock { -5 }
+		| Interrupted { -6 } | OutOfMemory { -7 } | Unsupported { -1 }
+};
+pressure = (l: Listener, client: own NativeHandle, peer: NativeHandle) {
+	buf = Buffer<Uint8>(1048576);
+	set(buf,1,Uint8(251));
+	set(buf,3,Uint8(42));
+	sent = writeFrom(client,buf,1,1048575) >> Int32 { $ } | Error { -1 };
+	expect(sent > 3 && sent < 1048575);
+	expect(writeFrom(client,buf,1,1) >> WouldBlock { true } | Int32 { false } | InvalidRange { false }
+		| IoError { false } | Closed { false } | Interrupted { false } | Unsupported { false });
+	expect(connect('service') == 0);
+	expect(accept(l) == 0);
+	w = Buffer<PollEntry>(1);
+	set(w,0,[handle=client,events=PollWrite,ready=0]);
+	bytes = Buffer<Uint8>(1048576);
+	expect(readInto(peer,bytes,2,1048574) >> Int32 { $ == sent } | Error { false });
+	expect(get(bytes,2) == Uint8(251) && get(bytes,3) == Uint8(0) && get(bytes,4) == Uint8(42));
+	expect(wait(w) == 1);
+	get(w,0).handle >> NativeHandle {
+		expect(writeFrom($,buf,3,1) >> Int32 { $ == 1 } | Error { false });
+		expect(close($) >> Int32 { $ == 0 } | Error { false }); done
+	} | Listener { 'wrong' >> out } | Pending { 'wrong' >> out };
+	expect(readInto(peer,bytes,1,4) >> Int32 { $ == 1 } | Error { false });
+	expect(get(bytes,1) == Uint8(42));
+	expect(readInto(peer,bytes,1,4) >> EndOfFile { true } | Int32 { false } | InvalidRange { false } | Closed { false }
+		| IoError { false } | WouldBlock { false } | Interrupted { false } | Unsupported { false });
+	expect(writeFrom(peer,buf,1,1) >> IoError { true } | Int32 { false } | InvalidRange { false }
+		| WouldBlock { false } | Closed { false } | Interrupted { false } | Unsupported { false })
+};
+exercise = (l: Listener) {
+	expect(port(l) == -3);
+	expect(listen('service',1) == 2);
+	expect(accept(l) == -5);
+	expect(connect('service') == 0);
+	expect(connect('service') == 0);
+	expect(connect('service') == 5);
+	expect(accept(l) == 0);
+	expect(connect('service') == 0);
+	expect(accept(l) == 0);
+	expect(accept(l) == 0);
+	loop >> (i: Int32) {
+		i == 100 ? break;
+		expect(connect('missing') == 2);
+		expect(listen('service',1) == 2);
+		expect(connect('service') == 0);
+		expect(accept(l) == 0)
+	};
+	@unix.connect('service') >> (client: own NativeHandle) {
+		@socket.accept(l) >> NativeHandle { pressure(l,client,$) } | Error { 'accept' >> out }
+	} | Error { 'connect' >> out };
+	expect(shutdown(l) == 0);
+	@unix.listen('service',1) >> Listener {
+		expect(shutdown(l) == -2);
+		expect(connect('service') == 0);
+		expect(accept($) == 0); done
+	} | Error { 'reuse' >> out }
+};
+invalid = (s: String) {
+	expect(listen(s,1) == 1);
+	expect(connect(s) == 1)
+};
+main {
+	expect(listen('oom',1) == 3);
+	expect(listen('oom',1) == 0);
+	expect(listen('retry',1) == 2);
+	expect(listen('retry',1) == 0);
+	invalid('');
+	invalid('service${Char(0)}x');
+	invalid('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaλ');
+	expect(listen('service',0) == 1);
+	expect(listen('service',-1) == 1);
+	@unix.listen('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaax',1) >> Listener {
+		expect(connect('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaax') == 0);
+		expect(accept($) == 0); done
+	} | Error { 'boundary' >> out };
+	expect(listen('stale',1) == 2);
+	expect(connect('stale') == 2);
+	expect(listen('file',1) == 2);
+	expect(listen('dir',1) == 2);
+	expect(listen('link',1) == 2);
+	expect(listen('replace-missing',1) == 0);
+	expect(listen('replace-link',1) == 0);
+	expect(listen('replace-file',1) == 0);
+	expect(listen('replace-socket',1) == 0);
+	expect(listen('replace-fail',1) == 2);
+	@unix.listen('keep',1) >> Listener {
+		expect(shutdown($) == -3);
+		expect(shutdown($) == -2); done
+	} | Error { 'cleanup' >> out };
+	expect(connect('service') == 2);
+	@unix.listen('service',1) >> Listener { exercise($) } | Error { 'listen' >> out };
+	expect(listen('service',1) == 0);
+	'ok' >> out
+}

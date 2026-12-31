@@ -35,7 +35,7 @@ reset = (h: NativeHandle) {
 		| InvalidRange { 'bad' >> out } | Interrupted { 'bad' >> out } | WouldBlock { 'bad' >> out } | Unsupported { 'bad' >> out }
 };
 accept = (l: Listener): Int32 {
-	@tcp.accept(l) >> NativeHandle { 0 } | Closed { -2 } | IoError { -3 } | WouldBlock { -5 }
+	@socket.accept(l) >> NativeHandle { 0 } | Closed { -2 } | IoError { -3 } | WouldBlock { -5 }
 		| Interrupted { -6 } | OutOfMemory { -7 } | Unsupported { -1 }
 };
 saturate = (h: NativeHandle, bytes: Buffer<Uint8>, offset: Int32): Int32 {
@@ -66,7 +66,7 @@ pressure = (b: var Buffer<PollEntry>, client: own NativeHandle) {
 	set(w,0,[handle=client,events=PollWrite,ready=0]);
 	start(b,get(b,0).handle >> Listener { port($) } | Pending { 0 } | NativeHandle { 0 });
 	get(b,0).handle >> Listener {
-		@tcp.accept($) >> (h: own NativeHandle) {
+		@socket.accept($) >> (h: own NativeHandle) {
 			set(b,3,[handle=h,events=PollRead,ready=0]); done
 		} | Error { 'stalled' >> out }
 	} | Pending { 'wrong' >> out } | NativeHandle { 'wrong' >> out };

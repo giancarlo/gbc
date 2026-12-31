@@ -46,7 +46,7 @@ cycle = (b: var Buffer<PollEntry>, p: Int32, first: Bool) {
 	get(b,1).handle >> Pending {
 		@tcp.finishConnect($) >> (client: own NativeHandle) {
 			get(b,0).handle >> Listener {
-				@tcp.accept($) >> (peer: own NativeHandle) {
+				@socket.accept($) >> (peer: own NativeHandle) {
 					first >> Bool { $ ? exchange(client,peer) }; done
 				} | Error { 'accept' >> out }
 			} | NativeHandle { 'wrong' >> out } | Pending { 'wrong' >> out }
@@ -57,7 +57,7 @@ cycle = (b: var Buffer<PollEntry>, p: Int32, first: Bool) {
 run = (l: own Listener, p: Int32) {
 	b = Buffer<PollEntry>(2);
 	expect(p > 0);
-	@tcp.accept(l) >> WouldBlock { expect(true) } | NativeHandle { expect(false) } | Closed { expect(false) } | Interrupted { expect(false) }
+	@socket.accept(l) >> WouldBlock { expect(true) } | NativeHandle { expect(false) } | Closed { expect(false) } | Interrupted { expect(false) }
 		| Unsupported { expect(false) } | IoError { expect(false) } | OutOfMemory { expect(false) };
 	set(b,0,[handle=l,events=PollRead,ready=0]);
 	loop >> (i: Int32) { i >= 100 ? break; cycle(b,p,i == 0) };

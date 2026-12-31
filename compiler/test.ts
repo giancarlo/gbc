@@ -5631,18 +5631,29 @@ main { recursive(2) >> out; generic(2) >> out }`);
 			['accept', 'Listener', 'Pending'], ['accept', 'Listener', 'NativeHandle'],
 			['finishConnect', 'Pending', 'Listener'], ['finishConnect', 'Pending', 'NativeHandle'],
 		])
-			reject(`export use = (h: ${source}) { @tcp.${op}(h) >> NativeHandle { 'bad' >> out } | Error { 'error' >> out } }; main {}`,
+			reject(`export use = (h: ${source}) { @${op === 'accept' ? 'socket' : 'tcp'}.${op}(h) >> NativeHandle { 'bad' >> out } | Error { 'error' >> out } }; main {}`,
 				`"${source}" is not assignable to parameter of type "${target}"`);
 		const invalid = `forward = <T>(h: own T): own T { h };
 			main {
 				@tcp.connect('127.0.0.1',1) >> (h: own Pending) {
-					@tcp.accept(forward(h)) >> NativeHandle { 'bad' >> out } | Error { 'error' >> out }
+					@socket.accept(forward(h)) >> NativeHandle { 'bad' >> out } | Error { 'error' >> out }
 				} | Error { 'error' >> out }
 			}`;
 		reject(invalid, '"Pending" is not assignable to parameter of type "Listener"');
 		reject("export use = (h: Pending) { h >> @tcp.localPort >> Int32 { $ >> out } | Error { 'error' >> out } }; main {}",
 			'pipe stage does not consume "Pending"');
 		reject("main { 1 >> @tcp.localPortHost >> out }", 'Property "localPortHost" does not exist');
+		reject("main { @unix.unixBindHost('x') >> out }", 'unixBindHost');
+		reject("main { @unix.unixConnectHost('x') >> out }", 'unixConnectHost');
+		reject("main { @socket.acceptHost(1) >> out }", 'acceptHost');
+		reject("main { @tcp.accept(1) >> out }", 'accept');
+		reject(`main {
+			@unix.listen('x',1) >> (l: own Listener) {
+				b = Buffer<PollEntry>(1);
+				set(b,0,[handle=l,events=PollRead,ready=0]);
+				@socket.accept(l) >> NativeHandle { 'bad' >> out } | Error { 'error' >> out }
+			} | Error { 'error' >> out }
+		}`, 'used after move');
 		reject("main { @tcp.connectedHost(1) >> out }", 'connectedHost');
 	});
 

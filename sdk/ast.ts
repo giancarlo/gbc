@@ -162,6 +162,8 @@ interface CheckedNumericCall {
 export const resourceResults = Object.freeze({
 	tryLockHost: 'union',
 	bindHost: 'union',
+	unixBindHost: 'union',
+	unixConnectHost: 'union',
 	listenHost: 'scalar',
 	peerHost: 'scalar',
 	connectHost: 'union',

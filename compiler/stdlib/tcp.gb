@@ -13,7 +13,6 @@ external peerHost: (pending: Pending): Int32;
 external connectHost: (address: String, port: Int32): own PendingHostResult;
 external closeHost: (h: Pending): Int32;
 external localPortHost: (listener: Listener): Int32;
-external acceptHost: (listener: Listener): own StreamHostResult;
 external finishHost: (pending: Pending): Int32;
 external connectedHost: (pending: Pending): own StreamHostResult;
 
@@ -42,10 +41,6 @@ stream = (result: own StreamHostResult): own StreamResult {
 		| (n: Int32): own StreamResult {
 			n == -2 ? Closed() : n == -5 ? WouldBlock() : n == -6 ? Interrupted() : IoError()
 		}
-};
-
-export accept = (listener: Listener): own StreamResult {
-	stream(acceptHost(listener))
 };
 
 export connect = (address: String, port: Int32): own ConnectResult {

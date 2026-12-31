@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 
 void *__real_malloc(size_t);
 void *__real_calloc(size_t, size_t);
@@ -15,6 +18,28 @@ int __real_connect(int, const struct sockaddr *, socklen_t);
 int __real_getpeername(int, struct sockaddr *, socklen_t *);
 int __real_accept4(int, struct sockaddr *, socklen_t *, int);
 int __real_close(int);
+int __real_openat(int, const char *, int, ...);
+int __real_listen(int, int);
+int __real_unlink(const char *);
+static int unix_faults, failed_listen, failed_unlink;
+static struct stat original;
+
+static void stale(const char *path) {
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	strcpy(addr.sun_path, path);
+	int fd = __real_socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(!bind(fd, (struct sockaddr *)&addr, sizeof(addr)));
+	assert(!__real_close(fd));
+}
+
+__attribute__((constructor)) static void setup(void) {
+	if (!getenv("UNIX_FAULTS")) return;
+	unix_faults = 1;
+	stale("stale");
+	assert(!mkdir("dir", 0700));
+	assert(!__real_close(__real_openat(AT_FDCWD, "file", O_CREAT | O_WRONLY, 0600)));
+	assert(!symlink("file", "link"));
+}
 
 static int live, descriptors, connects, accepted, attempts, checks, fail, reuse = -1;
 static int faults(void) { return getenv("TCP_FAULTS") != NULL; }
@@ -26,6 +51,7 @@ void *__wrap_malloc(size_t size) {
 }
 
 void *__wrap_calloc(size_t n, size_t size) {
+	if (unix_faults == 1) { unix_faults++; return NULL; }
 	if (fail) {
 		fail = 0;
 		return NULL;
@@ -66,7 +92,7 @@ int __wrap_close(int fd) {
 
 int __wrap_connect(int fd, const struct sockaddr *addr, socklen_t size) {
 	connects++;
-	if (faults()) {
+	if (faults() || unix_faults) {
 		int size = 4096;
 		assert(!setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
 	}
@@ -75,6 +101,7 @@ int __wrap_connect(int fd, const struct sockaddr *addr, socklen_t size) {
 		return -1;
 	}
 	int rc = __real_connect(fd, addr, size);
+	if (unix_faults) return rc;
 	assert(!rc || errno == EINPROGRESS);
 	if (!faults() && connects == 1) {
 		struct pollfd wait = {fd, POLLOUT, 0};
@@ -109,6 +136,46 @@ int __wrap_accept4(int fd, struct sockaddr *addr, socklen_t *size, int flags) {
 	return track(peer);
 }
 
+int __wrap_openat(int dir, const char *path, int flags, ...) {
+	assert((flags & (O_PATH | O_CLOEXEC | O_NOFOLLOW)) == (O_PATH | O_CLOEXEC | O_NOFOLLOW));
+	int fd = __real_openat(dir, path, flags);
+	assert(fd >= 0);
+	descriptors++;
+	return fd;
+}
+
+int __wrap_listen(int fd, int backlog) {
+	struct sockaddr_un addr;
+	socklen_t len = sizeof(addr);
+	if (!unix_faults) return __real_listen(fd, backlog);
+	assert(!getsockname(fd, (struct sockaddr *)&addr, &len));
+	char *path = addr.sun_path;
+	if (!strcmp(path, "retry") && !failed_listen++) return -1;
+	if (!strncmp(path, "replace", 7)) {
+		assert(!__real_unlink(path));
+		if (!strcmp(path, "replace-file")) assert(!__real_close(__real_openat(AT_FDCWD, path, O_CREAT | O_WRONLY, 0600)));
+		if (!strcmp(path, "replace-link")) assert(!symlink("file", path));
+		if (!strcmp(path, "replace-socket")) {
+			stale(path);
+			assert(!lstat(path, &original));
+		}
+		if (!strcmp(path, "replace-fail")) {
+			assert(!symlink("file", path));
+			return -1;
+		}
+	}
+	return __real_listen(fd, backlog);
+}
+
+int __wrap_unlink(const char *path) {
+	if (!strcmp(path, "keep")) {
+		assert(!failed_unlink++);
+		errno = EACCES;
+		return -1;
+	}
+	return __real_unlink(path);
+}
+
 int __wrap_open(const char *path, int flags, ...) {
 	int pair[2];
 	assert(!pipe2(pair, O_NONBLOCK | O_CLOEXEC));
@@ -121,7 +188,21 @@ int __wrap_flock(int fd, int mode) { return 0; }
 
 __attribute__((destructor)) static void verify(void) {
 	assert(!live && !descriptors && !fail);
-	if (faults()) {
+	if (unix_faults) {
+		struct stat st;
+		assert(accepted >= 100 && connects >= 200 && failed_listen == 2 && failed_unlink == 1);
+		assert(!lstat("stale", &st) && S_ISSOCK(st.st_mode));
+		assert(!lstat("file", &st) && S_ISREG(st.st_mode));
+		assert(!lstat("dir", &st) && S_ISDIR(st.st_mode));
+		assert(!lstat("link", &st) && S_ISLNK(st.st_mode));
+		assert(!lstat("replace-file", &st) && S_ISREG(st.st_mode));
+		assert(!lstat("replace-link", &st) && S_ISLNK(st.st_mode));
+		assert(!lstat("replace-fail", &st) && S_ISLNK(st.st_mode));
+		assert(!lstat("replace-socket", &st) && st.st_ino == original.st_ino);
+		assert(!lstat("keep", &st) && S_ISSOCK(st.st_mode));
+		assert(lstat("replace-missing", &st) && errno == ENOENT);
+		assert(lstat("service", &st) && errno == ENOENT);
+	} else if (faults()) {
 		assert(connects == 103 && attempts == 4 && checks == 4 && accepted == 2);
 	} else {
 		assert(connects == 100 && accepted == 100);

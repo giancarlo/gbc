@@ -1,0 +1,28 @@
+type ListenResult = Listener | InvalidRange | IoError | OutOfMemory | Unsupported;
+type ConnectResult = NativeHandle | InvalidRange | WouldBlock | IoError | OutOfMemory | Unsupported;
+type CellError = Unsupported | OutOfMemory;
+type ListenerHostResult = Listener | CellError | Int32;
+type StreamHostResult = NativeHandle | CellError | Int32;
+
+external unixBindHost: (path: String): own ListenerHostResult;
+external unixConnectHost: (path: String): own StreamHostResult;
+external listenHost: (h: Listener, backlog: Int32): Int32;
+
+listenFailure = (e: own CellError): own ListenResult { e };
+connectFailure = (e: own CellError): own ConnectResult { e };
+
+export listen = (path: String, backlog: Int32): own ListenResult {
+	unixBindHost(backlog > 0 ? path : '')
+		>> (h: own Listener): own ListenResult { listenHost(h,backlog) == 0 ? h : IoError() }
+		| (e: own Unsupported): own ListenResult { listenFailure(e) }
+		| (e: own OutOfMemory): own ListenResult { listenFailure(e) }
+		| (n: Int32): own ListenResult { n == -4 ? InvalidRange() : IoError() }
+};
+
+export connect = (path: String): own ConnectResult {
+	unixConnectHost(path)
+		>> (h: own NativeHandle): own NativeHandle { h }
+		| (e: own Unsupported): own ConnectResult { connectFailure(e) }
+		| (e: own OutOfMemory): own ConnectResult { connectFailure(e) }
+		| (n: Int32): own ConnectResult { n == -4 ? InvalidRange() : n == -5 ? WouldBlock() : IoError() }
+};

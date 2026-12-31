@@ -911,9 +911,14 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
-	s.test('TCP disabled targets evaluate arguments and resume after Unsupported', (a: TestApi) => {
+	s.test('Socket disabled targets evaluate arguments and resume after Unsupported', (a: TestApi) => {
 		const source = `arg = (n: Int32): Int32 { n >> out; next n };
+			export path = (): String { 'P' >> out; next 'disabled.socket' };
 			main {
+				@unix.listen(path(),arg(4)) >> Listener { 'bad' >> out } | Unsupported { 'U' >> out }
+					| IoError { 'bad' >> out } | InvalidRange { 'bad' >> out } | OutOfMemory { 'bad' >> out };
+				@unix.connect(path()) >> NativeHandle { 'bad' >> out } | Unsupported { 'U' >> out } | WouldBlock { 'bad' >> out }
+					| IoError { 'bad' >> out } | InvalidRange { 'bad' >> out } | OutOfMemory { 'bad' >> out };
 				@tcp.listen('127.0.0.1',arg(1),arg(2)) >> Listener { 'bad' >> out } | Unsupported { 'U' >> out }
 					| IoError { 'bad' >> out } | InvalidRange { 'bad' >> out } | OutOfMemory { 'bad' >> out };
 				@tcp.connect('127.0.0.1',arg(3)) >> Pending { 'bad' >> out } | Unsupported { 'U' >> out }
@@ -923,7 +928,7 @@ export ok = (n: Int32): Int32 { n };`);
 		const program = Program();
 		const cwd = mkdtempSync(join(process.cwd(), '.gbc-disabled-tcp-'));
 		const artifact = join(cwd, 'disabled');
-		const expected = '12U3Uafter';
+		const expected = 'P4UPU12U3Uafter';
 		try {
 			for (const target of ['wasm', 'llvm-wasm'] as const) {
 				if (target === 'llvm-wasm' && !hasLinker) continue;
@@ -980,15 +985,30 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	if (process.platform === 'linux') s.test('packaged Unix clients and listeners exchange bytes with Node', (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-unix-'));
+		try {
+			writeFileSync(join(cwd, 'unix.gb'), readFileSync(new URL('../../cli/test-unix.gb', import.meta.url)));
+			execFileSync(process.execPath, [executable, 'build', '--native', 'unix.gb'], { cwd });
+			const peer = new URL('../../cli/test-unix.mjs', import.meta.url).pathname;
+			execFileSync(process.execPath, [peer], { cwd, timeout: 15000 });
+			a.ok(!existsSync(join(cwd, 'λ')));
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	if (process.platform === 'linux') s.test('TCP faults, mixed readiness, backpressure and leak checks', (a: TestApi) => {
 		const cwd = mkdtempSync(join(process.cwd(), '.gbc-tcp-'));
 		try {
 			const host = nativeToolchain('linux', process.arch);
 			const artifact = join(cwd, 'tcp');
 			const wrapper = new URL('../../cli/test-tcp.c', import.meta.url).pathname;
-			const wrap = 'malloc calloc free socket connect getpeername accept4 close open flock'.split(' ').map(name => '-Wl,--wrap=' + name);
-			for (const faults of [false, true]) {
-				const source = readFileSync(new URL(faults ? '../../cli/test-tcp-faults.gb' : '../../cli/test-tcp.gb', import.meta.url), 'utf8');
+			const wrap = 'malloc calloc free socket connect getpeername accept4 close open flock openat listen unlink'.split(' ').map(name => '-Wl,--wrap=' + name);
+			for (const fixture of ['tcp', 'tcp-faults', 'unix-faults']) {
+				const faults = fixture === 'tcp-faults';
+				const unix = fixture === 'unix-faults';
+				const source = readFileSync(new URL(`../../cli/test-${fixture}.gb`, import.meta.url), 'utf8');
 				const result = Program().compile(source, { target: 'llvm', nativeOS: 'linux' });
 				a.equalValues(result.errors, []);
 				a.assert(result.ir);
@@ -996,8 +1016,8 @@ export ok = (n: Int32): Int32 { n };`);
 				if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
 				compileObject(result.ir, '-mtriple=' + host.target, object);
 				execFileSync(host.command, [...host.args, wrapper, ...wrap, object, '-o', artifact]);
-				const env = { ...process.env, TCP_FAULTS: faults ? '1' : undefined };
-				a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 15000 }), faults ? 'resetbrokenok' : '420255eofok');
+				const env = { ...process.env, UNIX_FAULTS: unix ? '1' : undefined, TCP_FAULTS: faults ? '1' : undefined };
+				a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 15000 }), unix ? 'ok' : faults ? 'resetbrokenok' : '420255eofok');
 			}
 		} finally {
 			rmSync(cwd, { recursive: true, force: true });

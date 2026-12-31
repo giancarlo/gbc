@@ -34,6 +34,8 @@ function buildStdlib() {
 					new URL('time.gb', root).pathname,
 					new URL('fs.gb', root).pathname,
 					new URL('tcp.gb', root).pathname,
+					new URL('socket.gb', root).pathname,
+					new URL('unix.gb', root).pathname,
 				],
 			),
 		);

@@ -1567,7 +1567,7 @@ ${members.join('\n')}
 			return value('double', `call double @gb.clock(i32 ${id})`);
 		}
 
-		function emitAcquisition(node: Node, enabled: boolean, name: 'pipeHost' | 'tryLockHost' | 'bindHost' | 'connectHost' | 'acceptHost' | 'connectedHost', args: readonly Value[]): Value {
+		function emitAcquisition(node: Node, enabled: boolean, name: 'pipeHost' | 'tryLockHost' | 'unixBindHost' | 'unixConnectHost' | 'bindHost' | 'connectHost' | 'acceptHost' | 'connectedHost', args: readonly Value[]): Value {
 			const result = shape(facts?.types.get(node), node);
 			const variant = (name: string) => result.variants?.find(item => item.heap?.name === name)?.heap ?? unsupported(node);
 			const oom = variant('OutOfMemory');
@@ -1583,7 +1583,8 @@ ${members.join('\n')}
 			}
 
 			function endpoint(handle: CheckedAstType, previous: Value[], next: (cell: Value) => Value): Value {
-				const cell = allocate(handle, 4, 0, 0, '@gb.drop.handle', true);
+				const bound = name === 'unixBindHost';
+				const cell = allocate(handle, bound ? 8 + 108 : 4, bound ? 108 : 0, 0, '@gb.drop.handle', true);
 				return acquire(cell, previous, () => {
 					instruction(`store i32 -1, ptr ${payload(cell.operand)}`);
 					return next(cell);
@@ -1592,7 +1593,7 @@ ${members.join('\n')}
 
 			if (name !== 'pipeHost') {
 				const input = args[0] ?? unsupported(node);
-				const handle = variant(name === 'bindHost' ? 'Listener' : name === 'connectHost' ? 'Pending' : 'NativeHandle');
+				const handle = variant(name === 'bindHost' || name === 'unixBindHost' ? 'Listener' : name === 'connectHost' ? 'Pending' : 'NativeHandle');
 				if (!recordFields(handle).__handle) return unsupported(node);
 				runtime.add('declare ptr @__errno_location()');
 				const error = (kind: string) => fallibleError(node, variant(kind), result);
@@ -1612,10 +1613,21 @@ ${members.join('\n')}
 							runtime.add(nativeLock(closeOnExec));
 							fd = register(`call i32 @gb.tryLock(ptr ${source}, i32 ${length(input)})`);
 							break;
+						case 'unixBindHost': case 'unixConnectHost': {
+							const operation = name === 'unixBindHost' ? 'bind' : 'connect';
+							useNativePath();
+							useSocket(operation);
+							runtime.add(nativeUnixSocket(closeOnExec));
+							runtime.add(nativeUnixOperation(operation));
+							if (operation === 'bind') runtime.add(nativeUnixCleanup);
+							fd = register(`call i32 @gb.unix.${operation}(ptr ${source}, i32 ${length(input)}, ptr ${payload(cell.operand)})`);
+							break;
+						}
 						case 'bindHost': case 'connectHost': {
 							const port = args[1] ?? unsupported(node);
 							const operation = name === 'bindHost' ? 'bind' : 'connect';
 							useNativePath();
+							useSocket(operation);
 							runtime.add(nativeSocket(closeOnExec));
 							runtime.add(nativeSocketOperation(operation));
 							fd = register(`call i32 @gb.${operation}(ptr ${source}, i32 ${length(input)}, i32 ${port.operand})`);
@@ -1694,7 +1706,7 @@ ${members.join('\n')}
 			const [handle] = args;
 			const enabled = target === 'native' && nativeOS === 'linux';
 			switch (name) {
-				case 'pipeHost': case 'tryLockHost': case 'bindHost': case 'connectHost': case 'acceptHost': case 'connectedHost':
+				case 'pipeHost': case 'tryLockHost': case 'unixBindHost': case 'unixConnectHost': case 'bindHost': case 'connectHost': case 'acceptHost': case 'connectedHost':
 					return emitAcquisition(node, enabled && (name === 'pipeHost' || !entry?.testMode), name, args);
 				default: break;
 			}
@@ -1741,6 +1753,11 @@ ${members.join('\n')}
 			if (op === 'write') runtime.add(nativePipeGuard);
 			runtime.add(nativeTransfer(op));
 			return value('i32', `call i32 @gb.${op}.once(i32 ${fd}, ptr ${payload(bytes.operand)}, i32 ${length(bytes)}, i32 ${offset.operand}, i32 ${count.operand})`);
+		}
+
+		function useSocket(operation: 'bind' | 'connect') {
+			runtime.add('declare i32 @socket(i32, i32, i32)');
+			runtime.add(`declare i32 @${operation}(i32, ptr, i32)`);
 		}
 
 		function useNativePath() {
@@ -2698,12 +2715,15 @@ ${members.join('\n')}
 function runtimeDefinitions(runtime: Set<string>): string[] {
 	if (runtime.has(nativeOutput)) runtime.delete(emptyFlush);
 	else if (runtime.has(allocator)) runtime.add(emptyFlush);
+	if (runtime.has(nativeHandle)) runtime.add(handleRuntime(runtime.has(nativeUnixCleanup)));
 	const heapPrelude = runtime.delete(referenceRuntime) ? [referenceRuntime] : [];
 	return [...heapPrelude, ...runtime];
 }
 
-const nativeHandle = `declare i32 @close(i32)
-define internal i32 @gb.close(ptr %object) {
+const nativeHandle = 'declare i32 @close(i32)';
+
+function handleRuntime(unix: boolean) {
+	return `define internal i32 @gb.close(ptr %object) {
 entry:
   %slot = getelementptr %gb.heap, ptr %object, i32 1
   %fd = load i32, ptr %slot
@@ -2713,8 +2733,10 @@ stale:
   ret i32 -2
 close:
   store i32 -1, ptr %slot
-  %status = call i32 @close(i32 %fd)
-  %ok = icmp eq i32 %status, 0
+  %rc = call i32 @close(i32 %fd)
+${unix ? `  %cleanup = call i32 @gb.unix.cleanup(ptr %object, ptr %slot)
+  %status = or i32 %rc, %cleanup` : ''}
+  %ok = icmp eq i32 ${unix ? '%status' : '%rc'}, 0
   %result = select i1 %ok, i32 0, i32 -3
   ret i32 %result
 }
@@ -2722,6 +2744,7 @@ define internal void @gb.drop.handle(ptr %object) {
   call i32 @gb.close(ptr %object)
   ret void
 }`;
+}
 
 const linuxPoll = { POLLIN: 1, POLLOUT: 4, POLLERR: 8, POLLHUP: 16, POLLNVAL: 32 };
 const pollRequestMask = linuxPoll.POLLIN | linuxPoll.POLLOUT;
@@ -3500,8 +3523,7 @@ finish:
 }`;
 
 function nativeSocket(closeOnExec: number) {
-	return `declare i32 @socket(i32, i32, i32)
-declare i32 @inet_pton(i32, ptr, ptr)
+	return `declare i32 @inet_pton(i32, ptr, ptr)
 declare i16 @htons(i16)
 define internal i32 @gb.socket(ptr %text, i32 %length, i32 %port, ptr %addr) {
   %short = icmp ule i32 %length, 15
@@ -3542,8 +3564,7 @@ function nativeSocketOperation(op: 'bind' | 'connect') {
   %errno = load i32, ptr %location
   %pending = icmp eq i32 %errno, 115
   br i1 %pending, label %result, label %cleanup` : '  br label %cleanup';
-	return `declare i32 @${op}(i32, ptr, i32)
-define internal i32 @gb.${op}(ptr %text, i32 %length, i32 %port) {
+	return `define internal i32 @gb.${op}(ptr %text, i32 %length, i32 %port) {
   %addr = alloca [4 x i32]
   %fd = call i32 @gb.socket(ptr %text, i32 %length, i32 %port, ptr %addr)
   %failed = icmp slt i32 %fd, 0
@@ -3599,7 +3620,11 @@ ${checkSocket}
   store i32 16, ptr %size
   %rc = call i32 @getsockname(i32 %fd, ptr %addr, ptr %size)
   %ok = icmp eq i32 %rc, 0
-  br i1 %ok, label %success, label %error
+  br i1 %ok, label %family, label %error
+family:
+  %domain = load i16, ptr %addr
+  %inet = icmp eq i16 %domain, 2
+  br i1 %inet, label %success, label %error
 success:
   %slot = getelementptr i16, ptr %addr, i32 1
   %network = load i16, ptr %slot
@@ -3643,4 +3668,136 @@ ${socketError}
   %pending = icmp eq i32 %errno, 107
   %code = select i1 %pending, i32 -5, i32 %failure
   ret i32 %code
+}`;
+
+function nativeUnixSocket(closeOnExec: number) {
+	return `define internal i32 @gb.unix.socket(ptr %text, i32 %length, ptr %addr) {
+  %last = sub i32 %length, 1
+  %fits = icmp ult i32 %last, 107
+  br i1 %fits, label %check, label %invalid
+check:
+  %len = zext i32 %length to i64
+  %nul = call ptr @memchr(ptr %text, i32 0, i64 %len)
+  %valid = icmp eq ptr %nul, null
+  br i1 %valid, label %open, label %invalid
+invalid:
+  ret i32 -4
+open:
+  store i16 1, ptr %addr
+  %path = getelementptr i8, ptr %addr, i32 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %path, ptr %text, i64 %len, i1 false)
+  %end = getelementptr i8, ptr %path, i64 %len
+  store i8 0, ptr %end
+  %fd = call i32 @socket(i32 1, i32 ${1 | nonblocking | closeOnExec}, i32 0)
+  %bad = icmp slt i32 %fd, 0
+  %result = select i1 %bad, i32 -3, i32 %fd
+  ret i32 %result
+}`;
+}
+
+function nativeUnixOperation(op: 'bind' | 'connect') {
+	const noFollowArm64 = 0o100000, noFollowX64 = 0o400000;
+	const pin = `  %path = getelementptr i8, ptr %addr, i32 2
+  %pin = call i32 (i32, ptr, i32, ...) @openat(i32 -100, ptr %path, i32 ${0o10000000 | noFollowArm64 | noFollowX64 | 0o2000000})
+  %pinned = icmp sge i32 %pin, 0
+  br i1 %pinned, label %save, label %error
+save:
+  %slot = getelementptr i32, ptr %cell, i32 1
+  store i32 %pin, ptr %slot
+  %saved = getelementptr i32, ptr %cell, i32 2
+  %bytes = add i32 %length, 1
+  %len = zext i32 %bytes to i64
+  call void @llvm.memcpy.p0.p0.i64(ptr %saved, ptr %path, i64 %len, i1 false)
+`;
+	return `define internal i32 @gb.unix.${op}(ptr %text, i32 %length, ptr %cell) {
+  %addr = alloca [55 x i16]
+  %fd = call i32 @gb.unix.socket(ptr %text, i32 %length, ptr %addr)
+  %failed = icmp slt i32 %fd, 0
+  br i1 %failed, label %result, label %start
+start:
+  %size = add i32 %length, 3
+  %rc = call i32 @${op}(i32 %fd, ptr %addr, i32 %size)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %success, label %error
+success:
+${op === 'bind' ? pin : ''}  br label %result
+error:
+${op === 'connect' ? `  %location = call ptr @__errno_location()
+  %errno = load i32, ptr %location
+  %again = icmp eq i32 %errno, 11
+  %code = select i1 %again, i32 -5, i32 -3
+` : ''}  call i32 @close(i32 %fd)
+  ret i32 ${op === 'connect' ? '%code' : '-3'}
+result:
+  ret i32 %fd
+}`;
+}
+
+const nativeUnixCleanup = `declare i32 @openat(i32, ptr, i32, ...)
+declare i32 @statx(i32, ptr, i32, i32, ptr)
+declare i32 @unlink(ptr)
+@gb.emptyPath = private constant i8 0
+define internal i32 @gb.unix.unlink(i32 %pin, ptr %path) {
+  %owned = alloca [32 x i64]
+  %current = alloca [32 x i64]
+  %first = call i32 @statx(i32 %pin, ptr @gb.emptyPath, i32 4352, i32 257, ptr %owned)
+  %known = icmp eq i32 %first, 0
+  br i1 %known, label %lookup, label %error
+lookup:
+  %second = call i32 @statx(i32 -100, ptr %path, i32 256, i32 257, ptr %current)
+  %found = icmp eq i32 %second, 0
+  br i1 %found, label %check, label %missing
+missing:
+  %location = call ptr @__errno_location()
+  %errno = load i32, ptr %location
+  %gone = icmp eq i32 %errno, 2
+  br i1 %gone, label %skip, label %error
+check:
+  %mask1 = load i32, ptr %owned
+  %mask2 = load i32, ptr %current
+  %both = and i32 %mask1, %mask2
+  %fields = and i32 %both, 257
+  %valid = icmp eq i32 %fields, 257
+  br i1 %valid, label %compare, label %error
+compare:
+  %mode = getelementptr i8, ptr %current, i32 28
+  %bits = load i16, ptr %mode
+  %type = and i16 %bits, 61440
+  %socket = icmp eq i16 %type, 49152
+  %ino1 = getelementptr i8, ptr %owned, i32 32
+  %ino2 = getelementptr i8, ptr %current, i32 32
+  %a = load i64, ptr %ino1
+  %b = load i64, ptr %ino2
+  %inode = icmp eq i64 %a, %b
+  %dev1 = getelementptr i8, ptr %owned, i32 136
+  %dev2 = getelementptr i8, ptr %current, i32 136
+  %c = load i64, ptr %dev1
+  %d = load i64, ptr %dev2
+  %device = icmp eq i64 %c, %d
+  %same = and i1 %inode, %device
+  %remove = and i1 %same, %socket
+  br i1 %remove, label %unlink, label %skip
+unlink:
+  %result = call i32 @unlink(ptr %path)
+  ret i32 %result
+skip:
+  ret i32 0
+error:
+  ret i32 -1
+}
+define internal i32 @gb.unix.cleanup(ptr %object, ptr %slot) {
+  %header = getelementptr %gb.heap, ptr %object, i32 0, i32 2
+  %length = load i32, ptr %header
+  %bound = icmp ne i32 %length, 0
+  br i1 %bound, label %cleanup, label %skip
+cleanup:
+  %saved = getelementptr i32, ptr %slot, i32 1
+  %pin = load i32, ptr %saved
+  %path = getelementptr i32, ptr %slot, i32 2
+  %removed = call i32 @gb.unix.unlink(i32 %pin, ptr %path)
+  %closed = call i32 @close(i32 %pin)
+  %result = or i32 %removed, %closed
+  ret i32 %result
+skip:
+  ret i32 0
 }`;
