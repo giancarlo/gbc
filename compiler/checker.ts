@@ -708,6 +708,7 @@ export function checker({
 		node: NodeMap['call'],
 		threadArgCount = 0,
 	): CheckedCall | 'rejected' | undefined {
+		stageCalls.delete(node);
 		const calleeNode = node.children[0];
 		const fn = resolveType(calleeNode);
 		if (calleeNode.kind === 'typeident') {
@@ -2892,6 +2893,8 @@ export function checker({
 	function checkPipeStageOwnership(children: Node[]): void {
 		const source = children[0];
 		if (!source) return;
+		if (source.kind === 'fn')
+			for (const statement of source.statements ?? []) checkStageBodyOwnership(statement, source, false);
 		let type: Type | undefined;
 		let next = 1;
 		for (let i = 1; i < children.length; i++) {
@@ -2924,8 +2927,8 @@ export function checker({
 				if (match) checkStageParameter(stage, mode, match);
 			}
 		} else if (fn) checkStageParameter(stage, mode, fn);
-		if (stage.kind === 'fn' && mode === 'borrow')
-			for (const statement of stage.statements ?? []) checkBorrowedInput(statement);
+		if (stage.kind === 'fn')
+			for (const statement of stage.statements ?? []) checkStageBodyOwnership(statement, stage, mode === 'borrow');
 	}
 
 	function checkStageParameter(stage: Node, mode: OwnershipMode | undefined, fn: SymbolMap['function']) {
@@ -2947,23 +2950,38 @@ export function checker({
 			error('cannot embed borrowed result — record members own their values', member);
 	}
 
-	function checkBorrowedInput(node: Node, threadStage = false): void {
+	const stageCalls = new Map<NodeMap['call'], NodeMap['fn'] | undefined>();
+
+	function checkStageBodyOwnership(node: Node, stage: NodeMap['fn'], borrowed: boolean, threadStage = false): void {
 		if (node.kind === 'fn') return;
-		if (node.kind === '$') borrowedInputs.add(node);
-		if (node.kind === 'ident' && node.symbol.definition?.kind === 'def' && resolver(node) === BT.Unknown)
+		if (borrowed && node.kind === '$') borrowedInputs.add(node);
+		if (borrowed && node.kind === 'ident' && node.symbol.definition?.kind === 'def' && resolver(node) === BT.Unknown)
 			setNodeType(node, resolver(collapsedValue(node.symbol.definition.value)));
-		for (const child of childNodes(node)) if (child) checkBorrowedInput(child, isThreadStage(node, child));
-		if (node.kind === 'data' && collapsedValue(node) === node) {
+		for (const child of childNodes(node)) if (child) checkStageBodyOwnership(child, stage, borrowed, isThreadStage(node, child));
+		if (borrowed && node.kind === 'data' && collapsedValue(node) === node) {
 			for (const item of dataItems(node)) {
 				const member = collapsedValue(itemValue(item));
 				checkEmbeddedBorrow(member);
 			}
 		}
-		if (threadStage || node.kind !== 'call') return;
-		const fn = effectiveCallFunction(node);
+		if (!threadStage && node.kind === 'call') stageCalls.set(node, borrowed ? undefined : stage);
+	}
+
+	function checkStageCall(node: NodeMap['call'], stage: NodeMap['fn'] | undefined) {
+		const [callee, actual] = node.children;
+		const target = semantic.resolveFunctionType(callee);
+		if (!target) return;
+		const fn = selectCallFunction(target, actual);
 		if (!fn?.parameters?.some(p => p.ownership === 'var')) return;
-		const args = bindCallArguments(fn.parameters, argumentNodes(node.children[1]));
-		checkMutableCallArgs(fn, node, args.arguments);
+		if (target.overloads && callArgumentTypes(fn, actual).some(isTypeParam)) return;
+		const args = bindCallArguments(fn.parameters, argumentNodes(actual));
+		if (!stage) return checkMutableCallArgs(fn, node, args.arguments);
+		for (const [i, parameter] of fn.parameters.entries()) {
+			if (parameter.ownership !== 'var') continue;
+			const root = fieldRoot(args.arguments[i]);
+			if (root?.kind === 'ident' && !stage.parameters?.some(p => p.symbol === root.symbol))
+				mutableArgRoot(args.arguments[i], node, false, resolver);
+		}
 	}
 
 	function requireBoolCond(cond: Node, resolve = resolver) {
@@ -3408,6 +3426,7 @@ export function checker({
 			walkPipes(root);
 			check(root);
 			finalizeSemantics(root);
+			for (const [call, stage] of stageCalls) checkStageCall(call, stage);
 			if (!errors.length)
 				for (const site of callSites) checkSpecializedCalls(site, semantic);
 			inferBorrowReturns();

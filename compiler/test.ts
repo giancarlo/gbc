@@ -10004,6 +10004,54 @@ main { wide(100000, 0) >> out }`,
 		});
 	});
 
+	s.test('inline pipe calls check captured buffers independently of the input', (a: TestApi) => {
+		const read = Program().compile('export f = (b: Buffer<Int32>) { 0 >> { length(b) >> out; done } }; main { }');
+		a.equalValues(read.errors, []);
+		a.assert(read.bytes);
+		for (const mode of ['var', 'own']) {
+			const input = Program().compile(`export f = (b: ${mode} Buffer<Int32>) { b >> { set($,0,1); done } }; main { }`);
+			a.equalValues(input.errors, []);
+			a.assert(input.bytes);
+		}
+		for (const [element, call, prefix] of [
+			['Int32', 'set(b,$,1)', ''],
+			['PollEntry', 'poll(b,$) >> out', ''],
+			['Int32', 'write(b,$)', 'write = (x: var Buffer<Int32>, i: Int32) { set(x,i,1) };'],
+		] as const) {
+			const block = `0 >> { ${call}; done }`;
+			const source = `{ ${call.replace('$', '0')}; next 1 } >> out`;
+			for (const [mode, body, valid] of [
+				['', call.replace('$', '0'), false],
+				['', source, false],
+				['var ', source, true],
+				['own ', source, true],
+				['', block, false],
+				['var ', block, true],
+				['own ', block, true],
+			] as const) {
+				const result = Program().compile(`${prefix} export f = (b: ${mode}Buffer<${element}>) { ${body} }; main { }`);
+				a.equalValues(result.errors.map(e => e.message), valid ? [] : ['cannot mutably borrow shared binding "b"']);
+				a.equal(!!result.bytes, valid);
+			}
+		}
+	});
+
+	s.test('inline capture checks respect specialization and nested thread calls', a => {
+		const shared = ['cannot mutably borrow shared binding "b"'];
+		for (const value of ['1', 'true']) {
+			const result = Program().compile(`use = (n: Int32, b: Buffer<Int32>): Int32 { length(b) + n } | (n, b: var Buffer<Int32>): Int32 { set(b,0,1); next 2 };
+probe = <T>(b: Buffer<Int32>, x: T) { 0 >> { use(x,b) >> out; done } };
+main { probe(Buffer<Int32>(1),${value}) }`);
+			a.equalValues(result.errors.map(e => e.message), value === '1' ? [] : shared);
+		}
+		for (const body of ['touch(b) -> plus(1)', '1 -> plus(touch(b))']) {
+			const result = Program().compile(`touch = (b: var Buffer<Int32>): Int32 { set(b,0,1); next 2 };
+plus = (x: Int32, y: Int32): Int32 { x+y };
+export f = (b: Buffer<Int32>) { 0 >> { ${body} >> out; done } }; main { }`);
+			a.equalValues(result.errors.map(e => e.message), shared);
+		}
+	});
+
 	s.test('direct var arguments use the local initializer overload selected per specialization', a => {
 		const borrowed = '(x: Buffer<Int32>): Buffer<Int32> { x } | (x): own Buffer<Int32> { Buffer<Int32>(1) }';
 		const owned = '(x: Buffer<Int32>): own Buffer<Int32> { Buffer<Int32>(1) } | (x): Buffer<Int32> { x }';
