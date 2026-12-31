@@ -6,6 +6,7 @@ import {
 	argumentNodes as argListFromCall,
 	composes,
 	dispatchArms,
+	dispatchArgType,
 	literalType,
 	mergeValueTypes,
 	numericOperation,
@@ -1402,19 +1403,24 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (fn.relocs) fn.relocTainted = true;
 	}
 
-	function matchingTags(union: Type, dt: Type): number[] {
+	function dispatchMember(source: Type, arm: Type): Type | undefined {
+		if (source.kind !== 'type') return;
+		const accepted = arm.kind === 'type' && arm.family === 'union' ? arm.members : [arm];
+		return accepted.find(target => memberKey(source) === memberKey(target)) ??
+			accepted.find(target => composes(source, target) ||
+				(source.family === 'literal' && typeof source.value === 'string' && isStringType(target)));
+	}
+
+	function matchingTags(union: Type, arm: Type): number[] {
 		if (union.kind !== 'type' || union.family !== 'union') return [];
-		const tags: number[] = [];
-		union.members.forEach(m => {
-			if (m.kind !== 'type') return;
-			if (
-				composes(m, dt) ||
-				(m.family === 'literal' && typeof m.value === 'string' && isStringType(dt)) ||
-				(dt.kind === 'type' && m.family === dt.family && m.name === dt.name)
-			)
-				tags.push(memberTag(m));
-		});
-		return tags;
+		const tags = new Set<number>();
+		for (const source of union.members) {
+			const target = dispatchMember(source, arm);
+			if (!target) continue;
+			tags.add(memberTag(source));
+			if (isStringType(target)) tags.add(memberTag(target));
+		}
+		return [...tags];
 	}
 
 	function bitcastVector(from: number, to: number, fn: FuncBuilder): boolean {
@@ -7011,8 +7017,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return driveStages(rest, armReturnOrVoid(abiReturnType(arm)), fn);
 	}
 
-	function stageDispatchType(stage: Node): ResolvedType | undefined {
-		return preparation.stageInputType(stage, environment);
+	function implicitDispatchType(stage: Node): ResolvedType | undefined {
+		const type = preparation.stageInputType(stage, environment);
+		return type?.family === 'union' ? undefined : type;
 	}
 
 	function isDispatchedInput(t: Type): boolean {
@@ -7105,7 +7112,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		// Dispatch group: when input is a union and consecutive stages are
 		// typed to discriminate union members.
 		const dispatchOnInput = isDispatchedInput(inputType);
-		const firstDispatchType = stageDispatchType(stage);
+		const firstDispatchType = implicitDispatchType(stage);
 		const useDispatch =
 			(dispatchOnInput && firstDispatchType) ||
 			(firstDispatchType?.family === 'literal');
@@ -7113,7 +7120,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			let n = 0;
 			while (n < stages.length) {
 				const s = stages[n];
-				if (!s || !stageDispatchType(s)) break;
+				if (!s || !implicitDispatchType(s)) break;
 				n++;
 			}
 			const dispatchStages = stages.slice(0, n);
@@ -7144,7 +7151,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type | undefined {
 		let valueType: Type | undefined;
 		for (const stage of dispatchStages) {
-			const dispatchType = stageDispatchType(stage);
+			const dispatchType = preparation.stageInputType(stage, environment);
 			if (!dispatchType) continue;
 			let result = inferStageReturn(stage, dispatchType);
 			for (const after of afterStages)
@@ -7169,11 +7176,23 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		arm: Type,
 		input: Type,
 		valueLocal: number,
+		tagLocal: number,
 		fn: FuncBuilder,
 	): void {
 		if (!hasRuntimeValue(arm)) return;
 		emitLoadLocal(valueLocal, fn);
-		if (isUnionType(input))
+		if (isUnionType(arm) && input.kind === 'type' && input.family === 'union') {
+			bitcast(unionPayloadWasm(input), unionPayloadWasm(arm), fn);
+			emitLoadLocal(tagLocal, fn);
+			for (const source of input.members) {
+				const target = dispatchMember(source, arm);
+				if (!target || memberKey(source) === memberKey(target)) continue;
+				emitTagConst(memberTag(target), memberKey(target), fn);
+				emitLoadLocal(tagLocal, fn);
+				emitTagConst(memberTag(source), memberKey(source), fn);
+				fn.body.push(OP_I32_NE, OP_SELECT);
+			}
+		} else if (isUnionType(input))
 			bitcast(unionPayloadWasm(input), gbcToWasm(arm), fn);
 	}
 
@@ -7280,7 +7299,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_IF);
 			fn.body.push(0x40);
 			fn.blockDepth++;
-			loadDispatchInput(armMember, inputType, valueLocal, fn);
+			loadDispatchInput(armMember, inputType, valueLocal, tagLocal, fn);
 			const emitted = driveFnStage(ds, armMember, afterStages, fn);
 			if (valueMode && valueReturn)
 				storeDispatchResult(
@@ -7330,20 +7349,27 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		tagLocal: number,
 		fn: FuncBuilder,
 	): ResolvedType | undefined {
-		const dispatchType = stageDispatchType(stage);
+		const dispatchType = preparation.stageInputType(stage, environment);
 		if (!dispatchType) return;
-		if (dispatchType.family === 'literal') {
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(valueLocal, fn.body);
-			fn.body.push(OP_I32_CONST);
-			if (typeof dispatchType.value === 'boolean')
-				sleb128(dispatchType.value ? 1 : 0, fn.body);
-			else if (typeof dispatchType.value === 'number')
-				sleb128(dispatchType.value | 0, fn.body);
-			else if (typeof dispatchType.value === 'string')
-				dataImm(dispatchType.value, fn);
-			else sleb128(0, fn.body);
-			fn.body.push(0x46); // i32.eq
+		if (dispatchType.family === 'literal' || (dispatchType.family === 'union' && !isUnionType(dispatchType))) {
+			const literals = dispatchType.family === 'union' ? dispatchType.members : [dispatchType];
+			literals.forEach((literal, index) => {
+				if (literal.kind !== 'type' || literal.family !== 'literal') return;
+				emitLoadLocal(valueLocal, fn);
+				if (isUnion) bitcast(unionPayloadWasm(inputType), I32, fn);
+				fn.body.push(OP_I32_CONST);
+				const value = literal.value;
+				if (typeof value === 'boolean') sleb128(value ? 1 : 0, fn.body);
+				else if (typeof value === 'number') sleb128(value | 0, fn.body);
+				else if (typeof value === 'string') dataImm(value, fn);
+				else sleb128(0, fn.body);
+				fn.body.push(OP_I32_EQ);
+				if (isUnion) {
+					emitTagAnyMatch([memberTag(literal), memberTag(dispatchArgType(literal))], tagLocal, fn);
+					fn.body.push(OP_I32_AND);
+				}
+				if (index) fn.body.push(OP_I32_OR);
+			});
 			return dispatchType;
 		}
 		if (!isUnion) {

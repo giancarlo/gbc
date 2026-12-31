@@ -227,7 +227,7 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 		let type = typeOf(parameter.symbol, environment);
 		if (type.kind !== 'type' && parameter.type?.kind === 'typeident') type = typeOf(parameter.type.symbol, environment);
 		if (type.kind !== 'type') return;
-		if (type.family === 'literal' || (type.family === 'data' && type.name !== '__data') ||
+		if (type.family === 'union' || type.family === 'literal' || (type.family === 'data' && type.name !== '__data') ||
 			type.family === 'int' || type.family === 'uint' || type.family === 'float' ||
 			type.family === 'bool' || type.family === 'string' || type.family === 'buffer' || type.family === 'vector') return type;
 	}

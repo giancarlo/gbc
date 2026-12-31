@@ -708,6 +708,55 @@ main { lib.value() >> out }`);
 		}
 	}
 
+	s.test('dispatches named subunions in streams and values across targets', a => {
+		checkTargets(a, `type Choice = Unsupported | OutOfMemory;
+make = (n: Int32): own Choice | Int32 { n == 1 ? Unsupported() : n == 2 ? OutOfMemory() : 3 };
+show = (n: Int32) { make(n) >> (e: own Choice) { 'E' >> out } | Int32 { 'N' >> out } };
+nested = (n: Int32) { make(n) >> (e: own Choice) { e >> Unsupported { 'U' >> out } | OutOfMemory { 'O' >> out } } | Int32 { 'N' >> out } };
+plain = (n: Int32) { make(n) >> Unsupported { 'U' >> out } | OutOfMemory { 'O' >> out } | Int32 { 'N' >> out } };
+group = (n: Int32): Int32 { (n >> make >> (e: own Choice) { 1 } | (i: Int32) { i }) };
+split = (n: Int32): Int32 { (n >> make >> (e: own Choice) { e >> Unsupported { 1 } | OutOfMemory { 2 } } | (i: Int32) { i }) };
+direct = (n: Int32): Int32 { (n >> make >> Unsupported { 1 } | OutOfMemory { 2 } | (i: Int32) { i }) };
+main {
+	Unsupported() >> (e: own Choice) { 'Y' >> out };
+	show(1); show(2); show(3);
+	nested(1); nested(2); nested(3);
+	plain(1); plain(2); plain(3);
+	group(1) >> out; group(2) >> out; group(3) >> out;
+	split(1) >> out; split(2) >> out; split(3) >> out;
+	direct(1) >> out; direct(2) >> out; direct(3) >> out
+}`, 'YEENUONUON113123123');
+	});
+
+	s.test('checks grouped string literals in tagged stream and value dispatch', a => {
+		checkTargets(a, `type Choice = 'on' | 'off';
+make = (n: Int32): 'on' | 'off' | 'other' | Int32 { n == 1 ? 'on' : n == 2 ? 'off' : n == 3 ? 'other' : 0 };
+show = (n: Int32) { make(n) >> (e: Choice) { 'E' >> out } | (o: 'other') { 'N' >> out } | Int32 { 'I' >> out } };
+read = (n: Int32): Int32 { (n >> make >> (e: Choice) { 1 } | (o: 'other') { 2 } | Int32 { 3 }) };
+main { show(1); show(2); show(3); show(4); read(1) >> out; read(3) >> out; read(4) >> out }`, 'EENI123');
+	});
+
+	s.test('excludes unrelated strings from literal subunions', a => {
+		checkTargets(a, `type Choice = 'on' | 'off';
+make = (n: Int32): 'on' | 'off' | 'other' { n == 1 ? 'on' : n == 2 ? 'off' : 'other' };
+show = (n: Int32) { make(n) >> (e: Choice) { 'E' >> out } | (o: 'other') { 'N' >> out } };
+main { show(1); show(2); show(3) }`, 'EEN');
+	});
+
+	s.test('redispatches composed errors through the accepted subunion member', a => {
+		checkTargets(a, `type Choice = Error | Int32;
+make = (n: Int32): own Unsupported | Int32 | Bool { n == 1 ? Unsupported() : n == 2 ? 3 : true };
+show = (n: Int32) { make(n) >> (e: own Choice) { e >> Error { 'E' >> out } | Int32 { 'I' >> out } } | Bool { 'B' >> out } };
+main { show(1); show(2); show(3) }`, 'EIB');
+	});
+
+	s.test('redispatches a literal widened to a String subunion member', a => {
+		checkTargets(a, `type Choice = String | Int32;
+make = (n: Int32): 'on' | Int32 | Bool { n == 1 ? 'on' : n == 2 ? 3 : true };
+show = (n: Int32) { make(n) >> (e: Choice) { e >> String { 'S' >> out } | Int32 { 'I' >> out } } | Bool { 'B' >> out } };
+main { show(1); show(2); show(3) }`, 'SIB');
+	});
+
 	s.test('done completes the loop stage while break stops the loop', a => {
 		const source = `f = () { loop >> (i:Int32) { i>=3 ? break; i >> out; i==1 ? done; 8 >> out }; 9 >> out }; main { f() }`;
 		checkTargets(a, source, '081289');

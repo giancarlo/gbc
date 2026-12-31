@@ -1951,9 +1951,48 @@ ${members.join('\n')}
 		}
 
 		function matchesVariant(type: CheckedAstType | undefined, variant: Variant): boolean {
+			if (type?.family === 'union' && Array.isArray(type.members))
+				return type.members.some((member: CheckedAstType) => matchesVariant(member, variant));
 			const expected = plainVariant(type);
 			return (expected !== undefined && variantKey(expected) === variantKey(variant)) ||
 				(type?.name === 'Error' && !!recordFields(variant.heap)['__trace']);
+		}
+
+		function dispatchInput(input: Value, variant: Variant, type: CheckedAstType | undefined): Value {
+			const target = type?.family === 'union' && abiShape(type);
+			if (!target || !target.variants) return decodeVariant(input, variant);
+			const operand = resizePayload(input.operand, irType(input.type), irType(target.type));
+			const exact = target.variants.some(member => variantKey(member) === variantKey(variant));
+			const accepted = !exact && target.variants.find(member => matchesVariant(member.heap, variant));
+			const tag = accepted ? String(variantTag(accepted, root)) : input.tag;
+			return { ...target, operand, tag, slots: input.slots };
+		}
+
+		function stringMatch(type: CheckedAstType | undefined, value: Value): string | undefined {
+			if (variantKey(value) !== 'string') return;
+			const members: readonly CheckedAstType[] = type?.family === 'union' && Array.isArray(type.members)
+				? type.members : type ? [type] : [];
+			let match: string | undefined;
+			for (const member of members) {
+				if (member.family === 'string') return;
+				if (member.family !== 'literal' || typeof member.value !== 'string') continue;
+				const expected = constantString(member.value);
+				const test = register(`icmp eq ptr ${value.operand}, ${expected.operand}`);
+				match = match ? register(`or i1 ${match}, ${test}`) : test;
+			}
+			return match;
+		}
+
+		function dispatchValue(arms: readonly Node[], input: Value, variant: Variant, node: Node): Value {
+			const [arm, ...rest] = arms;
+			if (arm?.kind !== 'fn') return unsupported(node);
+			const type = armType(arm);
+			const emit = () => stageBlock(arm, dispatchInput(input, variant, type)) ?? unsupported(arm);
+			if (rest.length && variantKey(variant) === 'string') {
+				const test = stringMatch(type, decodeVariant(input, variant));
+				if (test) return branch(test, emit, () => dispatchValue(rest, input, variant, node), node);
+			}
+			return emit();
 		}
 
 		function dispatch(node: Nodes['|'], input: Value): Value {
@@ -1961,10 +2000,9 @@ ${members.join('\n')}
 			if (!stages || !input.variants) return unsupported(node);
 			function choose(variants: readonly Variant[]): Value {
 				const [variant, ...rest] = variants;
-				if (!variant) return unsupported(node);
-				const arm = stages?.find(candidate => matchesVariant(armType(candidate), variant));
-				if (arm?.kind !== 'fn') return unsupported(node);
-				const run = () => stageBlock(arm, decodeVariant(input, variant)) ?? unsupported(arm);
+				if (!variant || !stages) return unsupported(node);
+				const arms = stages.filter(candidate => matchesVariant(armType(candidate), variant));
+				const run = () => dispatchValue(arms, input, variant, node);
 				return rest.length ? branch(register(`icmp eq i8 ${input.tag}, ${variantTag(variant, node)}`),
 					run, () => choose(rest), node) : run();
 			}
@@ -2039,23 +2077,15 @@ ${members.join('\n')}
 				const run = (carrier?: Value) => {
 					stageBlock(arm, carrier, value => { drive(rest, value, yieldValue); });
 				};
-				if (type?.family === 'literal') {
+				if (type?.family === 'literal' && typeof type.value !== 'string') {
 					const literal = type.value;
-					if (typeof literal === 'string') {
-						const match = (value: Value) => {
-							const expected = constantString(literal);
-							const test = register(`icmp eq ptr ${value.operand}, ${expected.operand}`);
-							branches(test, () => run(value), () => {});
-						};
-						if (input.tag === undefined) {
-							if (input.type === 'ptr') match(input);
-						} else tagArm(input, input.tag, type, value => { if (value) match(value); });
-					} else {
-						if (typeof literal !== 'number' && typeof literal !== 'boolean') return unsupported(arm);
-						if (input.type !== 'ptr') branches(literalTest(input, literal), () => run(input), () => {});
-					}
+					if (typeof literal !== 'number' && typeof literal !== 'boolean') return unsupported(arm);
+					if (input.type !== 'ptr') branches(literalTest(input, literal), () => run(input), () => {});
 				} else if (input.tag === undefined) {
-					if (matchesVariant(type, input)) run(input);
+					if (!matchesVariant(type, input)) continue;
+					const test = stringMatch(type, input);
+					if (test) branches(test, () => run(input), () => {});
+					else run(input);
 				} else tagArm(input, input.tag, type, run);
 			}
 		}
@@ -2064,7 +2094,12 @@ ${members.join('\n')}
 			for (const variant of input.variants ?? []) {
 				if (!matchesVariant(type, variant)) continue;
 				const test = register(`icmp eq i8 ${tag}, ${variantTag(variant, root)}`);
-				branches(test, () => run(decodeVariant(input, variant)), () => {});
+				branches(test, () => {
+					const emit = () => run(dispatchInput(input, variant, type));
+					const match = variantKey(variant) === 'string' && stringMatch(type, decodeVariant(input, variant));
+					if (match) branches(match, emit, () => {});
+					else emit();
+				}, () => {});
 			}
 		}
 
