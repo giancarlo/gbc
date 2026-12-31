@@ -2738,10 +2738,21 @@ main {
 				{ name: 'empty', source: 'main {}', output: '' },
 				{ name: 'limits', source: 'main { -2147483648 >> out; 0 >> out; 2147483647 >> out }', output: '-214748364802147483647' },
 			];
-			await Promise.all(fixtures.map(async fixture => {
+			const paths = fixtures.map(fixture => {
 				const path = join(directory, `${fixture.name}.gb`);
 				writeFileSync(path, fixture.source);
-				await execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, path]);
+				return path;
+			});
+			const batchSize = Math.ceil(paths.length / 4);
+			const builds = [];
+			for (let i = 0; i < paths.length; i += batchSize) {
+				const batch = paths.slice(i, i + batchSize);
+				builds.push(execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, ...batch]));
+			}
+			for (const result of await Promise.allSettled(builds))
+				if (result.status === 'rejected') a.assert(false, String(result.reason));
+
+			for (const fixture of fixtures) {
 				const native = await execute(join(directory, fixture.name));
 				a.equal(native.stdout, fixture.output);
 				const wasm = Program().compile(fixture.source);
@@ -2749,7 +2760,7 @@ main {
 				let expected = '';
 				runWasm(wasm.bytes, chunk => { expected += chunk; });
 				a.equal(native.stdout, expected);
-			}));
+			}
 			const heapPath = join(directory, 'heap-values.gb');
 			const nativeArgs = [executable, 'build', '--native', '--outdir', directory, heapPath];
 			await Promise.all([execute(process.execPath, nativeArgs), execute(process.execPath, nativeArgs)]);
