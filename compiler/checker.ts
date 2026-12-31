@@ -554,6 +554,7 @@ export function checker({
 	}
 
 	type CheckedCall = {
+		deferredOverload: boolean;
 		chosen: SymbolMap['function'];
 		argTypes: Type[];
 	};
@@ -616,6 +617,7 @@ export function checker({
 		node: NodeMap['call'],
 		resolve: typeof resolver,
 		resolveThreadArg?: typeof resolver,
+		threadArgCount = 0,
 	) {
 		const [callee, actual] = node.children;
 		const fn = resolveType(callee);
@@ -625,17 +627,21 @@ export function checker({
 		if (!chosen) return;
 		if (resolveThreadArg && rejectZeroArityArguments(chosen, actual)) return 'rejected' as const;
 		const ordinaryCall = !resolveThreadArg && !genericFunction(chosen);
-		if (ordinaryCall && (resolve === resolver || chosen.definition?.kind !== 'fn')) return;
+		if (ordinaryCall && (resolve === resolver || (!fn.overloads && chosen.definition?.kind !== 'fn'))) return;
 		let argTypes: Type[];
 		if (resolve !== resolver) {
 			const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(actual));
 			if (bound.errors.length) return;
 			argTypes = bound.arguments.map(arg => arg ? resolveArg(arg) : BT.Unknown);
-			if (!argTypes.some(isTypeParam)) checkCallArgs(chosen, argTypes, node, bound.arguments, true);
+			if (!argTypes.some(isTypeParam)) {
+				checkCallArgs(chosen, argTypes, node, bound.arguments, true);
+				if (fn.overloads)
+					checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount, true);
+			}
 			if (ordinaryCall) return;
 		} else argTypes = callArgumentTypes(chosen, actual, resolveArg);
 		specialize(chosen, argTypes);
-		return { chosen, argTypes };
+		return { chosen, argTypes, deferredOverload: !!fn.overloads && argTypes.some(isTypeParam) };
 	}
 
 	function checkSpecializedCalls(
@@ -749,10 +755,12 @@ export function checker({
 		for (const arg of bound.arguments.slice(threadArgCount))
 			if (arg) checkArgumentOperands(arg);
 		const argTypes = callArgumentTypes(chosen, args);
-		if (argTypes.some(isTypeParam)) return;
-		checkCallArgs(chosen, argTypes, node, bound.arguments);
-		checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount);
-		return { chosen, argTypes };
+		const deferred = argTypes.some(isTypeParam);
+		if (!deferred) checkCallArgs(chosen, argTypes, node, bound.arguments);
+		const deferredOverload = deferred && !!fn.overloads;
+		if (!deferredOverload)
+			checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount, deferred);
+		return { chosen, argTypes, deferredOverload };
 	}
 
 	const checkedThreads = new Set<NodeMap['->']>();
@@ -764,10 +772,43 @@ export function checker({
 		checkThreadStages(node);
 	}
 
+	function checkRetainedCarrier(fn: SymbolMap['function'], count: number, stage: Node): void {
+		if (fn.parameters?.slice(0, count).some(parameter => parameter.ownership === 'own'))
+			error('an `own` thread stage cannot retain a consumed carrier', stage);
+	}
+
+	function threadResultOwnership(
+		input: OwnershipMode | undefined,
+		output: OwnershipMode | undefined,
+		mayEmitVoid: boolean,
+	) {
+		return mayEmitVoid && input !== output ? 'borrow' : output;
+	}
+
+	function threadInputs(carrier: Node, specialized?: typeof resolver) {
+		const resolve = specialized ?? resolver;
+		let deferred = specialized === resolver;
+		function resolveCall(call: NodeMap['call']) {
+			const fn = semantic.resolveFunctionType(call.children[0]);
+			if (!fn) return;
+			const chosen = selectCallFunction(fn, call.children[1], resolve) ?? fn;
+			if (fn.overloads && callArgumentTypes(chosen, call.children[1], resolve).some(isTypeParam))
+				deferred = true;
+			return chosen;
+		}
+		const inputs = carrier.kind === ',' ? carrier.children : [carrier];
+		const modes = inputs.map(arg => expressionOwnership(arg, resolveCall));
+		return { modes, deferred };
+	}
+
 	function checkThreadStages(node: NodeMap['->'], resolve?: typeof resolver): void {
+		const resolveType = resolve ?? resolver;
 		let carrier: Node = node.children[0];
+		const input = threadInputs(carrier, resolve);
+		let modes = input.modes;
+		let deferredOwnership = input.deferred;
 		let carrierType: Type | undefined =
-			carrier.kind === ',' ? undefined : (resolve ?? resolver)(carrier);
+			carrier.kind === ',' ? undefined : resolveType(carrier);
 		for (let i = 1; i < node.children.length; i++) {
 			const stage = node.children[i];
 			if (!stage || stage.kind !== 'call') continue;
@@ -776,15 +817,26 @@ export function checker({
 			const threadArgCount =
 				spreadCarrier && carrier.kind === ',' ? carrier.children.length : 1;
 			const resolved = resolve
-				? specializeCall(call, resolve, arg => arg === carrier && carrierType ? carrierType : resolve(arg))
+				? specializeCall(call, resolve, arg => arg === carrier && carrierType ? carrierType : resolve(arg), threadArgCount)
 				: checkCall(call, threadArgCount);
 			if (resolved === 'rejected') return;
 			if (!resolved) continue;
+			deferredOwnership ||= resolved.deferredOverload;
+			if (!deferredOwnership)
+				checkThreadMutableArgs(resolved.chosen, carrier, modes);
 			const emission = specializedCallEmission(
 				resolved.chosen,
 				resolved.argTypes,
 			);
-			if (!emission) continue;
+			if (!emission) {
+				const output = resolveType(call);
+				if (isTypeParam(output)) {
+					carrierType = output;
+					modes = [resolved.chosen.returnOwnership];
+					carrier = call;
+				}
+				continue;
+			}
 			const classification = classifyEmission(emission);
 			if (classification.cardinality === 'many') {
 				error('`->` stage emits many values; use `>>` for a stream', stage);
@@ -795,12 +847,7 @@ export function checker({
 					error('`->` cannot retain a comma-separated argument pack', stage);
 					continue;
 				}
-				if (
-					(resolved.chosen.parameters ?? [])
-						.slice(0, threadArgCount)
-						.some(parameter => parameter.ownership === 'own')
-				)
-					error('an `own` thread stage cannot retain a consumed carrier', stage);
+				checkRetainedCarrier(resolved.chosen, threadArgCount, stage);
 				continue;
 			}
 			const output = emission.elements[0] ?? BT.Unknown;
@@ -808,6 +855,7 @@ export function checker({
 				classification.mayEmitVoid && carrierType
 					? fallbackResultType(output, carrierType)
 					: output;
+			modes = [threadResultOwnership(modes[0], resolved.chosen.returnOwnership, classification.mayEmitVoid)];
 			carrier = call;
 			if (!resolve) setNodeType(carrier, carrierType);
 		}
@@ -846,10 +894,18 @@ export function checker({
 		error(`cannot mutably borrow shared binding "${arg.symbol.name}"`, arg);
 	}
 
-	function checkThreadMutableArg(arg: Node | undefined, node: Node): void {
-		const mode = arg ? expressionOwnership(arg) : undefined;
-		if (mode !== 'own' && mode !== 'var')
-			error('a `var` thread stage requires a mutable carrier', arg ?? node);
+	function checkThreadMutableArgs(
+		fn: SymbolMap['function'],
+		carrier: Node,
+		modes: (OwnershipMode | undefined)[],
+	): void {
+		const inputs = carrier.kind === ',' ? carrier.children : [carrier];
+		inputs.forEach((arg, i) => {
+			if (fn.parameters?.[i]?.ownership !== 'var') return;
+			const access = modes[i];
+			if (access !== 'own' && access !== 'var')
+				error('a `var` thread stage requires a mutable carrier', arg);
+		});
 	}
 
 	function checkMutableCallArgs(
@@ -857,15 +913,12 @@ export function checker({
 		node: NodeMap['call'],
 		args: readonly (Node | undefined)[],
 		threadArgCount = 0,
+		deferOverlap = false,
 	): void {
 		const roots = new Map<Symbol, number>();
-		for (let i = 0; i < args.length; i++) {
+		for (let i = threadArgCount; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const arg = args[i];
-			if (i < threadArgCount) {
-				checkThreadMutableArg(arg, node);
-				continue;
-			}
 			const root = mutableArgRoot(arg, node);
 			if (!root) continue;
 			const previous = roots.get(root);
@@ -876,6 +929,7 @@ export function checker({
 				);
 			else roots.set(root, i);
 		}
+		if (deferOverlap) return;
 		for (const [symbol, mutableIndex] of roots)
 			for (let i = 0; i < args.length; i++) {
 				const arg = args[i];
@@ -1263,10 +1317,10 @@ export function checker({
 	// record itself moves. Records own their members, so a member may be an
 	// owned local, a fresh value, or a static literal — never a borrow, and
 	// never the same value twice.
-	function ownedHere(def: NodeMap['def']): boolean {
+	function ownedHere(def: NodeMap['def'], resolveCall = effectiveCallFunction): boolean {
 		const v = collapsedValue(def.value);
 		if (v.kind === 'ident') return false;
-		const mode = expressionOwnership(v);
+		const mode = expressionOwnership(v, resolveCall);
 		return mode !== 'borrow' && mode !== 'var' && requiresOwner(resolver(v));
 	}
 	type Move = {
@@ -2638,9 +2692,9 @@ export function checker({
 			return fnDefinition.value;
 	}
 
-	function threadOwnership(node: NodeMap['->']): OwnershipMode | undefined {
+	function threadOwnership(node: NodeMap['->'], resolveCall = effectiveCallFunction): OwnershipMode | undefined {
 		let carrier: Node = node.children[0];
-		let mode = expressionOwnership(carrier);
+		let mode = expressionOwnership(carrier, resolveCall);
 		for (let i = 1; i < node.children.length; i++) {
 			const stage = node.children[i];
 			if (!stage || stage.kind !== 'call') continue;
@@ -2649,35 +2703,34 @@ export function checker({
 			if (!emission) return mode;
 			const classification = classifyEmission(emission);
 			if (classification.cardinality === 'zero') continue;
-			const output = expressionOwnership(call);
-			mode =
-				classification.mayEmitVoid && output !== mode ? 'borrow' : output;
+			const output = expressionOwnership(call, resolveCall);
+			mode = threadResultOwnership(mode, output, classification.mayEmitVoid);
 			carrier = call;
 		}
 		return mode;
 	}
 
-	function bindingOwnership(symbol: Symbol): OwnershipMode | undefined {
+	function bindingOwnership(symbol: Symbol, resolveCall = effectiveCallFunction): OwnershipMode | undefined {
 		if (symbol.kind !== 'variable') return;
 		if (symbol.ownership) return symbol.ownership;
 		const definition = symbol.definition;
-		return definition?.kind === 'def' && ownedHere(definition) ? 'own' : 'borrow';
+		return definition?.kind === 'def' && ownedHere(definition, resolveCall) ? 'own' : 'borrow';
 	}
 
-	function fallbackOwnership(node: NodeMap['??']): OwnershipMode | undefined {
+	function fallbackOwnership(node: NodeMap['??'], resolveCall = effectiveCallFunction): OwnershipMode | undefined {
 		const [left, right] = node.children;
 		const result = classifyEmission(resolver(left));
-		if (result.cardinality === 'zero') return expressionOwnership(right);
-		const mode = expressionOwnership(left);
-		return result.mayEmitVoid && mode !== expressionOwnership(right) ? 'borrow' : mode;
+		if (result.cardinality === 'zero') return expressionOwnership(right, resolveCall);
+		const mode = expressionOwnership(left, resolveCall);
+		return result.mayEmitVoid && mode !== expressionOwnership(right, resolveCall) ? 'borrow' : mode;
 	}
 
-	function expressionOwnership(node: Node): OwnershipMode | undefined {
+	function expressionOwnership(node: Node, resolveCall = effectiveCallFunction): OwnershipMode | undefined {
 		if (node.kind === '.' || borrowedInputs.has(node)) return 'borrow';
-		if (node.kind === '??') return fallbackOwnership(node);
+		if (node.kind === '??') return fallbackOwnership(node, resolveCall);
 		if (node.kind === 'data') {
 			const value = collapsedValue(node);
-			return value === node ? 'own' : expressionOwnership(value);
+			return value === node ? 'own' : expressionOwnership(value, resolveCall);
 		}
 		if (node.kind === '>>') {
 			const last = node.children[node.children.length - 1];
@@ -2686,20 +2739,20 @@ export function checker({
 		if (node.kind === '?') {
 			const modes = node.children.slice(1)
 				.filter(branch => !branch || !isCopyType(resolver(branch)))
-				.map(branch => branch ? expressionOwnership(branch) : undefined);
+				.map(branch => branch ? expressionOwnership(branch, resolveCall) : undefined);
 			return modes.every(mode => mode === modes[0]) ? modes[0] : 'borrow';
 		}
 		if (node.kind === 'next')
 			return node.children?.[0]
-				? expressionOwnership(node.children[0])
+				? expressionOwnership(node.children[0], resolveCall)
 				: undefined;
-		if (node.kind === 'ident') return bindingOwnership(node.symbol);
+		if (node.kind === 'ident') return bindingOwnership(node.symbol, resolveCall);
 		if (node.kind === 'call') {
-			const callee = effectiveCallFunction(node);
+			const callee = resolveCall(node);
 			if (callee?.returnOwnership) return callee.returnOwnership;
 			if (node.children[0].kind === 'typeident') return 'own';
 		}
-		if (node.kind === '->') return threadOwnership(node);
+		if (node.kind === '->') return threadOwnership(node, resolveCall);
 		if (node.kind === 'string' || node.kind === 'interp')
 			return 'own';
 	}

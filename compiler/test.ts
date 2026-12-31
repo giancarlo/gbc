@@ -9196,6 +9196,79 @@ export target = (): Int32 { 0 }`,
 			out: ['7'],
 		});
 		compileError({
+			p: 'A shared generic parameter cannot be mutated through set.',
+			src: `clear = <T>(b: T) { set(b, 0, 1) };
+main { b = Buffer<Int32>(1); clear(b) }`,
+			expected: 'cannot mutably borrow shared binding "b"',
+		});
+		compileError({
+			p: 'A shared generic parameter cannot be passed to a user-defined mutable parameter.',
+			src: `write = (x: var Buffer<Int32>) { set(x, 0, 1) };
+clear = <T>(b: T) { write(b) };
+main { b = Buffer<Int32>(1); clear(b) }`,
+			expected: 'cannot mutably borrow shared binding "b"',
+		});
+		compileError({
+			p: 'A specialized mutable overload cannot borrow a shared generic argument.',
+			src: `write = (x: var Buffer<Int32>): Void { set(x, 0, 1) } | (x): Void { };
+clear = <T>(b: T) { write(b) };
+main { b = Buffer<Int32>(1); clear(b) }`,
+			expected: 'cannot mutably borrow shared binding "b"',
+		});
+		compileError({
+			p: 'A specialized mutable overload cannot borrow a shared generic thread carrier.',
+			src: `write = (x: var Buffer<Int32>): Void { set(x, 0, 1) } | (x): Void { };
+clear = <T>(b: T) { b -> write() -> length() >> out };
+main { b = Buffer<Int32>(1); clear(b) }`,
+			expected: 'a `var` thread stage requires a mutable carrier',
+		});
+		compileError({
+			p: 'A shared generic carrier cannot enter a mutable thread stage.',
+			src: `clear = <T>(b: T) { b -> set(0, 1) -> length() >> out };
+main { b = Buffer<Int32>(1); clear(b) }`,
+			expected: 'a `var` thread stage requires a mutable carrier',
+		});
+		compileError({
+			p: 'A shared generic result replaces mutable input access in a thread.',
+			src: `share = <U>(x: var U): U { x };
+clear = <T>(x: var T) { x -> share() -> set(0, 1) -> get(0) >> out };
+main { b = Buffer<Int32>(1); clear(b) }`,
+			expected: 'a `var` thread stage requires a mutable carrier',
+		});
+		testBlock({
+			p: 'An owned result replaces shared generic input access in a thread.',
+			src: `fresh = <U>(x: U): own Buffer<Int32> { Buffer<Int32>(length(x)) };
+clear = <T>(x: T) { x -> fresh() -> set(0, 1) -> get(0) >> out };
+#test { target() }
+export target = () { b = Buffer<Int32>(1); clear(b) }`,
+			out: ['1'],
+		});
+		for (const input of ['b -> pick()', 'pick(b)']) {
+			compileError({
+				p: `A shared result from ${input} cannot inherit the fallback arm’s owned access.`,
+				src: `pick = (x: Buffer<Int32>): Buffer<Int32> { x } | (x): own Buffer<Int32> { Buffer<Int32>(1) };
+clear = <T>(b: T) { ${input} -> set(0, 1) -> get(0) >> out };
+main { b = Buffer<Int32>(1); clear(b) }`,
+				expected: 'a `var` thread stage requires a mutable carrier',
+			});
+			testBlock({
+				p: `An owned result from ${input} can be mutated even if the fallback shares its input.`,
+				src: `pick = (x: Buffer<Int32>): own Buffer<Int32> { Buffer<Int32>(1) } | (x): Buffer<Int32> { x };
+clear = <T>(b: T) { ${input} -> set(0, 1) -> get(0) >> out };
+#test { target() }
+export target = () { b = Buffer<Int32>(1); clear(b) }`,
+				out: ['1'],
+				});
+		}
+		testBlock({
+			p: 'A mutable generic write is visible to a shared generic reader.',
+			src: `clear = <T>(b: var T) { set(b, 0, 1) };
+readFirst = <T>(b: T): Int32 { get(b, 0) };
+#test { target() }
+export target = () { b = Buffer<Int32>(1); clear(b); readFirst(b) >> out }`,
+			out: ['1'],
+		});
+		compileError({
 			p: 'A shared alias cannot be upgraded to mutable access.',
 			src: `main { owner = Buffer<Int32>(1); alias = owner; set(alias, 0, 7) }`,
 			expected: 'cannot mutably borrow shared binding',
