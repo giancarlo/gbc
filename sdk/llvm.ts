@@ -2723,6 +2723,8 @@ define internal void @gb.drop.handle(ptr %object) {
   ret void
 }`;
 
+const linuxPoll = { POLLIN: 1, POLLOUT: 4, POLLERR: 8, POLLHUP: 16, POLLNVAL: 32 };
+const pollRequestMask = linuxPoll.POLLIN | linuxPoll.POLLOUT;
 const pollEntryLayout = '{ { i64, i8 }, i32, i32 }';
 const nativePoll = `%gb.pollfd = type { i32, i16, i16 }
 %gb.pollentry = type ${pollEntryLayout}
@@ -2771,7 +2773,7 @@ validate:
   %closed = icmp eq i32 %fd, -1
   %events = getelementptr %gb.pollentry, ptr %data, i32 0, i32 1
   %mask = load i32, ptr %events
-  %bits = and i32 %mask, 5
+  %bits = and i32 %mask, ${pollRequestMask}
   %unknown = icmp ne i32 %bits, %mask
   %none = icmp eq i32 %mask, 0
   %bad = or i1 %unknown, %none
@@ -2819,9 +2821,9 @@ update:
   %revents = getelementptr %gb.pollfd, ptr %fds, i64 %j, i32 2
   %flags = load i16, ptr %revents
   %wide = zext i16 %flags to i32
-  %nval = and i32 %wide, 32
+  %nval = and i32 %wide, ${linuxPoll.POLLNVAL}
   %invalidFd = icmp ne i32 %nval, 0
-  %reported = select i1 %invalidFd, i32 8, i32 %wide
+  %reported = select i1 %invalidFd, i32 ${linuxPoll.POLLERR}, i32 %wide
   %payload = getelementptr %gb.heap, ptr %object, i32 1
   %target = getelementptr %gb.pollentry, ptr %payload, i32 0, i32 2
   store i32 %reported, ptr %target

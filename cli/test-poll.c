@@ -98,6 +98,17 @@ int __wrap_poll(struct pollfd *fds, nfds_t n, int timeout) {
 	}
 	if (timeout == 82) fail_alloc = 1;
 	if (timeout == 83) assert(n == 2);
+	if (timeout == 84 || timeout == 85) {
+		assert(n == 3);
+		assert(fds[0].events == POLLIN);
+		assert(fds[1].events == POLLOUT);
+		assert(fds[2].events == (POLLIN | POLLOUT));
+		if (timeout == 85) return 0;
+		fds[0].revents = POLLIN | POLLHUP;
+		fds[1].revents = POLLOUT | POLLERR;
+		fds[2].revents = POLLNVAL;
+		return 3;
+	}
 	assert(timeout >= 0 && timeout < 84);
 	return __real_poll(fds, n, timeout);
 }

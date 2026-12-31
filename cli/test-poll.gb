@@ -36,6 +36,14 @@ main {
 	get(b,2).handle >> NativeHandle { expect(readInto($,bytes,0,1) >> Int32 { $ == 1 } | Error { false }); done } | Pending { 'bad' >> out } | Listener { 'bad' >> out };
 	get(b,2).handle >> NativeHandle { expect(readInto($,bytes,0,1) >> EndOfFile { true } | Unsupported { false } | Closed { false } | InvalidRange { false } | Interrupted { false } | IoError { false } | WouldBlock { false } | Int32 { false }); done } | Pending { 'bad' >> out } | Listener { 'bad' >> out };
 	put(b,1,'drain',PollWrite);
+	expect(wait(b,84) == 3);
+	expect(get(b,0).ready == (PollRead | PollHangup));
+	expect(get(b,1).ready == (PollWrite | PollError));
+	expect(get(b,2).ready == PollError);
+	expect(wait(b,85) == 0);
+	expect(get(b,0).ready == 0);
+	expect(get(b,1).ready == 0);
+	expect(get(b,2).ready == 0);
 	expect(wait(b,0) == 2);
 	put(b,0,'invalid',0);
 	expect(wait(b,99) == -4);
