@@ -640,7 +640,7 @@ export function checker({
 			argTypes = bound.arguments.map(arg => arg ? resolveArg(arg) : BT.Unknown);
 			if (!argTypes.some(isTypeParam)) {
 				if (!intrinsic) checkCallArgs(chosen, argTypes, node, bound.arguments, true);
-				if (fn.overloads)
+				if (needsSpecializedBorrowCheck(fn, callee))
 					checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount, true, resolve);
 				else checkDeferredMutableArgs(chosen, node, bound.arguments, threadArgCount, resolve);
 			}
@@ -769,6 +769,7 @@ export function checker({
 		return { chosen, argTypes, deferredOverload };
 	}
 
+	const deferredCarriers = new Set<Node>();
 	const checkedThreads = new Set<NodeMap['->']>();
 
 	function checkThread(node: NodeMap['->']): void {
@@ -807,6 +808,16 @@ export function checker({
 		return { modes, deferred };
 	}
 
+	function needsSpecializedBorrowCheck(fn: SymbolMap['function'], callee: Node) {
+		return !!fn.overloads || deferredCarriers.has(callee);
+	}
+
+	function checkedThreadCall(stage: NodeMap['call'], carrier: Node, spread: boolean, resolve: typeof resolver | undefined, deferred: boolean) {
+		if (!resolve && deferred)
+			deferredCarriers.add(stage.children[0]);
+		return threadCall(stage, carrier, spread);
+	}
+
 	function checkThreadStages(node: NodeMap['->'], resolve?: typeof resolver): void {
 		const resolveType = resolve ?? resolver;
 		let carrier: Node = node.children[0];
@@ -819,7 +830,7 @@ export function checker({
 			const stage = node.children[i];
 			if (!stage || stage.kind !== 'call') continue;
 			const spreadCarrier = i === 1;
-			const call = threadCall(stage, carrier, spreadCarrier);
+			const call = checkedThreadCall(stage, carrier, spreadCarrier, resolve, deferredOwnership);
 			const threadArgCount =
 				spreadCarrier && carrier.kind === ',' ? carrier.children.length : 1;
 			const resolved = resolve
@@ -933,6 +944,20 @@ export function checker({
 		error(`cannot mutably borrow shared binding "${arg.symbol.name}"`, arg);
 	}
 
+	function mutableArgRoots(arg: Node | undefined, node: NodeMap['call'], threaded: boolean, resolve: typeof resolver): Symbol[] {
+		if (threaded && arg?.kind === 'call') {
+			if (resolve === resolver && deferredCarriers.has(node.children[0])) return [];
+			const fn = semantic.resolveFunctionType(arg.children[0]);
+			if (!fn) return [];
+			const target = selectCallFunction(fn, arg.children[1], resolve) ?? fn;
+			if (target.returnOwnership !== 'var') return [];
+			const origins = semantic.returnedArguments(target, arg.children[1], resolve) ?? [];
+			return [...new Set(origins.flatMap(origin => mutableArgRoots(origin, node, true, resolve)))];
+		}
+		const root = mutableArgRoot(arg, node, threaded, resolve);
+		return root ? [root] : [];
+	}
+
 	function checkThreadMutableArgs(
 		fn: SymbolMap['function'],
 		carrier: Node,
@@ -947,6 +972,8 @@ export function checker({
 		});
 	}
 
+	const pendingThreadBorrows: (() => void)[] = [];
+
 	function checkMutableCallArgs(
 		fn: SymbolMap['function'],
 		node: NodeMap['call'],
@@ -955,35 +982,54 @@ export function checker({
 		deferOverlap = false,
 		resolve = resolver,
 	): void {
+		if (threadArgCount && args.some((arg, i) =>
+			i < threadArgCount && fn.parameters?.[i]?.ownership === 'var' && arg?.kind === 'call')) {
+			pendingThreadBorrows.push(() => checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve));
+		} else checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve);
+	}
+
+	function checkMutableRoots(
+		fn: SymbolMap['function'],
+		node: NodeMap['call'],
+		args: readonly (Node | undefined)[],
+		threadArgCount: number,
+		deferOverlap: boolean,
+		resolve: typeof resolver,
+	): void {
 		const roots = new Map<Symbol, number>();
 		for (let i = 0; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const arg = args[i];
-			const root = mutableArgRoot(arg, node, i < threadArgCount, resolve);
-			if (!root) continue;
-			const previous = roots.get(root);
-			if (previous !== undefined)
-				error(
-					`mutable borrow of "${root.name ?? ''}" overlaps another argument`,
-					arg ?? node,
-				);
-			else roots.set(root, i);
-		}
-		if (deferOverlap) return;
-		for (const [symbol, mutableIndex] of roots)
-			for (let i = 0; i < args.length; i++) {
-				const arg = args[i];
-				if (
-					i !== mutableIndex &&
-					arg &&
-					!isCopyType(resolver(arg)) &&
-					(referencesSymbol(arg, symbol) || (arg.kind === 'ident' && borrowOrigins(arg).includes(symbol)))
-				)
+			for (const root of mutableArgRoots(arg, node, i < threadArgCount, resolve)) {
+				if (roots.has(root))
 					error(
-						`mutable borrow of "${symbol.name ?? ''}" overlaps argument ${i + 1}`,
-						arg,
+						`mutable borrow of "${root.name ?? ''}" overlaps another argument`,
+						arg ?? node,
 					);
+				else roots.set(root, i);
 			}
+		}
+		for (const [symbol, mutableIndex] of roots) {
+			const specializedCarrier = resolve !== resolver && mutableIndex < threadArgCount && args[mutableIndex]?.kind === 'call';
+			if (deferOverlap && !specializedCarrier) continue;
+			checkArgumentOverlap(args, symbol, mutableIndex, resolve);
+		}
+	}
+
+	function checkArgumentOverlap(args: readonly (Node | undefined)[], symbol: Symbol, mutableIndex: number, resolve: typeof resolver) {
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if (
+				i !== mutableIndex &&
+				arg &&
+				!isCopyType(resolve(arg)) &&
+				(referencesSymbol(arg, symbol) || (arg.kind === 'ident' && borrowOrigins(arg).includes(symbol)))
+			)
+				error(
+					`mutable borrow of "${symbol.name ?? ''}" overlaps argument ${i + 1}`,
+					arg,
+				);
+		}
 	}
 
 	function checkTypeArgConstraints(
@@ -3360,6 +3406,7 @@ export function checker({
 			if (!errors.length)
 				for (const site of callSites) checkSpecializedCalls(site, semantic);
 			inferBorrowReturns();
+			for (const checkBorrows of pendingThreadBorrows) checkBorrows();
 			for (const block of ownershipBlocks) checkMoves(block);
 			if (handles) checkHandleOwnership();
 		},

@@ -9373,14 +9373,68 @@ main { b = Buffer<String>(1); set(b, 0, 'value'); ${call} }`;
 			});
 			checkBorrowedCall(a, inspect("(1, b) -> size('safe') >> out", size), ['5']);
 		});
+		p('A var result carries the returned binding into subsequent mutable overlap checks.', a => {
+			const borrow = 'borrow = (b: var Buffer<String>): var Buffer<String> { b };';
+			const inspect = (stage: string, value: string, init = "Buffer<String>(1); set(b, 0, 'value')") => `${stage ? borrow : ''}
+inspect = (b: var Buffer<String>, value: String) { set(b, 0, 'new'); value >> out };
+main { b = ${init}; b -> ${stage}inspect(${value}) -> length() >> out }`;
+			for (const [stage, init] of [
+				[''], ['borrow() -> '], ['borrow() -> borrow() -> '],
+				['borrow() -> ', "Buffer<String>(1) -> set(0, 'value')"],
+			] as const) {
+				const result = Program().compile(inspect(stage, 'get(b, 0)', init));
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 2')), stage);
+			}
+			checkBorrowedCall(a, inspect('borrow() -> ', "'safe'"), ['safe', '1']);
+			checkBorrowedCall(a, `second = (a: var Buffer<String>, b: var Buffer<String>): var Buffer<String> { set(a, 0, 'first'); next b };
+inspect = (b: var Buffer<String>, value: String) { set(b, 0, 'new'); value >> out };
+main { a = Buffer<String>(1); b = Buffer<String>(1); a -> second(b) -> inspect(get(a, 0)) -> length() >> out }`, ['first', '1']);
+		});
+		p('Specialized mutable stages check only the returned binding of a preceding var stage.', a => {
+			const source = (other: string) => `second = (a: var Buffer<Int32>, b: var Buffer<Int32>): var Buffer<Int32> { set(a, 0, 1); next b };
+write = (x: var Buffer<Int32>, y: var Buffer<Int32>, tag: Int32) { set(x,0,tag); set(y,0,2) } | (x,y,tag) { };
+wrap = <T>(tag: T) { a = Buffer<Int32>(1); b = Buffer<Int32>(1); a -> second(b) -> write(${other}, tag) -> get(0) >> out };
+main { wrap(7) }`;
+			checkBorrowedCall(a, source('a'), ['7']);
+			a.compileError({ src: source('b'), expected: 'mutable borrow of "b" overlaps another argument' });
+		});
+		p('A specialized forwarding overload selects the mutable binding returned by its concrete arm.', a => {
+			const source = (other: string, fallback: string) => `second = (a: var Buffer<Int32>, b: var Buffer<Int32>, n: Int32): var Buffer<Int32> { set(a, 0, 1); next b } | <A,B>(a: var A, b: var B, n): var A { a };
+write = (x: var Buffer<Int32>, y: var Buffer<Int32>, tag: Int32) { set(x,0,tag); set(y,0,2) }${fallback};
+wrap = <T>(tag: T) { a = Buffer<Int32>(1); b = Buffer<Int32>(1); a -> second(b,tag) -> write(${other}, tag) -> get(0) >> out };
+main { wrap(7) }`;
+			for (const fallback of ['', ' | (x,y,tag) { }']) {
+				checkBorrowedCall(a, source('a', fallback), ['7']);
+				a.compileError({ src: source('b', fallback), expected: 'mutable borrow of "b" overlaps another argument' });
+			}
+		});
+		p('A packed mutable input uses the forwarding overload selected at specialization.', a => {
+			const source = (other: string) => `second = (a: var Buffer<Int32>, b: var Buffer<Int32>, n: Int32): var Buffer<Int32> { set(a, 0, 1); next b } | <A,B>(a: var A, b: var B, n): var A { a };
+write = (i: Int32, x: var Buffer<Int32>, y: var Buffer<Int32>, tag: Int32): Int32 { set(x,0,tag); set(y,0,i); next get(x,0) };
+wrap = <T>(tag: T) { a = Buffer<Int32>(1); b = Buffer<Int32>(1); (1, second(a,b,tag)) -> write(${other}, tag) >> out };
+main { wrap(7) }`;
+			checkBorrowedCall(a, source('a'), ['7']);
+			a.compileError({ src: source('b'), expected: 'mutable borrow of "b" overlaps another argument' });
+		});
+		compileError({
+			p: 'Deferring a packed forwarding overload preserves independent mutable argument checks.',
+			src: `second = (a: var Buffer<Int32>, b: var Buffer<Int32>, n: Int32): var Buffer<Int32> { set(a, 0, 1); next b } | <A,B>(a: var A, b: var B, n): var A { a };
+write = (i: Int32, x: var Buffer<Int32>, c: var Buffer<String>, v: String): Int32 { set(c,0,'new'); v >> out; set(x,0,i); next get(x,0) };
+wrap = <T>(tag: T) { a = Buffer<Int32>(1); b = Buffer<Int32>(1); c = Buffer<String>(1); set(c,0,'old'); (1, second(a,b,tag)) -> write(c,get(c,0)) >> out };
+main { wrap(7) }`,
+			expected: 'mutable borrow of "c" overlaps argument 4',
+		});
 		p('Copy arguments read the pre-mutation value in ordinary and threaded calls.', a => {
 			for (const call of [
 				'write(b, get(b, 0)); get(b, 0)',
 				'b -> write(get(b, 0)) -> get(0)',
+				'b -> borrow() -> write(get(b, 0)) -> get(0)',
 				'alias = get(b, 0); write(b, alias); get(b, 0)',
 				'alias = get(b, 0); b -> write(alias) -> get(0)',
 			])
-				checkBorrowedCall(a, `write = (b: var Buffer<Int32>, value: Int32) { set(b, 0, 9); value >> out };
+				checkBorrowedCall(a, `${call.includes('borrow') ? 'borrow = (b: var Buffer<Int32>): var Buffer<Int32> { b };' : ''}
+write = (b: var Buffer<Int32>, value: Int32) { set(b, 0, 9); value >> out };
 main { b = Buffer<Int32>(1); set(b, 0, 3); ${call} >> out }`, ['3', '9']);
 		});
 		p('Mutable thread inputs must be distinct from other mutable arguments.', a => {
