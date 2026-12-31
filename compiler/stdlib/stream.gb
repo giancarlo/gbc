@@ -1,0 +1,14 @@
+type StreamResult = NativeHandle | Closed | WouldBlock | Interrupted | IoError | OutOfMemory | Unsupported;
+type CellError = Unsupported | OutOfMemory;
+type StreamHostResult = NativeHandle | CellError | Int32;
+
+streamFailure = (e: own CellError): own StreamResult { e };
+
+stream = (result: own StreamHostResult): own StreamResult {
+	result >> (h: own NativeHandle): own NativeHandle { h }
+		| (e: own Unsupported): own StreamResult { streamFailure(e) }
+		| (e: own OutOfMemory): own StreamResult { streamFailure(e) }
+		| (n: Int32): own StreamResult {
+			n == -2 ? Closed() : n == -5 ? WouldBlock() : n == -6 ? Interrupted() : IoError()
+		}
+};

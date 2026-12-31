@@ -911,6 +911,26 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('Socket accept and TCP completion share stream failure mappings', (a: TestApi) => {
+		const stream = readFileSync(new URL('../../compiler/stdlib/stream.gb', import.meta.url), 'utf8');
+		const result = Program().compile(`${stream}
+			check = (value: own StreamHostResult) {
+				stream(value) >> NativeHandle { 'handle' >> out } | Closed { 'closed' >> out }
+					| WouldBlock { 'wait' >> out } | Interrupted { 'retry' >> out }
+					| IoError { 'io' >> out } | Unsupported { 'unsupported' >> out }
+					| OutOfMemory { 'oom' >> out }
+			};
+			main {
+				check(-2); check(-5); check(-6); check(-1); check(42);
+				check(Unsupported()); check(OutOfMemory())
+			}`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		runWasm(result.bytes, text => output.push(text));
+		a.equalValues(output, ['closed', 'wait', 'retry', 'io', 'io', 'unsupported', 'oom']);
+	});
+
 	s.test('Socket disabled targets evaluate arguments and resume after Unsupported', (a: TestApi) => {
 		const source = `arg = (n: Int32): Int32 { n >> out; next n };
 			export path = (): String { 'P' >> out; next 'disabled.socket' };

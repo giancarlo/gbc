@@ -5645,6 +5645,9 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		reject("main { 1 >> @tcp.localPortHost >> out }", 'Property "localPortHost" does not exist');
 		reject("main { @unix.unixBindHost('x') >> out }", 'unixBindHost');
 		reject("main { @unix.unixConnectHost('x') >> out }", 'unixConnectHost');
+		for (const module of ['socket', 'tcp'])
+			for (const name of ['stream', 'streamFailure'])
+				reject(`main { @${module}.${name}(1) >> out }`, `Property "${name}" does not exist`);
 		reject("main { @socket.acceptHost(1) >> out }", 'acceptHost');
 		reject("main { @tcp.accept(1) >> out }", 'accept');
 		reject(`main {

@@ -1,11 +1,8 @@
 type ListenResult = Listener | InvalidRange | IoError | OutOfMemory | Unsupported;
 type ConnectResult = Pending | InvalidRange | IoError | OutOfMemory | Unsupported;
-type StreamResult = NativeHandle | Closed | WouldBlock | Interrupted | IoError | OutOfMemory | Unsupported;
 
-type CellError = Unsupported | OutOfMemory;
 type ListenerHostResult = Listener | CellError | Int32;
 type PendingHostResult = Pending | CellError | Int32;
-type StreamHostResult = NativeHandle | CellError | Int32;
 
 external bindHost: (address: String, port: Int32): own ListenerHostResult;
 external listenHost: (h: Listener, backlog: Int32): Int32;
@@ -17,7 +14,6 @@ external finishHost: (pending: Pending): Int32;
 external connectedHost: (pending: Pending): own StreamHostResult;
 
 connectFailure = (e: own CellError): own ConnectResult { e };
-streamFailure = (e: own CellError): own StreamResult { e };
 listenFailure = (e: own CellError): own ListenResult { e };
 
 export listen = (address: String, port: Int32, backlog: Int32): own ListenResult {
@@ -32,15 +28,6 @@ export localPort = (listener: Listener): own Int32 | Unsupported | Closed | IoEr
 	localPortHost(listener) >> (n: Int32) {
 		n >= 0 ? n : n == -1 ? Unsupported() : n == -2 ? Closed() : IoError()
 	}
-};
-
-stream = (result: own StreamHostResult): own StreamResult {
-	result >> (h: own NativeHandle): own NativeHandle { h }
-		| (e: own Unsupported): own StreamResult { streamFailure(e) }
-		| (e: own OutOfMemory): own StreamResult { streamFailure(e) }
-		| (n: Int32): own StreamResult {
-			n == -2 ? Closed() : n == -5 ? WouldBlock() : n == -6 ? Interrupted() : IoError()
-		}
 };
 
 export connect = (address: String, port: Int32): own ConnectResult {

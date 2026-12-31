@@ -20,12 +20,18 @@ function buildStdlib() {
 	return (stdlibPromise ??= (async () => {
 		const { buildStdlibBundle } = await import('../dist/compiler/program.js');
 		const root = new URL('./stdlib/', import.meta.url);
+		const tcp = new URL('tcp.gb', root).pathname;
+		const socket = new URL('socket.gb', root).pathname;
+		const stream = readFileSync(new URL('stream.gb', root), 'utf8');
 		return Buffer.from(
 			buildStdlibBundle(
 				new URL('index.gb', root).pathname,
 				new URL('test.gb', root).pathname,
 				{
-					readFile: path => readFileSync(path, 'utf8'),
+					readFile: path => {
+						const source = readFileSync(path, 'utf8');
+						return path === tcp || path === socket ? stream + source : source;
+					},
 					readBytes: path => new Uint8Array(readFileSync(path)),
 				},
 				[
@@ -33,8 +39,8 @@ function buildStdlib() {
 					new URL('matrix.gb', root).pathname,
 					new URL('time.gb', root).pathname,
 					new URL('fs.gb', root).pathname,
-					new URL('tcp.gb', root).pathname,
-					new URL('socket.gb', root).pathname,
+					tcp,
+					socket,
 					new URL('unix.gb', root).pathname,
 				],
 			),

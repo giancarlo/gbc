@@ -1,14 +1,5 @@
-type StreamResult = NativeHandle | Closed | WouldBlock | Interrupted | IoError | OutOfMemory | Unsupported;
-type CellError = Unsupported | OutOfMemory;
-type StreamHostResult = NativeHandle | CellError | Int32;
 external acceptHost: (listener: Listener): own StreamHostResult;
-streamFailure = (e: own CellError): own StreamResult { e };
 
 export accept = (listener: Listener): own StreamResult {
-	acceptHost(listener) >> (h: own NativeHandle): own NativeHandle { h }
-		| (e: own Unsupported): own StreamResult { streamFailure(e) }
-		| (e: own OutOfMemory): own StreamResult { streamFailure(e) }
-		| (n: Int32): own StreamResult {
-			n == -2 ? Closed() : n == -5 ? WouldBlock() : n == -6 ? Interrupted() : IoError()
-		}
+	stream(acceptHost(listener))
 };
