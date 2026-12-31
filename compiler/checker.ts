@@ -978,7 +978,7 @@ export function checker({
 		});
 	}
 
-	const pendingThreadBorrows: (() => void)[] = [];
+	const pendingMutableBorrows: (() => void)[] = [];
 
 	function checkMutableCallArgs(
 		fn: SymbolMap['function'],
@@ -988,9 +988,8 @@ export function checker({
 		deferOverlap = false,
 		resolve = resolver,
 	): void {
-		if (threadArgCount && args.some((arg, i) =>
-			i < threadArgCount && fn.parameters?.[i]?.ownership === 'var' && arg?.kind === 'call')) {
-			pendingThreadBorrows.push(() => checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve));
+		if (fn.parameters?.some(param => param.ownership === 'var') && args.some(arg => arg?.kind === 'call')) {
+			pendingMutableBorrows.push(() => checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve));
 		} else checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve);
 	}
 
@@ -1029,7 +1028,7 @@ export function checker({
 				i !== mutableIndex &&
 				arg &&
 				!isCopyType(resolve(arg)) &&
-				(referencesSymbol(arg, symbol) || (arg.kind === 'ident' && borrowOrigins(arg).includes(symbol)))
+				(referencesSymbol(arg, symbol) || ((arg.kind === 'ident' || arg.kind === 'call') && borrowOrigins(arg).includes(symbol)))
 			)
 				error(
 					`mutable borrow of "${symbol.name ?? ''}" overlaps argument ${i + 1}`,
@@ -3412,7 +3411,7 @@ export function checker({
 			if (!errors.length)
 				for (const site of callSites) checkSpecializedCalls(site, semantic);
 			inferBorrowReturns();
-			for (const checkBorrows of pendingThreadBorrows) checkBorrows();
+			for (const checkBorrows of pendingMutableBorrows) checkBorrows();
 			for (const block of ownershipBlocks) checkMoves(block);
 			if (handles) checkHandleOwnership();
 		},
