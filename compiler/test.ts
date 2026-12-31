@@ -9358,7 +9358,7 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 			const replace = "inspect = (b: var Buffer<String>, value: String) { set(b, 0, 'new'); value >> out }";
 			const id = 'id = (s: String): String { s };';
 			const forward = `${id} ${replace}`;
-			const allocate = `${id} inspect = (b: var Buffer<String>, value: String) {
+			const allocate = `inspect = (b: var Buffer<String>, value: String) {
 	set(b, 0, 'new'); t = 'changed!\${2}'; value >> out; t >> out
 }`;
 			for (const [call, expected, stage] of [
@@ -9366,14 +9366,28 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 				['b -> inspect(alias) -> length() >> out', ['original1', '1'], replace],
 				['inspect(b, id(alias))', ['original1'], forward],
 				['b -> inspect(id(alias)) -> length() >> out', ['original1', '1'], forward],
-				['inspect(b, alias -> id())', ['original1', 'changed!2'], allocate],
-				['b -> inspect(alias -> id()) -> length() >> out', ['original1', 'changed!2', '1'], allocate],
+				['inspect(b, alias -> id())', ['original1', 'changed!2'], `${id} ${allocate}`],
+				['b -> inspect(alias -> id()) -> length() >> out', ['original1', 'changed!2', '1'], `${id} ${allocate}`],
 			] as const) {
 				const result = Program().compile(inspect(`alias = get(b, 0); ${call}`, stage));
 				a.equal(result.bytes, undefined);
 				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 2')), call);
 				checkBorrowedCall(a, inspect(`other = Buffer<String>(1); set(other, 0, 'original\${1}'); alias = get(other, 0); ${call}`, stage),
 					[...expected]);
+			}
+			for (const threaded of [false, true]) {
+				const call = (value: string) => threaded
+					? `b -> inspect(${value}) -> length() >> out`
+					: `inspect(b, ${value})`;
+				const flag = 'flag = length(b) > 0;';
+				const selected = call("flag ? alias : 'safe'");
+				for (const invocation of [selected, call("flag ? 'safe' : alias")]) {
+					const result = Program().compile(inspect(`${flag} alias = get(b, 0); ${invocation}`, allocate));
+					a.equal(result.bytes, undefined);
+					a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 2')), invocation);
+				}
+				checkBorrowedCall(a, inspect(`${flag} other = Buffer<String>(1); set(other, 0, 'original\${1}'); alias = get(other, 0); ${selected}`, allocate),
+					threaded ? ['original1', 'changed!2', '1'] : ['original1', 'changed!2']);
 			}
 			const first = `first = (x: String, y: String): String { y >> out; next x }; ${replace}`;
 			checkBorrowedCall(a, inspect("alias = get(b, 0); inspect(b, first('safe', alias))", first), ['original1', 'safe']);

@@ -989,7 +989,7 @@ export function checker({
 		deferOverlap = false,
 		resolve = resolver,
 	): void {
-		if (fn.parameters?.some(param => param.ownership === 'var') && args.some(arg => arg && isCallSite(arg))) {
+		if (fn.parameters?.some(param => param.ownership === 'var') && args.some(arg => arg && (arg.kind === '?' || isCallSite(arg)))) {
 			pendingMutableBorrows.push(() => checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve));
 		} else checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve);
 	}
@@ -1022,14 +1022,20 @@ export function checker({
 		}
 	}
 
+	function isCopyArgument(arg: Node, resolve: typeof resolver): boolean {
+		if (arg.kind === '?')
+			return arg.children.slice(1).every(branch => !branch || isCopyArgument(branch, resolve));
+		return isCopyType(resolve(arg));
+	}
+
 	function checkArgumentOverlap(args: readonly (Node | undefined)[], symbol: Symbol, mutableIndex: number, resolve: typeof resolver) {
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
 			if (
 				i !== mutableIndex &&
 				arg &&
-				!isCopyType(resolve(arg)) &&
-				(referencesSymbol(arg, symbol) || ((arg.kind === 'ident' || isCallSite(arg)) && borrowOrigins(arg).includes(symbol)))
+				!isCopyArgument(arg, resolve) &&
+				(referencesSymbol(arg, symbol) || ((arg.kind === 'ident' || arg.kind === '?' || isCallSite(arg)) && borrowOrigins(arg).includes(symbol)))
 			)
 				error(
 					`mutable borrow of "${symbol.name ?? ''}" overlaps argument ${i + 1}`,
