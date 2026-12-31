@@ -12,7 +12,7 @@
 	"dependencies": {},
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/giancarlo/gbc",
+		"url": "git+https://github.com/giancarlo/gbc",
 		"directory": "cmd"
 	},
 	"type": "module",
