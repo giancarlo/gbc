@@ -689,8 +689,32 @@ main { lib.value() >> out }`);
 	if (hasLinker)
 		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
 
-	s.test('forwards inferred generic array streams across targets', a => {
+	function checkTargets(a: TestApi, source: string, expected: string) {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-values-'));
+		try {
+			const file = join(directory, 'values.gb');
+			writeFileSync(file, source);
+			for (const target of ['', '--native', '--llvm-wasm']) {
+				if (target === '--llvm-wasm' && !hasLinker) continue;
+				const flags = target ? [target] : [];
+				execFileSync(process.execPath, [executable, 'build', ...flags, '--outdir', directory, file]);
+				const output = target === '--native'
+					? execFileSync(join(directory, 'values'), { encoding: 'utf8' })
+					: execFileSync(process.execPath, [executable, 'run', join(directory, 'values.wasm')], { encoding: 'utf8' });
+				a.equal(output, expected, target || 'direct Wasm');
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	}
+
+	s.test('done completes the loop stage while break stops the loop', a => {
+		const source = `f = () { loop >> (i:Int32) { i>=3 ? break; i >> out; i==1 ? done; 8 >> out }; 9 >> out }; main { f() }`;
+		checkTargets(a, source, '081289');
+		checkTargets(a, source.replace('done', 'break'), '0819');
+	});
+
+	s.test('forwards inferred generic array streams across targets', a => {
 		const source = `items = <T>(a: Buffer<T>) {
 	loop >> (i: Int32) { i >= length(a) ? break : get(a, i) }
 };
@@ -722,21 +746,7 @@ main {
 }`;
 		const expected = ['hello', 'helloworld', 'hello!', 'helloworld', 'hellohelloworld', 'worldhelloworld',
 			'helloworld', 'helloworld', 'hello!', '7'].join('');
-		try {
-			const file = join(directory, 'values.gb');
-			writeFileSync(file, source);
-			for (const target of ['', '--native', '--llvm-wasm']) {
-				if (target === '--llvm-wasm' && !hasLinker) continue;
-				const flags = target ? [target] : [];
-				execFileSync(process.execPath, [executable, 'build', ...flags, '--outdir', directory, file]);
-				const output = target === '--native'
-					? execFileSync(join(directory, 'values'), { encoding: 'utf8' })
-					: execFileSync(process.execPath, [executable, 'run', join(directory, 'values.wasm')], { encoding: 'utf8' });
-				a.equal(output, expected, target || 'direct Wasm');
-			}
-		} finally {
-			rmSync(directory, { recursive: true, force: true });
-		}
+		checkTargets(a, source, expected);
 	});
 
 	s.test('resource helpers yield to program names without shadowing test assertions', (a: TestApi) => {

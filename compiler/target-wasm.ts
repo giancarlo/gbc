@@ -780,7 +780,10 @@ interface FuncBuilder extends ModuleType {
 	/** Type of `$` in the current pipe-stage scope. */
 	dollarType?: Type;
 	/** Block depth that `done` should branch to (inside inline-emit). */
-	doneDepth?: number;
+	completion?: {
+		depth: number;
+		priorOwners?: Set<NonNullable<FuncBuilder['owned']>[number]>;
+	};
 	/**
 	 * When set, a pipe whose stages run out leaves its value on the stack for an
 	 * enclosing expression (e.g. a ternary branch) instead of emitting it into
@@ -1859,9 +1862,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	function emitOwnedFrees(fn: FuncBuilder, from = 0) {
+	function emitOwnedFrees(fn: FuncBuilder, from = 0, retained?: Set<DispatchAliases[number]>) {
 		if (!fn.owned) return;
 		for (const o of fn.owned.slice(from)) {
+			if (retained?.has(o)) continue;
 			if (o.transferred !== undefined) {
 				emitLoadLocal(o.transferred, fn);
 				fn.body.push(OP_I32_EQZ, OP_IF, 0x40);
@@ -2482,9 +2486,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				return BaseTypes.Void;
 			}
 			case 'done': {
-				if (fn.doneDepth !== undefined) {
+				if (fn.completion) {
+					if (fn.completion.priorOwners) emitOwnedFrees(fn, 0, fn.completion.priorOwners);
 					fn.body.push(OP_BR);
-					uleb128(fn.blockDepth - fn.doneDepth, fn.body);
+					uleb128(fn.blockDepth - fn.completion.depth, fn.body);
 				} else {
 					// Frees for owned locals registered so far; later defs'
 					// locals are still zero, and __free(0) no-ops (static
@@ -6198,10 +6203,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_BLOCK);
 			fn.body.push(0x40);
 			fn.blockDepth++;
-			const doneDepth = fn.blockDepth;
 			const savedFusion = fn.fusion;
-			const savedDoneDepth = fn.doneDepth;
-			fn.doneDepth = doneDepth;
+			const savedCompletion = fn.completion;
+			fn.completion = { depth: fn.blockDepth };
 			fn.fusion = makeFusion(stages, savedFusion, fn);
 			const inlineName = recordInlineOrigin(fnNode);
 			try {
@@ -6212,7 +6216,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			} finally {
 				inliningStages.delete(fnNode.symbol);
 				fn.fusion = savedFusion;
-				fn.doneDepth = savedDoneDepth;
+				fn.completion = savedCompletion;
 				fn.dollarLocal = savedDollarLocal;
 				fn.dollarTagLocal = savedDollarTagLocal;
 				fn.dollarType = savedDollarType;
@@ -6620,6 +6624,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		});
 	}
 
+	function hasStageDone(node: Node | undefined): boolean {
+		if (!node || node.kind === 'fn') return false;
+		return node.kind === 'done' || childNodes(node).some(hasStageDone);
+	}
+
+	function beginStageCompletion(stage: NodeMap['fn'], fn: FuncBuilder) {
+		if (fn.pipeValue || !stage.statements?.some(hasStageDone)) return;
+		fn.body.push(OP_BLOCK, 0x40);
+		const priorOwners = new Set(fn.owned);
+		fn.completion = { depth: ++fn.blockDepth, priorOwners };
+		return priorOwners;
+	}
+
 	function driveFnStage(
 		stage: NodeMap['fn'],
 		inputType: Type,
@@ -6643,6 +6660,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 			const savedFusion = fn.fusion;
 			const valueMode = !!fn.pipeValue;
+			const savedCompletion = fn.completion;
+			const priorOwners = beginStageCompletion(stage, fn);
 			fn.fusion = valueMode ? undefined : makeFusion(rest, savedFusion, fn);
 			let result: Type = BaseTypes.Void;
 			try {
@@ -6653,6 +6672,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					else emitOne(stmt, fn);
 				}
 			} finally {
+				if (priorOwners) {
+					emitOwnedFrees(fn, 0, priorOwners);
+					fn.owned = fn.owned?.filter(owner => priorOwners.has(owner));
+					fn.body.push(OP_END);
+					fn.blockDepth--;
+					fn.completion = savedCompletion;
+				}
 				fn.fusion = savedFusion;
 				fn.dollarLocal = savedDollarLocal;
 				fn.dollarTagLocal = savedDollarTagLocal;

@@ -1738,6 +1738,51 @@ main { i = 42; check('v\${i}', i) }`);
 		a.equalValues(output, ['0', '0', 'x42', 'v42']);
 	});
 
+	s.test('done frees live owners but skips later allocations and transfers', (a: TestApi) => {
+		const source = `consume = (b: own Buffer<Int32>): Void { length(b) >> out };
+main {
+	loop >> (i: Int32) {
+		i >= 1000 ? break;
+		b = Buffer<Int32>(256); i != 0 ? done; consume(b)
+	};
+	loop >> (i: Int32) {
+		i >= 2 ? break; i == 1 ? done;
+		b = Buffer<Int32>(4); length(b) >> out
+	};
+	x = Buffer<Int32>(4); y = Buffer<Int32>(4);
+	set(x, 0, 4); set(y, 0, 5); get(x, 0) >> out; get(y, 0) >> out
+}`;
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compile(source);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			let output = '';
+			const runtime = runWasm(result.bytes, text => { output += text; });
+			a.equal(runtime.exitCode, 0);
+			a.equal(output, '256445');
+			a.ok(runtime.pages <= 4);
+		}
+	});
+
+	s.test('nested stages restore the outer done target', (a: TestApi) => {
+		const source = `f = () {
+	loop >> (i: Int32) {
+		i >= 3 ? break;
+		i >> { $ == 1 ? done; 4 >> out };
+		i >> out; i == 1 ? done; 8 >> out
+	};
+	9 >> out
+}; main { f() }`;
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compile(source);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			let output = '';
+			runWasm(result.bytes, text => { output += text; });
+			a.equal(output, '40814289');
+		}
+	});
+
 	s.test('nested borrowed-call temporaries are released after consumption', (a: TestApi) => {
 		const source = `pick = (a: String, b: String, k: Int32): String { k > 0 ? a : b };
 step = (n: Int32): Int32 { length(pick('left\${n}', 'right\${n}', 0)) };
