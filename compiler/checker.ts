@@ -613,6 +613,10 @@ export function checker({
 		return genericFunction(fn) || (fn?.kind === 'function' && fn.overloads?.some(genericFunction));
 	}
 
+	function skipOrdinaryCall(fn: SymbolMap['function'], intrinsic: boolean, resolve: typeof resolver) {
+		return resolve === resolver || (intrinsic && !fn.parameters?.some(parameter => parameter.ownership === 'var'));
+	}
+
 	function specializeCall(
 		node: NodeMap['call'],
 		resolve: typeof resolver,
@@ -627,16 +631,18 @@ export function checker({
 		if (!chosen) return;
 		if (resolveThreadArg && rejectZeroArityArguments(chosen, actual)) return 'rejected' as const;
 		const ordinaryCall = !resolveThreadArg && !genericFunction(chosen);
-		if (ordinaryCall && (resolve === resolver || (!fn.overloads && chosen.definition?.kind !== 'fn'))) return;
+		const intrinsic = ordinaryCall && !fn.overloads && chosen.definition?.kind !== 'fn';
+		if (ordinaryCall && skipOrdinaryCall(chosen, intrinsic, resolve)) return;
 		let argTypes: Type[];
 		if (resolve !== resolver) {
 			const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(actual));
 			if (bound.errors.length) return;
 			argTypes = bound.arguments.map(arg => arg ? resolveArg(arg) : BT.Unknown);
 			if (!argTypes.some(isTypeParam)) {
-				checkCallArgs(chosen, argTypes, node, bound.arguments, true);
+				if (!intrinsic) checkCallArgs(chosen, argTypes, node, bound.arguments, true);
 				if (fn.overloads)
-					checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount, true);
+					checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount, true, resolve);
+				else checkDeferredMutableArgs(chosen, node, bound.arguments, threadArgCount, resolve);
 			}
 			if (ordinaryCall) return;
 		} else argTypes = callArgumentTypes(chosen, actual, resolveArg);
@@ -875,15 +881,39 @@ export function checker({
 			: symbol;
 	}
 
-	function mutableSymbol(symbol: SymbolMap['variable']): boolean {
-		return (
-			symbol.ownership === 'var' ||
-			symbol.ownership === 'own' ||
-			(symbol.definition?.kind === 'def' && ownedHere(symbol.definition))
-		);
+	function checkDeferredMutableArgs(
+		fn: SymbolMap['function'],
+		node: NodeMap['call'],
+		args: readonly (Node | undefined)[],
+		threadArgCount: number,
+		resolve: typeof resolver,
+	) {
+		for (let i = threadArgCount; i < args.length; i++) {
+			if (fn.parameters?.[i]?.ownership !== 'var') continue;
+			const initializer = deferredInitializer(args[i]);
+			if (initializer) mutableArgRoot(args[i], node, false, resolve, initializer);
+		}
 	}
 
-	function mutableArgRoot(arg: Node | undefined, node: Node, threaded: boolean): Symbol | undefined {
+	function deferredInitializer(arg: Node | undefined) {
+		if (arg?.kind !== 'ident' || arg.symbol.definition?.kind !== 'def') return;
+		const value = collapsedValue(arg.symbol.definition.value);
+		if (value.kind !== 'call') return;
+		const fn = semantic.resolveFunctionType(value.children[0]);
+		if (!fn?.overloads?.some(arm => arm.returnOwnership !== fn.returnOwnership)) return;
+		const args = value.children[1];
+		const chosen = selectCallFunction(fn, args) ?? fn;
+		if (callArgumentTypes(chosen, args).some(type => semantic.someType(type, isTypeParam)))
+			return { fn, args };
+	}
+
+	function mutableArgRoot(
+		arg: Node | undefined,
+		node: NodeMap['call'],
+		threaded: boolean,
+		resolve: typeof resolver,
+		initializer = threaded ? undefined : deferredInitializer(arg),
+	): Symbol | undefined {
 		const position = arg;
 		while (arg?.kind === '.') arg = arg.children[0];
 		if (!arg || arg.kind !== 'ident' || arg.symbol.kind !== 'variable') {
@@ -891,7 +921,15 @@ export function checker({
 			error('a `var` parameter requires a mutable binding', position ?? node);
 			return;
 		}
-		if (threaded || mutableSymbol(arg.symbol)) return arg.symbol;
+		const symbol = arg.symbol;
+		if (threaded || symbol.ownership === 'var' || symbol.ownership === 'own') return symbol;
+		if (symbol.definition?.kind === 'def') {
+			if (initializer && resolve === resolver) return symbol;
+			const resolveCall = initializer
+				? () => selectCallFunction(initializer.fn, initializer.args, resolve) ?? initializer.fn
+				: effectiveCallFunction;
+			if (ownedHere(symbol.definition, resolveCall)) return symbol;
+		}
 		error(`cannot mutably borrow shared binding "${arg.symbol.name}"`, arg);
 	}
 
@@ -915,12 +953,13 @@ export function checker({
 		args: readonly (Node | undefined)[],
 		threadArgCount = 0,
 		deferOverlap = false,
+		resolve = resolver,
 	): void {
 		const roots = new Map<Symbol, number>();
 		for (let i = 0; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const arg = args[i];
-			const root = mutableArgRoot(arg, node, i < threadArgCount);
+			const root = mutableArgRoot(arg, node, i < threadArgCount, resolve);
 			if (!root) continue;
 			const previous = roots.get(root);
 			if (previous !== undefined)

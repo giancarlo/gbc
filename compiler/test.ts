@@ -9883,6 +9883,50 @@ main { wide(100000, 0) >> out }`,
 		});
 	});
 
+	s.test('direct var arguments use the local initializer overload selected per specialization', a => {
+		const borrowed = '(x: Buffer<Int32>): Buffer<Int32> { x } | (x): own Buffer<Int32> { Buffer<Int32>(1) }';
+		const owned = '(x: Buffer<Int32>): own Buffer<Int32> { Buffer<Int32>(1) } | (x): Buffer<Int32> { x }';
+		const shared = ['cannot mutably borrow shared binding "alias"'];
+		const buffer = 'clear(Buffer<Int32>(1))';
+		for (const [use, writer] of [
+			['set(alias,0,1)', ''],
+			['write(alias)', 'write = (target: var Buffer<Int32>) { set(target,0,1) };'],
+			['0 -> write(alias) >> out', 'write = (n: Int32, target: var Buffer<Int32>) { set(target,0,n) };'],
+		] as const) {
+			function check(pick: string, calls: string, expected: string[], signature = '<T>(b:T)') {
+				const source = `pick = ${pick}; ${writer}
+clear = ${signature} { alias = pick(b); ${use} };
+main { ${calls} }`;
+				for (const target of ['wasm', 'llvm'] as const) {
+					const result = Program().compile(source, { target });
+					a.equalValues(result.errors.map(e => e.message), expected);
+				}
+			}
+			check(borrowed, buffer, shared);
+			check(owned, buffer, []);
+			check(borrowed, 'clear(1)', []);
+			check(borrowed, `clear(1); ${buffer}`, shared);
+			check(borrowed, `${buffer}; clear(1)`, shared);
+			check(borrowed, buffer, shared, '(b: Buffer<Int32>)');
+			check(owned, buffer, [], '(b: Buffer<Int32>)');
+			check(borrowed, buffer, shared, '<T>(b: Buffer<T>)');
+			check(owned, buffer, [], '<T>(b: Buffer<T>)');
+			for (const pick of [borrowed, owned]) {
+				const lib = `pick = ${pick}; ${writer}
+export clear = <T>(b:T) { alias = pick(b); ${use} };`;
+				const main = `#importmap { @fixture = './lib.gb'; } main { @fixture.${buffer} }`;
+				const sys = {
+					readFile: (path: string) => path === '/lib.gb' ? lib : main,
+					readBytes: () => new Uint8Array(),
+				};
+				for (const target of ['wasm', 'llvm'] as const) {
+					const result = Program({ sys }).compileFile('/main.gb', { target });
+					a.equalValues(result.errors.map(e => e.message), pick === borrowed ? shared : []);
+				}
+			}
+		}
+	});
+
 	s.test('emits typed WebAssembly SIMD operations', (a: TestApi) => {
 	const source = `twice = (value: Vector<Float32>): Vector<Float32> { value + value };
 identity = <T>(value: T): T { value };

@@ -1164,22 +1164,22 @@ function headRestOf(t: Type): { head: Type; rest: Type } | undefined {
 	return { head, rest: dataTypeOf(rest.map(k => t.members[k]?.type ?? BT.Unknown)) };
 }
 
-function containsApp(t: Type, seen = new Set<Type>()): boolean {
+function someType(t: Type, matches: (type: Type) => boolean, seen = new Set<Type>()): boolean {
 	if (t.kind !== 'type' || seen.has(t)) return false;
 	seen.add(t);
-	if (t.application) return true;
-	if (t.family === 'union') return t.members.some(m => containsApp(m, seen));
+	if (matches(t)) return true;
+	if (t.family === 'union') return t.members.some(m => someType(m, matches, seen));
 	if (t.family === 'emission')
 		return (
-			t.elements.some(element => containsApp(element, seen)) ||
-			(t.rest !== undefined && containsApp(t.rest, seen))
+			t.elements.some(element => someType(element, matches, seen)) ||
+			(t.rest !== undefined && someType(t.rest, matches, seen))
 		);
 	if (t.family === 'data')
 		return Object.values(t.members).some(
-			m => m.type !== undefined && containsApp(m.type, seen),
+			m => m.type !== undefined && someType(m.type, matches, seen),
 		);
 	if (t.family === 'buffer' || t.family === 'vector')
-		return containsApp(t.elem, seen);
+		return someType(t.elem, matches, seen);
 	return false;
 }
 
@@ -2144,7 +2144,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 			const bound = bindings.get(t.name);
 			if (bound) return bound;
 		}
-		if (!bindings.size && !containsApp(t)) return t;
+		if (!bindings.size && !someType(t, type => !!type.application)) return t;
 		if (t.family === 'union')
 			return unionOf(t.members.map(m => reduceType(m, bindings, depth + 1)));
 		if (t.family === 'emission')
@@ -2273,6 +2273,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 		resolver,
 		annotateDollar,
 		isTypeParam,
+		someType,
 		refsAny,
 		canAssign,
 		sameElementStorage,
