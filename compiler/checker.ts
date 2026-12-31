@@ -1035,7 +1035,7 @@ export function checker({
 				i !== mutableIndex &&
 				arg &&
 				!isCopyArgument(arg, resolve) &&
-				(referencesSymbol(arg, symbol) || ((arg.kind === 'ident' || arg.kind === '?' || isCallSite(arg)) && borrowOrigins(arg).includes(symbol)))
+				(referencesSymbol(arg, symbol) || ((arg.kind === 'ident' || arg.kind === '.' || arg.kind === '?' || isCallSite(arg)) && borrowOrigins(arg).includes(symbol)))
 			)
 				error(
 					`mutable borrow of "${symbol.name ?? ''}" overlaps argument ${i + 1}`,

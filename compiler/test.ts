@@ -9401,6 +9401,26 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 			});
 			checkBorrowedCall(a, inspect("(1, b) -> size('safe') >> out", size), ['5']);
 		});
+		p('Field arguments retain the borrow of their buffer element unless copied.', a => {
+			const source = (call: string, owner: string, type: string) => `type Item = [s: String, n: Int32];
+inspect = (b: var Buffer<Item>, value: ${type}) { set(b, 0, [s = 'new', n = 2]); value >> out };
+main {
+	b = Buffer<Item>(1); set(b, 0, [s = 'old', n = 1]);
+	other = Buffer<Item>(1); set(other, 0, [s = 'other', n = 3]);
+	alias = get(${owner}, 0); ${call}
+}`;
+			for (const threaded of [false, true]) {
+				const call = (field: string) => threaded
+					? `b -> inspect(alias.${field}) -> length() >> out`
+					: `inspect(b, alias.${field})`;
+				const result = Program().compile(source(call('s'), 'b', 'String'));
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 2')), call('s'));
+				const tail = threaded ? ['1'] : [];
+				checkBorrowedCall(a, source(call('s'), 'other', 'String'), ['other', ...tail]);
+				checkBorrowedCall(a, source(call('n'), 'b', 'Int32'), ['1', ...tail]);
+			}
+		});
 		p('A var result carries the returned binding into subsequent mutable overlap checks.', a => {
 			const borrow = 'borrow = (b: var Buffer<String>): var Buffer<String> { b };';
 			const inspect = (stage: string, value: string, init = "Buffer<String>(1); set(b, 0, 'value')") => `${stage ? borrow : ''}
