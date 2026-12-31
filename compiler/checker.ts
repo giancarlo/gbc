@@ -988,7 +988,7 @@ export function checker({
 		deferOverlap = false,
 		resolve = resolver,
 	): void {
-		if (fn.parameters?.some(param => param.ownership === 'var') && args.some(arg => arg?.kind === 'call')) {
+		if (fn.parameters?.some(param => param.ownership === 'var') && args.some(arg => arg && isCallSite(arg))) {
 			pendingMutableBorrows.push(() => checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve));
 		} else checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve);
 	}
@@ -1028,7 +1028,7 @@ export function checker({
 				i !== mutableIndex &&
 				arg &&
 				!isCopyType(resolve(arg)) &&
-				(referencesSymbol(arg, symbol) || ((arg.kind === 'ident' || arg.kind === 'call') && borrowOrigins(arg).includes(symbol)))
+				(referencesSymbol(arg, symbol) || ((arg.kind === 'ident' || isCallSite(arg)) && borrowOrigins(arg).includes(symbol)))
 			)
 				error(
 					`mutable borrow of "${symbol.name ?? ''}" overlaps argument ${i + 1}`,

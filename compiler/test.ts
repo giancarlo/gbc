@@ -9356,12 +9356,18 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 			checkBorrowedCall(a, inspect("b -> inspect('safe') -> length() >> out"), ['safe', '1']);
 			checkBorrowedCall(a, inspect("b -> set(0, 'new') -> inspect('safe') -> length() >> out"), ['safe', '1']);
 			const replace = "inspect = (b: var Buffer<String>, value: String) { set(b, 0, 'new'); value >> out }";
-			const forward = `id = (s: String): String { s }; ${replace}`;
+			const id = 'id = (s: String): String { s };';
+			const forward = `${id} ${replace}`;
+			const allocate = `${id} inspect = (b: var Buffer<String>, value: String) {
+	set(b, 0, 'new'); t = 'changed!\${2}'; value >> out; t >> out
+}`;
 			for (const [call, expected, stage] of [
 				['inspect(b, alias)', ['original1'], replace],
 				['b -> inspect(alias) -> length() >> out', ['original1', '1'], replace],
 				['inspect(b, id(alias))', ['original1'], forward],
 				['b -> inspect(id(alias)) -> length() >> out', ['original1', '1'], forward],
+				['inspect(b, alias -> id())', ['original1', 'changed!2'], allocate],
+				['b -> inspect(alias -> id()) -> length() >> out', ['original1', 'changed!2', '1'], allocate],
 			] as const) {
 				const result = Program().compile(inspect(`alias = get(b, 0); ${call}`, stage));
 				a.equal(result.bytes, undefined);
@@ -9373,6 +9379,7 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 			checkBorrowedCall(a, inspect("alias = get(b, 0); inspect(b, first('safe', alias))", first), ['original1', 'safe']);
 			checkBorrowedCall(a, inspect("alias = get(b, 0); b -> inspect(first('safe', alias)) -> length() >> out", first),
 				['original1', 'safe', '1']);
+			checkBorrowedCall(a, inspect("alias = get(b, 0); inspect(b, 'safe' -> first(alias))", first), ['original1', 'safe']);
 			const size = 'size = (n: Int32, b: var Buffer<String>, value: String): Int32 { length(value) + n }';
 			a.compileError({
 				src: inspect('(1, b) -> size(get(b, 0)) >> out', size),
