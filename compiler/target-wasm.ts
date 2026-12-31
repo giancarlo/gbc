@@ -4881,6 +4881,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (sfn && sfn.flags & Flags.Intrinsic)
 			return compileBoundIntrinsic(sfn, args, fn);
 		if (sfn) {
+			const template = fnTemplates.get(sfn);
+			if (template) return compileTemplateCall(template, args, fn);
 			const disp = tryCompileDispatch(sfn, args, fn);
 			if (disp) return disp;
 		}

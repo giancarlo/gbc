@@ -11759,6 +11759,21 @@ main { double(21) >> out; triple(7) >> out; 6 -> geo.area(7) >> out }`,
 			out: ['42', '21', '42'],
 		});
 		modules({
+			p: 'Namespace calls specialize an imported generic for each buffer element type.',
+			files: {
+				'/display.gb': `export show = <T>(b: var Buffer<T>): Void { length(b) >> out }`,
+				'/main.gb': `m = @.display;
+main {
+	b = Buffer<Int32>(1);
+	m.show(b);
+	c = Buffer<Float64>(3);
+	m.show(c)
+}`,
+			},
+			entry: '/main.gb',
+			out: ['1', '3'],
+		});
+		modules({
 			p: 'An imported function can read a private top-level constant.',
 			files: {
 				'/constants.gb': `privateValue = 42;
