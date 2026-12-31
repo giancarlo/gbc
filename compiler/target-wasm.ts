@@ -6038,7 +6038,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			}
 		}
 		stampErrorData(argNode, parameterType);
-		const argType = compileExpr(argNode, fn);
+		const argType = compileValueExpr(argNode, fn);
 		coerceIntWidth(argType, parameterType, fn);
 		maybeUpcastAdjust(argType, parameterType, fn);
 		if (isUnknownType(parameterType))

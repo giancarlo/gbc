@@ -4745,6 +4745,16 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		a.equal(run.pages, 1);
 	});
 
+	s.test('inlined calls consume concrete union dispatch arguments before emitting', (a: TestApi) => {
+		checkBorrowedCall(a, `type Choice = Unsupported | OutOfMemory;
+make = (n: Int32): own Choice | Int32 { n == 1 ? Unsupported() : n == 2 ? OutOfMemory() : 3 };
+value = (x: Int32): Int32 { x };
+direct = (n: Int32): Int32 {
+	value(n >> make >> Unsupported { 1 } | OutOfMemory { 2 } | (i: Int32) { i })
+};
+main { direct(1) >> out; direct(2) >> out; direct(3) >> out }`, ['1', '2', '3']);
+	});
+
 	s.test('passes union dispatch results to calls across stdout failure and retry', (a: TestApi) => {
 		const result = Program().compile(`expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out };
 		main { b = Buffer<Uint8>(1); expect(stdout(b) >> Int32 { $ == 1 } | Error { false }) }`);
