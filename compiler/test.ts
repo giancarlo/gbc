@@ -5577,6 +5577,33 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		return out;
 	};
 
+	s.test('TCP roles are opaque, distinct and preserved through ownership and dispatch', (a: TestApi) => {
+		const program = Program();
+		const reject = (source: string, reason: string) =>
+			a.ok(program.compile(source).errors.some(e => e.message.includes(reason)), source);
+		for (const role of ['Listener', 'Pending']) {
+			reject(`main { close(${role}()) >> out }`, 'opaque');
+			for (const op of ['writeFrom', 'readInto'])
+				reject(`export use = (h: ${role}, b: var Buffer<Uint8>) { ${op}(h,b,0,1) >> out }; main {}`,
+					`"${role}" is not assignable to parameter of type "NativeHandle"`);
+			reject(`main { b = Buffer<${role}>(1); c = Buffer<Buffer<${role}>>(1); set(c,0,b); length(b) >> out }`, 'used after move');
+		}
+		for (const [op, target, source] of [
+			['accept', 'Listener', 'Pending'], ['accept', 'Listener', 'NativeHandle'],
+			['finishConnect', 'Pending', 'Listener'], ['finishConnect', 'Pending', 'NativeHandle'],
+		])
+			reject(`export use = (h: ${source}) { @tcp.${op}(h) >> NativeHandle { 'bad' >> out } | Error { 'error' >> out } }; main {}`,
+				`"${source}" is not assignable to parameter of type "${target}"`);
+		const invalid = `forward = <T>(h: own T): own T { h };
+			main {
+				@tcp.connect('127.0.0.1',1) >> (h: own Pending) {
+					@tcp.accept(forward(h)) >> NativeHandle { 'bad' >> out } | Error { 'error' >> out }
+				} | Error { 'error' >> out }
+			}`;
+		reject(invalid, '"Pending" is not assignable to parameter of type "Listener"');
+		reject("main { @tcp.connectedHost(1) >> out }", 'connectedHost');
+	});
+
 	s.test('user externals cannot impersonate resource hosts', (a: TestApi) => {
 		for (const name of Object.keys(resourceResults)) {
 			const source = `external ${name}: (): Int32; main { ${name}() >> out }`;

@@ -1653,7 +1653,11 @@ export function checker({
 				const output = typeOf(call);
 				const resource = hasHandle(output);
 				if (!values.size && !resource) return;
-				checkSpecialization(target, bound.arguments.map(arg => arg ? values.get(arg)?.type ?? typeOf(arg) : BT.Unknown));
+				const actual = bound.arguments.map(arg => arg ? values.get(arg)?.type ?? typeOf(arg) : BT.Unknown);
+				const roles = target.parameters?.flatMap((param, i) => param.type && isNativeHandle(param.type) ? [i] : []);
+				if (roles?.length && !errors.length)
+					checkCallArgs(target, actual, call, bound.arguments, true, roles);
+				checkSpecialization(target, actual);
 				if (isCopyType(output)) return;
 				if (ownResult(target))
 					return resource ? { roots: [call], type: output, own: true, fresh: true } : undefined;

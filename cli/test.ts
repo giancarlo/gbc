@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import cli from './index.js';
 import { compileLlvm } from '../sdk/index.js';
-import { buildLlvmWasm, buildNative, nativeToolchain } from './llvm.js';
+import { buildLlvmWasm, buildNative, nativeToolchain, runNativeTests } from './llvm.js';
 import { buildStdlibBundle, createCompiler, Program } from '../compiler/program.js';
 import { runWasm } from '../compiler/host.js';
 
@@ -18,7 +18,7 @@ const executable = new URL('./package/index.js', import.meta.url).pathname;
 
 type TestMemory = { buffer: ArrayBuffer; grow(pages: number): number };
 declare const WebAssembly: {
-	Module: new (bytes: Uint8Array) => object;
+	Module: { new (bytes: Uint8Array): object; imports(module: object): { name: string }[] };
 	Instance: new (module: object, imports: object) => { exports: { memory: TestMemory; main(): void } };
 };
 
@@ -799,6 +799,99 @@ export ok = (n: Int32): Int32 { n };`);
 		} finally {
 			createCompiler(packaged);
 			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	s.test('TCP disabled targets evaluate arguments and resume after Unsupported', (a: TestApi) => {
+		const source = `arg = (n: Int32): Int32 { n >> out; next n };
+			main {
+				@tcp.listen('127.0.0.1',arg(1),arg(2)) >> Listener { 'bad' >> out } | Unsupported { 'U' >> out }
+					| IoError { 'bad' >> out } | InvalidRange { 'bad' >> out } | OutOfMemory { 'bad' >> out };
+				@tcp.connect('127.0.0.1',arg(3)) >> Pending { 'bad' >> out } | Unsupported { 'U' >> out }
+					| IoError { 'bad' >> out } | InvalidRange { 'bad' >> out } | OutOfMemory { 'bad' >> out };
+				'after' >> out
+			}`;
+		const program = Program();
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-disabled-tcp-'));
+		const artifact = join(cwd, 'disabled');
+		const expected = '12U3Uafter';
+		try {
+			for (const target of ['wasm', 'llvm-wasm'] as const) {
+				if (target === 'llvm-wasm' && !hasLinker) continue;
+				const result = program.compile(source, { target });
+				if (result.ir) buildLlvmWasm(result.ir, artifact);
+				const bytes = result.bytes ?? readFileSync(artifact);
+				const output: string[] = [];
+				runWasm(bytes, chunk => output.push(chunk));
+				a.equal(output.join(''), expected);
+				a.equalValues(WebAssembly.Module.imports(new WebAssembly.Module(bytes)).map(i => i.name), ['out_buffer']);
+			}
+			for (const nativeOS of [undefined, 'darwin'] as const) {
+				const result = program.compile(source, { target: 'llvm', nativeOS });
+				a.assert(result.ir);
+				a.ok(!result.ir.includes('@socket('));
+				buildNative(result.ir, artifact);
+				a.equal(execFileSync(artifact, [], { encoding: 'utf8', timeout: 10000 }), expected);
+			}
+			const isolated = program.compileTest('export ' + source.replace('main {', '#test {') + ' export target = (): Int32 { 1 };',
+				{ target: 'llvm', nativeOS: 'linux' });
+			a.assert(isolated.ir);
+			a.ok(!isolated.ir.includes('@socket('));
+			const output: string[] = [];
+			runNativeTests(isolated.ir, chunk => output.push(chunk));
+			a.equal(output.join(''), expected);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('TCP loopback, stream batches and isolated targets through packaged CLI', (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-tcp-'));
+		const options = { cwd, encoding: 'utf8', timeout: 15000 } as const;
+		const cli = (...args: string[]) => execFileSync(process.execPath, [executable, ...args], options);
+		try {
+			writeFileSync(join(cwd, 'tcp.gb'), readFileSync(new URL('../../cli/test-tcp.gb', import.meta.url)));
+			a.equal(cli('run', 'tcp.gb'), 'unsupported');
+			if (hasLinker) {
+				cli('build', '--llvm-wasm', 'tcp.gb');
+				a.equal(cli('run', 'tcp.wasm'), 'unsupported');
+			}
+			cli('build', '--native', 'tcp.gb');
+			a.equal(execFileSync(join(cwd, 'tcp'), [], options), process.platform === 'linux' ? '420255eofok' : 'unsupported');
+			writeFileSync(join(cwd, 'isolated.gb'), `#test {
+				@tcp.listen('127.0.0.1',0,1) >> Listener { ok(false) } | Unsupported { ok(true) }
+					| InvalidRange { ok(false) } | OutOfMemory { ok(false) } | IoError { ok(false) };
+				@tcp.connect('127.0.0.1',1) >> Pending { ok(false) } | Unsupported { ok(true) }
+					| InvalidRange { ok(false) } | OutOfMemory { ok(false) } | IoError { ok(false) }
+			}
+			export target = (): Int32 { 1 };`);
+			a.equal(cli('test', '--native', 'isolated.gb'), 'ok\n');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	if (process.platform === 'linux') s.test('TCP faults, mixed readiness, backpressure and leak checks', (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-tcp-'));
+		try {
+			const host = nativeToolchain('linux', process.arch);
+			const artifact = join(cwd, 'tcp');
+			const wrapper = new URL('../../cli/test-tcp.c', import.meta.url).pathname;
+			const wrap = 'malloc calloc free socket connect getpeername accept4 close open flock'.split(' ').map(name => '-Wl,--wrap=' + name);
+			for (const faults of [false, true]) {
+				const source = readFileSync(new URL(faults ? '../../cli/test-tcp-faults.gb' : '../../cli/test-tcp.gb', import.meta.url), 'utf8');
+				const result = Program().compile(source, { target: 'llvm', nativeOS: 'linux' });
+				a.equalValues(result.errors, []);
+				a.assert(result.ir);
+				const object = artifact + '.o';
+				if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
+				compileObject(result.ir, '-mtriple=' + host.target, object);
+				execFileSync(host.command, [...host.args, wrapper, ...wrap, object, '-o', artifact]);
+				const env = { ...process.env, TCP_FAULTS: faults ? '1' : undefined };
+				a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 15000 }), faults ? 'resetbrokenok' : '420255eofok');
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
 		}
 	});
 

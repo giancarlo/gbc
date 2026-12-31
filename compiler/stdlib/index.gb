@@ -238,13 +238,14 @@ export randomBytes = (length: Int32): own Buffer<Uint8> | Unsupported | InvalidR
 
 type Closed = Error;
 type Busy = Error;
-external closeHost: (h: NativeHandle): Int32;
+export type PollHandle = NativeHandle | Listener | Pending;
+external closeHost: (h: PollHandle): Int32;
 
 handleStatus = (n: Int32): own Int32 | Unsupported | Closed | IoError {
 	n == 0 ? n : n == -1 ? Unsupported() : n == -2 ? Closed() : IoError()
 };
 
-export close = (h: NativeHandle): own Int32 | Unsupported | Closed | IoError {
+export close = (h: PollHandle): own Int32 | Unsupported | Closed | IoError {
 	handleStatus(closeHost(h))
 };
 
@@ -274,7 +275,7 @@ export writeFrom = (h: NativeHandle, bytes: Buffer<Uint8>, offset: Int32, count:
 	transferStatus(writeFromHost(h, bytes, offset, count))
 };
 
-export type PollEntry = [handle: NativeHandle, events: Int32, ready: Int32];
+export type PollEntry = [handle: PollHandle, events: Int32, ready: Int32];
 export PollRead = 1;
 export PollWrite = 4;
 export PollError = 8;

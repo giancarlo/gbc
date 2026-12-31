@@ -1148,6 +1148,13 @@ ${members.join('\n')}
 			return track(input);
 		}
 
+		function storedElement(input: Node, elem: Shape): Value {
+			const target = elem.heap;
+			if (input.kind === 'data' && target?.family === 'data' && hasHandle(target) && !widerLiteral(input, target))
+				return record(input, target);
+			return expr(input);
+		}
+
 		function bufferOperation(node: Node, bound: CheckedCall<Node>, args: readonly Value[], assigned?: Node): Value | undefined {
 			const [first, second, third] = args;
 			if (!first) return unsupported(node);
@@ -1185,7 +1192,7 @@ ${members.join('\n')}
 			}
 			const slot = register(`getelementptr ${ir}, ptr ${payload(pointer)}, i32 ${index}`);
 			if (op === 'get') return readElement(elem, slot);
-			const input = assigned ? expr(assigned) : third;
+			const input = assigned ? storedElement(assigned, elem) : third;
 			if (!input || op !== 'set') return unsupported(node);
 			const previous = hasHeap(elem) ? heapPointer(loadMember(elem, slot)) : undefined;
 			storeMember(input, elem, slot, node);
@@ -1560,7 +1567,7 @@ ${members.join('\n')}
 			return value('double', `call double @gb.clock(i32 ${id})`);
 		}
 
-		function emitAcquisition(node: Node, enabled: boolean, path?: Value): Value {
+		function emitAcquisition(node: Node, enabled: boolean, name: 'pipeHost' | 'tryLockHost' | 'bindHost' | 'connectHost' | 'acceptHost' | 'connectedHost', args: readonly Value[]): Value {
 			const result = shape(facts?.types.get(node), node);
 			const variant = (name: string) => result.variants?.find(item => item.heap?.name === name)?.heap ?? unsupported(node);
 			const oom = variant('OutOfMemory');
@@ -1583,27 +1590,53 @@ ${members.join('\n')}
 				});
 			}
 
-			if (path) {
-				const handle = variant('NativeHandle');
+			if (name !== 'pipeHost') {
+				const input = args[0] ?? unsupported(node);
+				const handle = variant(name === 'bindHost' ? 'Listener' : name === 'connectHost' ? 'Pending' : 'NativeHandle');
 				if (!recordFields(handle).__handle) return unsupported(node);
-				useNativePath();
 				runtime.add('declare ptr @__errno_location()');
-				runtime.add(nativeLock(closeOnExec));
-				const error = (name: string) => fallibleError(node, variant(name), result);
-				function failed(fd: string, cell: Value): Value {
-					instruction(`call void @gb.release(ptr ${cell.operand})`);
+				const error = (kind: string) => fallibleError(node, variant(kind), result);
+				function failed(fd: string): Value {
+					if (name !== 'tryLockHost') return { type: 'i32', operand: fd };
 					const busy = () => error('Busy');
 					const failure = () => error('IoError');
-					const io = () => branch(register(`icmp eq i32 ${fd}, -5`), busy,
-						failure, node, result);
+					const io = () => branch(register(`icmp eq i32 ${fd}, -5`), busy, failure, node, result);
 					return branch(register(`icmp eq i32 ${fd}, -2`), () => error('InvalidRange'), io, node, result);
 				}
 				return endpoint(handle, [], cell => {
-					const fd = register(`call i32 @gb.tryLock(ptr ${payload(path.operand)}, i32 ${length(path)})`);
+					const source = payload(input.operand);
+					let fd: string;
+					switch (name) {
+						case 'tryLockHost':
+							useNativePath();
+							runtime.add(nativeLock(closeOnExec));
+							fd = register(`call i32 @gb.tryLock(ptr ${source}, i32 ${length(input)})`);
+							break;
+						case 'bindHost': case 'connectHost': {
+							const port = args[1] ?? unsupported(node);
+							const operation = name === 'bindHost' ? 'bind' : 'connect';
+							useNativePath();
+							runtime.add(nativeSocket(closeOnExec));
+							runtime.add(nativeSocketOperation(operation));
+							fd = register(`call i32 @gb.${operation}(ptr ${source}, i32 ${length(input)}, i32 ${port.operand})`);
+							break;
+						}
+						case 'acceptHost':
+							runtime.add(nativeAccept(closeOnExec));
+							fd = register(`call i32 @gb.accept(i32 ${register(`load i32, ptr ${source}`)})`);
+							break;
+						case 'connectedHost':
+							fd = register(`load i32, ptr ${source}`);
+							instruction(`store i32 -1, ptr ${source}`);
+							break;
+					}
 					return branch(register(`icmp sge i32 ${fd}, 0`), () => {
 						instruction(`store i32 ${fd}, ptr ${payload(cell.operand)}`);
 						return track(cell);
-					}, () => failed(fd, cell), node, result);
+					}, () => {
+						instruction(`call void @gb.release(ptr ${cell.operand})`);
+						return failed(fd);
+					}, node, result);
 				});
 			}
 
@@ -1645,32 +1678,48 @@ ${members.join('\n')}
 			return endpoint(handle, [], reader => endpoint(handle, [reader], writer => createPair(reader, writer)));
 		}
 
+		function emitPoll(node: Node, handle: Value, timeout: Value | undefined): Value {
+			const elem = handle.heap?.elem;
+			if (handle.heap?.family !== 'buffer' || !elem || !timeout) return unsupported(node);
+			const { fields, layout } = recordLayout(elem, node);
+			if (layout !== pollEntryLayout || fields.map(([key]) => key).join() !== 'handle,events,ready' ||
+				!fields[0]?.[1].variants?.every(v => recordFields(v.heap).__handle)) return unsupported(node);
+			runtime.add('declare ptr @malloc(i64)');
+			runtime.add('declare ptr @__errno_location()');
+			runtime.add(nativePoll);
+			return value('i32', `call i32 @gb.poll(ptr ${payload(handle.operand)}, i32 ${length(handle)}, i32 ${scalarArgument(timeout, 'i32', node)})`);
+		}
+
 		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, args: readonly Value[]): Value {
 			const [handle] = args;
 			const enabled = target === 'native' && nativeOS === 'linux';
-			if (name === 'pipeHost') return emitAcquisition(node, enabled);
-			if (name === 'tryLockHost') return emitAcquisition(node, enabled && !entry?.testMode, args[0] ?? unsupported(node));
+			switch (name) {
+				case 'pipeHost': case 'tryLockHost': case 'bindHost': case 'connectHost': case 'acceptHost': case 'connectedHost':
+					return emitAcquisition(node, enabled && (name === 'pipeHost' || !entry?.testMode), name, args);
+				default: break;
+			}
 			if (!enabled) return { type: 'i32', operand: '-1' };
 			if (!handle) return unsupported(node);
 			runtime.add(referenceRuntime);
-			if (name === 'pollHost') {
-				const timeout = args[1];
-				const elem = handle.heap?.elem;
-				if (handle.heap?.family !== 'buffer' || !elem || !timeout) return unsupported(node);
-				const { fields, layout } = recordLayout(elem, node);
-				if (layout !== '{ ptr, i32, i32 }' || fields.map(([key]) => key).join() !== 'handle,events,ready' ||
-					!recordFields(fields[0]?.[1].heap).__handle) return unsupported(node);
-				runtime.add('declare ptr @malloc(i64)');
-				runtime.add('declare ptr @__errno_location()');
-				runtime.add(nativePoll);
-				return value('i32', `call i32 @gb.poll(ptr ${payload(handle.operand)}, i32 ${length(handle)}, i32 ${scalarArgument(timeout, 'i32', node)})`);
-			}
+			if (name === 'pollHost') return emitPoll(node, handle, args[1]);
 			if (name === 'closeHost') {
 				runtime.add(nativeHandle);
-				return value('i32', `call i32 @gb.close(ptr ${handle.operand})`);
+				const pointer = handle.variants ? register(`inttoptr i64 ${handle.operand} to ptr`) : handle.operand;
+				return value('i32', `call i32 @gb.close(ptr ${pointer})`);
 			}
 			const fd = register(`load i32, ptr ${payload(handle.operand)}`);
 			switch (name) {
+				case 'listenHost': {
+					const backlog = args[1] ?? unsupported(node);
+					if (entry?.testMode) return { type: 'i32', operand: '-1' };
+					runtime.add('declare i32 @listen(i32, i32)');
+					return value('i32', `call i32 @listen(i32 ${fd}, i32 ${backlog.operand})`);
+				}
+				case 'finishHost': case 'peerHost': case 'localPortHost':
+					if (entry?.testMode) return { type: 'i32', operand: '-1' };
+					runtime.add('declare ptr @__errno_location()');
+					runtime.add(name === 'localPortHost' ? nativeLocalPort : name === 'peerHost' ? nativePeer : nativeFinish);
+					return value('i32', `call i32 @gb.${name}(i32 ${fd})`);
 				case 'checkHost':
 					return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
 				case 'nonblockingHost':
@@ -2639,8 +2688,9 @@ define internal void @gb.drop.handle(ptr %object) {
   ret void
 }`;
 
+const pollEntryLayout = '{ { i64, i8 }, i32, i32 }';
 const nativePoll = `%gb.pollfd = type { i32, i16, i16 }
-%gb.pollentry = type { ptr, i32, i32 }
+%gb.pollentry = type ${pollEntryLayout}
 declare i32 @poll(ptr, i64, i32)
 define internal i32 @gb.poll(ptr %entries, i32 %length, i32 %timeout) {
 entry:
@@ -2752,6 +2802,7 @@ finish:
   ret i32 %answer
 }`;
 
+const nonblocking = 0o4000;
 const nativeNonblocking = `declare i32 @fcntl(i32, i32, ...)
 define internal i32 @gb.nonblocking(i32 %fd) {
   %closed = icmp eq i32 %fd, -1
@@ -2763,7 +2814,7 @@ get:
   %failed = icmp slt i32 %flags, 0
   br i1 %failed, label %error, label %check
 check:
-  %next = or i32 %flags, 2048
+  %next = or i32 %flags, ${nonblocking}
   %same = icmp eq i32 %flags, %next
   br i1 %same, label %done, label %set
 set:
@@ -3409,4 +3460,150 @@ fixed.end:
 finish:
   %output.length = load i32, ptr %length
   ret i32 %output.length
+}`;
+
+function nativeSocket(closeOnExec: number) {
+	return `declare i32 @socket(i32, i32, i32)
+declare i32 @inet_pton(i32, ptr, ptr)
+declare i16 @htons(i16)
+define internal i32 @gb.socket(ptr %text, i32 %length, i32 %port, ptr %addr) {
+  %short = icmp ule i32 %length, 15
+  %allowed = icmp sge i32 %port, 0
+  %fits = and i1 %short, %allowed
+  br i1 %fits, label %check, label %invalid
+check:
+  %len = zext i32 %length to i64
+  %nul = call ptr @memchr(ptr %text, i32 0, i64 %len)
+  %valid = icmp eq ptr %nul, null
+  br i1 %valid, label %parse, label %invalid
+parse:
+  %name = alloca [16 x i8]
+  store [16 x i8] zeroinitializer, ptr %name
+  call void @llvm.memcpy.p0.p0.i64(ptr %name, ptr %text, i64 %len, i1 false)
+  store [4 x i32] zeroinitializer, ptr %addr
+  store i16 2, ptr %addr
+  %port16 = trunc i32 %port to i16
+  %network = call i16 @htons(i16 %port16)
+  %slot = getelementptr i16, ptr %addr, i32 1
+  store i16 %network, ptr %slot
+  %ip = getelementptr i32, ptr %addr, i32 1
+  %parsed = call i32 @inet_pton(i32 2, ptr %name, ptr %ip)
+  %ok = icmp eq i32 %parsed, 1
+  br i1 %ok, label %open, label %invalid
+invalid:
+  ret i32 -4
+open:
+  %fd = call i32 @socket(i32 2, i32 ${1 | nonblocking | closeOnExec}, i32 0)
+  %bad = icmp slt i32 %fd, 0
+  %result = select i1 %bad, i32 -3, i32 %fd
+  ret i32 %result
+}`;
+}
+
+function nativeSocketOperation(op: 'bind' | 'connect') {
+	const inProgress = op === 'connect' ? `  %location = call ptr @__errno_location()
+  %errno = load i32, ptr %location
+  %pending = icmp eq i32 %errno, 115
+  br i1 %pending, label %result, label %cleanup` : '  br label %cleanup';
+	return `declare i32 @${op}(i32, ptr, i32)
+define internal i32 @gb.${op}(ptr %text, i32 %length, i32 %port) {
+  %addr = alloca [4 x i32]
+  %fd = call i32 @gb.socket(ptr %text, i32 %length, i32 %port, ptr %addr)
+  %failed = icmp slt i32 %fd, 0
+  br i1 %failed, label %result, label %start
+start:
+  %rc = call i32 @${op}(i32 %fd, ptr %addr, i32 16)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %result, label %checkError
+checkError:
+${inProgress}
+cleanup:
+  call i32 @close(i32 %fd)
+  ret i32 -3
+result:
+  ret i32 %fd
+}`;
+}
+
+const checkSocket = `  %closed = icmp slt i32 %fd, 0
+  br i1 %closed, label %stale, label %start
+stale:
+  ret i32 -2
+start:`;
+
+const socketError = `error:
+  %location = call ptr @__errno_location()
+  %errno = load i32, ptr %location
+  %interrupted = icmp eq i32 %errno, 4
+  %failure = select i1 %interrupted, i32 -6, i32 -3`;
+
+function nativeAccept(closeOnExec: number) {
+	return `declare i32 @accept4(i32, ptr, ptr, i32)
+define internal i32 @gb.accept(i32 %fd) {
+${checkSocket}
+  %client = call i32 @accept4(i32 %fd, ptr null, ptr null, i32 ${nonblocking | closeOnExec})
+  %ok = icmp sge i32 %client, 0
+  br i1 %ok, label %success, label %error
+success:
+  ret i32 %client
+${socketError}
+  %again = icmp eq i32 %errno, 11
+  %code = select i1 %again, i32 -5, i32 %failure
+  ret i32 %code
+}`;
+}
+
+const nativeLocalPort = `declare i32 @getsockname(i32, ptr, ptr)
+declare i16 @ntohs(i16)
+define internal i32 @gb.localPortHost(i32 %fd) {
+${checkSocket}
+  %addr = alloca [4 x i32]
+  %size = alloca i32
+  store i32 16, ptr %size
+  %rc = call i32 @getsockname(i32 %fd, ptr %addr, ptr %size)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %success, label %error
+success:
+  %slot = getelementptr i16, ptr %addr, i32 1
+  %network = load i16, ptr %slot
+  %port = call i16 @ntohs(i16 %network)
+  %result = zext i16 %port to i32
+  ret i32 %result
+error:
+  ret i32 -3
+}`;
+
+const nativeFinish = `declare i32 @getsockopt(i32, i32, i32, ptr, ptr)
+define internal i32 @gb.finishHost(i32 %fd) {
+${checkSocket}
+  %size = alloca i32
+  %status = alloca i32
+  store i32 4, ptr %size
+  %rc = call i32 @getsockopt(i32 %fd, i32 1, i32 4, ptr %status, ptr %size)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %check, label %error
+check:
+  %value = load i32, ptr %status
+  %clear = icmp eq i32 %value, 0
+  %code = select i1 %clear, i32 0, i32 -3
+  ret i32 %code
+${socketError}
+  ret i32 %failure
+}`;
+
+const nativePeer = `declare i32 @getpeername(i32, ptr, ptr)
+define internal i32 @gb.peerHost(i32 %fd) {
+${checkSocket}
+  %size = alloca i32
+  %addr = alloca [4 x i32]
+  store i32 16, ptr %size
+  %result = call i32 @getpeername(i32 %fd, ptr %addr, ptr %size)
+  %connected = icmp eq i32 %result, 0
+  br i1 %connected, label %success, label %error
+success:
+  ret i32 0
+${socketError}
+  %pending = icmp eq i32 %errno, 107
+  %code = select i1 %pending, i32 -5, i32 %failure
+  ret i32 %code
 }`;

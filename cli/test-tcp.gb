@@ -1,0 +1,71 @@
+expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out; done };
+port = (l: Listener, depth: Int32): Int32 {
+	depth > 0 ? port(l,depth - 1) : (@tcp.localPort(l) >> Int32 { $ } | Error { -1 })
+};
+forward = <T>(h: own T): own T { h };
+wait = (b: var Buffer<PollEntry>): Int32 {
+	poll(b,2000) >> Int32 { $ } | Error { -1 }
+};
+start = (b: var Buffer<PollEntry>, p: Int32) {
+	@tcp.connect('127.0.0.1',p) >> (h: own Pending) {
+		set(b,1,[handle=forward(h),events=PollWrite,ready=0]); done
+	} | Error { 'start' >> out }
+};
+chunks = (h: NativeHandle): { ...own Buffer<Uint8> | EndOfFile | IoError } {
+	loop >> (i: Int32) {
+		i == 4 ? break;
+		buf = Buffer<Uint8>(1);
+		n = readInto(h,buf,0,1) >> Int32 { $ } | EndOfFile { 0 } | WouldBlock { -1 }
+			| Closed { -2 } | InvalidRange { -2 } | Unsupported { -2 } | IoError { -2 } | Interrupted { -2 };
+		n == -1 ? break;
+		next n == 0 ? EndOfFile();
+		next n < -1 ? IoError();
+		n <= 0 ? break;
+		next buf
+	}
+};
+batch = (h: NativeHandle) {
+	chunks(h) >> Buffer<Uint8> { Int32(get($,0)) >> out } | EndOfFile { 'eof' >> out } | IoError { 'error' >> out }
+};
+exchange = (client: NativeHandle, peer: NativeHandle) {
+	buf = Buffer<Uint8>(4);
+	set(buf,1,Uint8(42));
+	set(buf,3,Uint8(255));
+	batch(peer);
+	writeFrom(client,buf,1,2) >> Int32 { expect($ == 2); done } | Error { 'write' >> out };
+	batch(peer);
+	writeFrom(client,buf,3,1) >> Int32 { expect($ == 1); done } | Error { 'write' >> out };
+	close(client) >> Int32 { expect($ == 0); done } | Error { 'close' >> out };
+	batch(peer)
+};
+cycle = (b: var Buffer<PollEntry>, p: Int32, first: Bool) {
+	start(b,p);
+	expect(wait(b) == 2);
+	expect((get(b,0).ready & PollRead) != 0);
+	expect((get(b,1).ready & PollWrite) != 0);
+	get(b,1).handle >> Pending {
+		@tcp.finishConnect($) >> (client: own NativeHandle) {
+			get(b,0).handle >> Listener {
+				@tcp.accept($) >> (peer: own NativeHandle) {
+					first >> Bool { $ ? exchange(client,peer) }; done
+				} | Error { 'accept' >> out }
+			} | NativeHandle { 'wrong' >> out } | Pending { 'wrong' >> out }
+		} | Error { 'finish' >> out }
+	} | NativeHandle { 'wrong' >> out } | Listener { 'wrong' >> out };
+	close(get(b,1).handle) >> Closed { expect(true) } | Unsupported { expect(false) } | IoError { expect(false) } | Int32 { expect(false) }
+};
+run = (l: own Listener, p: Int32) {
+	b = Buffer<PollEntry>(2);
+	expect(p > 0);
+	@tcp.accept(l) >> WouldBlock { expect(true) } | NativeHandle { expect(false) } | Closed { expect(false) } | Interrupted { expect(false) }
+		| Unsupported { expect(false) } | IoError { expect(false) } | OutOfMemory { expect(false) };
+	set(b,0,[handle=l,events=PollRead,ready=0]);
+	loop >> (i: Int32) { i >= 100 ? break; cycle(b,p,i == 0) };
+	'ok' >> out
+};
+main {
+	@tcp.listen('127.0.0.1',0,8) >> (l: own Listener) {
+		p = port(l,1);
+		run(l,p)
+	} | Unsupported { 'unsupported' >> out } | IoError { 'io' >> out } | InvalidRange { 'range' >> out } | OutOfMemory { 'oom' >> out }
+}

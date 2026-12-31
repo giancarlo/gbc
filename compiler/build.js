@@ -33,6 +33,7 @@ function buildStdlib() {
 					new URL('matrix.gb', root).pathname,
 					new URL('time.gb', root).pathname,
 					new URL('fs.gb', root).pathname,
+					new URL('tcp.gb', root).pathname,
 				],
 			),
 		);

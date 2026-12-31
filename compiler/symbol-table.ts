@@ -708,6 +708,8 @@ export const BaseTypes = {
 	Unknown: { name: 'Unknown', kind: 'type', flags: 0, family: 'unknown', size: 0 },
 	Trace: opaqueType('Trace', '__trace'),
 	NativeHandle: opaqueType('NativeHandle', '__handle'),
+	Listener: opaqueType('Listener', '__handle'),
+	Pending: opaqueType('Pending', '__handle'),
 } as const satisfies Record<string, ResolvedType>;
 
 export function TypesSymbolTable() {

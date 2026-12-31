@@ -1,0 +1,128 @@
+expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out };
+listen = (s: String, p: Int32, n: Int32): Int32 {
+	@tcp.listen(s,p,n) >> Listener { 0 } | InvalidRange { 1 } | IoError { 2 } | OutOfMemory { 3 } | Unsupported { 4 }
+};
+connect = (p: Int32): Int32 {
+	@tcp.connect('127.0.0.1',p) >> Pending { 0 } | InvalidRange { 1 } | IoError { 2 } | OutOfMemory { 3 } | Unsupported { 4 }
+};
+port = (l: Listener): Int32 {
+	@tcp.localPort(l) >> Int32 { $ } | Closed { -2 } | Unsupported { -1 } | IoError { -3 }
+};
+finish = (h: Pending): Int32 {
+	@tcp.finishConnect(h) >> NativeHandle { 0 } | Closed { -2 } | IoError { -3 } | WouldBlock { -5 }
+		| Interrupted { -6 } | OutOfMemory { -7 } | Unsupported { -1 }
+};
+wait = (b: var Buffer<PollEntry>): Int32 {
+	poll(b,2000) >> Int32 { $ } | Error { -1 }
+};
+start = (b: var Buffer<PollEntry>, p: Int32) {
+	@tcp.connect('127.0.0.1',p) >> (h: own Pending) {
+		set(b,1,[handle=h,events=PollWrite,ready=0]); done
+	} | Error { 'start' >> out }
+};
+declined = (p: Int32) {
+	b = Buffer<PollEntry>(2);
+	start(b,p);
+	expect(wait(b) == 1);
+	get(b,1).handle >> Pending { expect(finish($) == -3); expect(finish($) == -2); done }
+		| NativeHandle { 'wrong' >> out } | Listener { 'wrong' >> out }
+};
+reset = (h: NativeHandle) {
+	buf = Buffer<Uint8>(8);
+	readInto(h,buf,0,1) >> IoError { 'reset' >> out } | Int32 { 'bad' >> out } | EndOfFile { 'bad' >> out }
+		| Closed { 'bad' >> out } | InvalidRange { 'bad' >> out } | Interrupted { 'bad' >> out } | WouldBlock { 'bad' >> out } | Unsupported { 'bad' >> out };
+	writeFrom(h,buf,0,1) >> IoError { 'broken' >> out } | Int32 { 'bad' >> out } | Closed { 'bad' >> out }
+		| InvalidRange { 'bad' >> out } | Interrupted { 'bad' >> out } | WouldBlock { 'bad' >> out } | Unsupported { 'bad' >> out }
+};
+accept = (l: Listener): Int32 {
+	@tcp.accept(l) >> NativeHandle { 0 } | Closed { -2 } | IoError { -3 } | WouldBlock { -5 }
+		| Interrupted { -6 } | OutOfMemory { -7 } | Unsupported { -1 }
+};
+saturate = (h: NativeHandle, bytes: Buffer<Uint8>, offset: Int32): Int32 {
+	writeFrom(h,bytes,offset,length(bytes) - offset) >> Int32 {
+		$ <= 0 ? -1 : saturate(h,bytes,offset + $)
+	} | WouldBlock { offset } | InvalidRange { -2 } | Closed { -3 } | IoError { -4 }
+		| Interrupted { -5 } | Unsupported { -6 }
+};
+send = (h: NativeHandle): Int32 {
+	buf = Buffer<Uint8>(1048576);
+	set(buf,1,Uint8(251));
+	set(buf,3,Uint8(42));
+	expect(writeFrom(h,buf,1,length(buf)) >> Int32 { false } | InvalidRange { true }
+		| WouldBlock { false } | IoError { false } | Closed { false } | Interrupted { false } | Unsupported { false });
+	next saturate(h,buf,1)
+};
+drain = (h: NativeHandle) {
+	buf = Buffer<Uint8>(1048576);
+	readInto(h,buf,1,length(buf) - 1) >> Int32 {
+		expect($ >= 3 && $ < length(buf) - 1);
+		expect(get(buf,1) == Uint8(251) && get(buf,2) == Uint8(0) && get(buf,3) == Uint8(42)); done
+	} | Error { 'drain' >> out }
+};
+pressure = (b: var Buffer<PollEntry>, client: own NativeHandle) {
+	sent = send(client);
+	expect(sent > 4 && sent < 1048576);
+	w = Buffer<PollEntry>(1);
+	set(w,0,[handle=client,events=PollWrite,ready=0]);
+	start(b,get(b,0).handle >> Listener { port($) } | Pending { 0 } | NativeHandle { 0 });
+	get(b,0).handle >> Listener {
+		@tcp.accept($) >> (h: own NativeHandle) {
+			set(b,3,[handle=h,events=PollRead,ready=0]); done
+		} | Error { 'stalled' >> out }
+	} | Pending { 'wrong' >> out } | NativeHandle { 'wrong' >> out };
+	expect(wait(b) >= 2);
+	expect((get(b,3).ready & PollRead) != 0);
+	get(b,2).handle >> NativeHandle { byte = Buffer<Uint8>(1); expect(readInto($,byte,0,1) >> Int32 { $ == 1 } | Error { false }); done }
+		| Listener { 'wrong' >> out } | Pending { 'wrong' >> out };
+	get(b,1).handle >> Pending {
+		@tcp.finishConnect($) >> NativeHandle {
+			get(b,0).handle >> Listener { expect(accept($) == 0); done } | Pending { 'wrong' >> out } | NativeHandle { 'wrong' >> out };
+			reset($)
+		} | Error { 'second' >> out }
+	} | Listener { 'wrong' >> out } | NativeHandle { 'wrong' >> out };
+	get(b,3).handle >> NativeHandle { drain($) } | Listener { 'wrong' >> out } | Pending { 'wrong' >> out };
+	expect(wait(w) == 1);
+	get(w,0).handle >> NativeHandle {
+		expect(writeFrom($,Buffer<Uint8>(1),0,1) >> Int32 { $ == 1 } | Error { false }); done
+	} | Listener { 'wrong' >> out } | Pending { 'wrong' >> out }
+};
+mixed = (l: own Listener) {
+	b = Buffer<PollEntry>(4);
+	expect(accept(l) == -6);
+	expect(accept(l) == -5);
+	start(b,port(l));
+	set(b,0,[handle=l,events=PollRead,ready=0]);
+	@fs.tryLock('pipe') >> (pipe: own NativeHandle) {
+		set(b,2,[handle=pipe,events=PollRead,ready=0]); done
+	} | Error { 'pipe' >> out };
+	get(b,1).handle >> Pending { expect(finish($) == -5); done } | Listener { 'wrong' >> out } | NativeHandle { 'wrong' >> out };
+	expect(wait(b) == 3);
+	get(b,1).handle >> Pending {
+		expect(finish($) == -7);
+		@tcp.finishConnect($) >> (client: own NativeHandle) {
+			pressure(b,client)
+		} | Error { 'finish' >> out }
+	} | Listener { 'wrong' >> out } | NativeHandle { 'wrong' >> out }
+};
+retry = (l: Listener) {
+	p = port(l);
+	expect(listen('127.0.0.1',p,1) == 2);
+	close(l) >> Int32 { expect($ == 0); done } | Error { 'close' >> out };
+	expect(connect(p) == 2);
+	loop >> (i: Int32) { i >= 100 ? break; declined(p) };
+	@tcp.listen('127.0.0.1',p,1) >> (h: own Listener) {
+		expect(port(l) == -2);
+		mixed(h)
+	} | Error { 'retry' >> out }
+};
+main {
+	expect(listen('x',0,1) == 1);
+	expect(listen('127.0.0.1${Char(0)}x',0,1) == 1);
+	expect(listen('127.0.0.1',0,0) == 1);
+	expect(listen('127.0.0.1',-1,1) == 1);
+	expect(listen('127.0.0.1',65536,1) == 1);
+	expect(connect(0) == 1);
+	expect(connect(65536) == 1);
+	@tcp.listen('127.0.0.1',0,1) >> Listener { retry($) } | Error { 'listen' >> out };
+	'ok' >> out
+}

@@ -33,8 +33,8 @@ main {
 	expect(get(b,2).ready == 0);
 	expect(wait(b,0) == 1);
 	bytes = Buffer<Uint8>(131072);
-	expect(readInto(get(b,2).handle,bytes,0,1) >> Int32 { $ == 1 } | Error { false });
-	expect(readInto(get(b,2).handle,bytes,0,1) >> EndOfFile { true } | Unsupported { false } | Closed { false } | InvalidRange { false } | Interrupted { false } | IoError { false } | WouldBlock { false } | Int32 { false });
+	get(b,2).handle >> NativeHandle { expect(readInto($,bytes,0,1) >> Int32 { $ == 1 } | Error { false }); done } | Pending { 'bad' >> out } | Listener { 'bad' >> out };
+	get(b,2).handle >> NativeHandle { expect(readInto($,bytes,0,1) >> EndOfFile { true } | Unsupported { false } | Closed { false } | InvalidRange { false } | Interrupted { false } | IoError { false } | WouldBlock { false } | Int32 { false }); done } | Pending { 'bad' >> out } | Listener { 'bad' >> out };
 	put(b,1,'drain',PollWrite);
 	expect(wait(b,0) == 2);
 	put(b,0,'invalid',0);
@@ -46,7 +46,7 @@ main {
 	put(c,0,'full',PollWrite);
 	expect(wait(c,0) == 0);
 	put(b,0,'drain',PollRead);
-	expect(readInto(get(b,0).handle,bytes,0,131072) >> Int32 { $ > 0 } | Error { false });
+	get(b,0).handle >> NativeHandle { expect(readInto($,bytes,0,131072) >> Int32 { $ > 0 } | Error { false }); done } | Pending { 'bad' >> out } | Listener { 'bad' >> out };
 	expect(wait(c,0) == 1);
 	expect(get(c,0).ready == PollWrite);
 	put(c,0,'broken',PollWrite);
