@@ -1653,6 +1653,18 @@ ${members.join('\n')}
 			if (!enabled) return { type: 'i32', operand: '-1' };
 			if (!handle) return unsupported(node);
 			runtime.add(referenceRuntime);
+			if (name === 'pollHost') {
+				const timeout = args[1];
+				const elem = handle.heap?.elem;
+				if (handle.heap?.family !== 'buffer' || !elem || !timeout) return unsupported(node);
+				const { fields, layout } = recordLayout(elem, node);
+				if (layout !== '{ ptr, i32, i32 }' || fields.map(([key]) => key).join() !== 'handle,events,ready' ||
+					!recordFields(fields[0]?.[1].heap).__handle) return unsupported(node);
+				runtime.add('declare ptr @malloc(i64)');
+				runtime.add('declare ptr @__errno_location()');
+				runtime.add(nativePoll);
+				return value('i32', `call i32 @gb.poll(ptr ${payload(handle.operand)}, i32 ${length(handle)}, i32 ${scalarArgument(timeout, 'i32', node)})`);
+			}
 			if (name === 'closeHost') {
 				runtime.add(nativeHandle);
 				return value('i32', `call i32 @gb.close(ptr ${handle.operand})`);
@@ -2625,6 +2637,119 @@ close:
 define internal void @gb.drop.handle(ptr %object) {
   call i32 @gb.close(ptr %object)
   ret void
+}`;
+
+const nativePoll = `%gb.pollfd = type { i32, i16, i16 }
+%gb.pollentry = type { ptr, i32, i32 }
+declare i32 @poll(ptr, i64, i32)
+define internal i32 @gb.poll(ptr %entries, i32 %length, i32 %timeout) {
+entry:
+  %n = zext i32 %length to i64
+  %bytes = mul i64 %n, 8
+  %large = icmp ugt i64 %bytes, 2147483647
+  %negative = icmp slt i32 %timeout, 0
+  %invalid = or i1 %large, %negative
+  %empty = icmp eq i32 %length, 0
+  %skip = or i1 %invalid, %empty
+  %initial = select i1 %invalid, i32 -4, i32 0
+  br i1 %skip, label %scan, label %allocate
+allocate:
+  %storage = call ptr @malloc(i64 %bytes)
+  %oom = icmp eq ptr %storage, null
+  %allocation = select i1 %oom, i32 -7, i32 0
+  br label %scan
+scan:
+  %fds = phi ptr [null, %entry], [%storage, %allocate]
+  %status = phi i32 [%initial, %entry], [%allocation, %allocate]
+  br label %loop
+loop:
+  %index = phi i64 [0, %scan], [%next, %advance]
+  %count = phi i64 [0, %scan], [%used, %advance]
+  %error = phi i32 [%status, %scan], [%result, %advance]
+  %done = icmp eq i64 %index, %n
+  br i1 %done, label %checked, label %load
+load:
+  %slot = getelementptr ptr, ptr %entries, i64 %index
+  %row = load ptr, ptr %slot
+  %unset = icmp eq ptr %row, null
+  br i1 %unset, label %advance, label %clear
+clear:
+  %data = getelementptr %gb.heap, ptr %row, i32 1
+  %ready = getelementptr %gb.pollentry, ptr %data, i32 0, i32 2
+  store i32 0, ptr %ready
+  %ok = icmp eq i32 %error, 0
+  br i1 %ok, label %validate, label %advance
+validate:
+  %handle = load ptr, ptr %data
+  %cell = getelementptr %gb.heap, ptr %handle, i32 1
+  %fd = load i32, ptr %cell
+  %closed = icmp eq i32 %fd, -1
+  %events = getelementptr %gb.pollentry, ptr %data, i32 0, i32 1
+  %mask = load i32, ptr %events
+  %bits = and i32 %mask, 5
+  %unknown = icmp ne i32 %bits, %mask
+  %none = icmp eq i32 %mask, 0
+  %bad = or i1 %unknown, %none
+  %range = select i1 %bad, i32 -4, i32 0
+  %code = select i1 %closed, i32 -2, i32 %range
+  %item = getelementptr %gb.pollfd, ptr %fds, i64 %count
+  store i32 %fd, ptr %item
+  %interest = getelementptr %gb.pollfd, ptr %item, i32 0, i32 1
+  %short = trunc i32 %mask to i16
+  store i16 %short, ptr %interest
+  %added = add i64 %count, 1
+  br label %advance
+advance:
+  %used = phi i64 [%count, %load], [%count, %clear], [%added, %validate]
+  %result = phi i32 [%error, %load], [%error, %clear], [%code, %validate]
+  %next = add i64 %index, 1
+  br label %loop
+checked:
+  %valid = icmp eq i32 %error, 0
+  br i1 %valid, label %wait, label %finish
+wait:
+  %rc = call i32 @poll(ptr %fds, i64 %count, i32 %timeout)
+  %failed = icmp slt i32 %rc, 0
+  br i1 %failed, label %failure, label %success
+success:
+  %timeoutReached = icmp eq i32 %rc, 0
+  br i1 %timeoutReached, label %finish, label %publish
+failure:
+  %location = call ptr @__errno_location()
+  %errno = load i32, ptr %location
+  %interrupted = icmp eq i32 %errno, 4
+  %failureCode = select i1 %interrupted, i32 -6, i32 -3
+  br label %finish
+publish:
+  %i = phi i64 [0, %success], [%inc, %step]
+  %j = phi i64 [0, %success], [%taken, %step]
+  %end = icmp eq i64 %j, %count
+  br i1 %end, label %finish, label %lookup
+lookup:
+  %address = getelementptr ptr, ptr %entries, i64 %i
+  %object = load ptr, ptr %address
+  %missing = icmp eq ptr %object, null
+  br i1 %missing, label %step, label %update
+update:
+  %revents = getelementptr %gb.pollfd, ptr %fds, i64 %j, i32 2
+  %flags = load i16, ptr %revents
+  %wide = zext i16 %flags to i32
+  %nval = and i32 %wide, 32
+  %invalidFd = icmp ne i32 %nval, 0
+  %reported = select i1 %invalidFd, i32 8, i32 %wide
+  %payload = getelementptr %gb.heap, ptr %object, i32 1
+  %target = getelementptr %gb.pollentry, ptr %payload, i32 0, i32 2
+  store i32 %reported, ptr %target
+  %consumed = add i64 %j, 1
+  br label %step
+step:
+  %taken = phi i64 [%j, %lookup], [%consumed, %update]
+  %inc = add i64 %i, 1
+  br label %publish
+finish:
+  %answer = phi i32 [%error, %checked], [%failureCode, %failure], [0, %success], [%rc, %publish]
+  call void @free(ptr %fds)
+  ret i32 %answer
 }`;
 
 const nativeNonblocking = `declare i32 @fcntl(i32, i32, ...)

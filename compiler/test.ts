@@ -5542,7 +5542,7 @@ main { recursive(2) >> out; generic(2) >> out }`);
 	});
 
 	s.test('disabled resource operations evaluate arguments once in order and return scalar -1', (a: TestApi) => {
-		const names = ['checkHost', 'closeHost', 'nonblockingHost', 'readIntoHost', 'writeFromHost'];
+		const names = ['checkHost', 'closeHost', 'nonblockingHost', 'readIntoHost', 'writeFromHost', 'pollHost'];
 		const index = `export out = (n: Int32) { out_buffer(n == -1 ? 'U' : n == 1 ? 'A' : 'B') };` + names.map(name => `
 			external ${name}: (h: Int32, n: Int32): Int32;
 			export ${name}Probe = (h: Int32, n: Int32): Int32 { ${name}(h, n) };`).join('');
@@ -5569,10 +5569,28 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		}
 	});
 
+	s.test('poll needs a mutable buffer and no disabled resource imports', (a: TestApi) => {
+		const program = Program();
+		const immutable = program.compile('export wait = (b: Buffer<PollEntry>) { poll(b,0) >> out }; main { }');
+		a.ok(immutable.errors.some(e => e.message.includes('cannot mutably borrow shared binding')));
+		const source = 'main { b = Buffer<PollEntry>(1); poll(b,0) >> out; length(b) >> out }';
+		const direct = program.compile(source);
+		a.assert(direct.bytes);
+		a.equalValues(WebAssembly.Module.imports(new WebAssembly.Module(direct.bytes)).map(i => i.name), ['out_buffer']);
+		for (const nativeOS of [undefined, 'darwin'] as const) {
+			for (const target of ['llvm', 'llvm-wasm'] as const) {
+				const result = program.compile(source, { target, nativeOS });
+				a.equalValues(result.errors, []);
+				a.assert(result.ir);
+				a.ok(!result.ir.includes('@poll(') && !result.ir.includes('@gb.poll('));
+			}
+		}
+	});
+
 	s.test('native resources are available only through trusted stdlib calls', (a: TestApi) => {
 		const program = Program();
 		for (const call of ["tryLockHost('x')", 'pipe()', 'check(1)', 'pipeHost()', 'checkHost(1)', 'closeHost(1)', 'handleStatus(0)',
-			'nonblockingHost(1)', 'readIntoHost(1)', 'writeFromHost(1)', 'transferStatus(0)'])
+			'nonblockingHost(1)', 'readIntoHost(1)', 'writeFromHost(1)', 'pollHost(1)', 'transferStatus(0)'])
 			a.ok(program.compile(`main { ${call} >> out }`).errors.some(e => e.message.includes('Identifier not defined')), call);
 		a.ok(program.compile('main { close(NativeHandle()) >> out }').errors.some(e => e.message.includes('opaque')));
 		const test = (body: string) => `#test { ${body} } export target = (): Int32 { 1 };`;

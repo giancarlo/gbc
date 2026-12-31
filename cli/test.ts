@@ -802,6 +802,50 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('poll borrows initialized entries and resumes after disabled waits', (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-poll-'));
+		const options = { cwd, encoding: 'utf8', timeout: 10000 } as const;
+		const cli = (...args: string[]) => execFileSync(process.execPath, [executable, ...args], options);
+		try {
+			writeFileSync(join(cwd, 'probe.gb'), `
+				arg = (): Int32 { 'arg' >> out; next 0 };
+				main {
+					b = Array<PollEntry>(8);
+					poll(b,arg()) >> Int32 { $ >> out } | Unsupported { 'unsupported' >> out }
+						| Closed { 'bad' >> out } | InvalidRange { 'bad' >> out } | Interrupted { 'bad' >> out }
+						| OutOfMemory { 'bad' >> out } | IoError { 'bad' >> out };
+					'after' >> out
+				}`);
+			const disabled = 'argunsupportedafter';
+			a.equal(cli('run', 'probe.gb'), disabled);
+			if (hasLinker) {
+				cli('build', '--llvm-wasm', 'probe.gb');
+				a.equal(cli('run', 'probe.wasm'), disabled);
+			}
+			cli('build', '--native', 'probe.gb');
+			a.equal(execFileSync(join(cwd, 'probe'), [], options), process.platform === 'linux' ? 'arg0after' : disabled);
+			if (process.platform === 'linux') {
+				const source = readFileSync(new URL('../../cli/test-poll.gb', import.meta.url), 'utf8');
+				const host = nativeToolchain(process.platform, process.arch);
+				const artifact = join(cwd, 'pipes');
+				const wrapper = new URL('../../cli/test-poll.c', import.meta.url).pathname;
+				const wrap = 'open flock close malloc calloc free poll'.split(' ').map(name => '-Wl,--wrap=' + name);
+				for (const debug of [false, true]) {
+					const result = Program({ debug }).compile(source, { target: 'llvm', nativeOS: 'linux' });
+					a.equalValues(result.errors, []);
+					a.assert(result.ir);
+					const object = artifact + '.o';
+					if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
+					compileObject(result.ir, '-mtriple=' + host.target, object);
+					execFileSync(host.command, [...host.args, wrapper, ...wrap, object, '-o', artifact]);
+					a.equal(execFileSync(artifact, [], options), 'ok');
+				}
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('checked GB pipe transfers preserve buffers and distinguish errors', (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-transfers-'));
 		const path = join(directory, 'transfer.gb');

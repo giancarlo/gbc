@@ -1,0 +1,70 @@
+put = (b: var Buffer<PollEntry>, i: Int32, path: String, mask: Int32) {
+	@fs.tryLock(path) >> (h: own NativeHandle) {
+		set(b,i,[handle=h,events=mask,ready=99]); done
+	} | Error { 'open failed' >> out }
+};
+wait = (b: var Buffer<PollEntry>, ms: Int32): Int32 {
+	poll(b,ms) >> Int32 { $ } | Closed { -2 } | InvalidRange { -4 } | Interrupted { -6 } | IoError { -3 } | Unsupported { -1 } | OutOfMemory { -7 }
+};
+expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out };
+cycle = () {
+	loop >> (i: Int32) {
+		b = Buffer<PollEntry>(1);
+		put(b,0,'cycle',PollRead);
+		expect(wait(b,0) == 1);
+		expect(wait(b,-1) == -4);
+		break
+	}
+};
+main {
+	b = Buffer<PollEntry>(3);
+	put(b,0,'stalled',PollRead);
+	expect(wait(b,2) == 0);
+	expect(get(b,0).ready == 0);
+	put(b,2,'ready',PollRead | PollWrite);
+	expect(wait(b,0) == 1);
+	expect(wait(b,83) == 1);
+	expect(get(b,2).ready == (PollRead | PollHangup));
+	expect(get(b,2).events == (PollRead | PollWrite));
+	expect(wait(b,80) == -6);
+	expect(get(b,2).ready == 0);
+	expect(wait(b,0) == 1);
+	expect(wait(b,81) == -3);
+	expect(get(b,2).ready == 0);
+	expect(wait(b,0) == 1);
+	bytes = Buffer<Uint8>(131072);
+	expect(readInto(get(b,2).handle,bytes,0,1) >> Int32 { $ == 1 } | Error { false });
+	expect(readInto(get(b,2).handle,bytes,0,1) >> EndOfFile { true } | Unsupported { false } | Closed { false } | InvalidRange { false } | Interrupted { false } | IoError { false } | WouldBlock { false } | Int32 { false });
+	put(b,1,'drain',PollWrite);
+	expect(wait(b,0) == 2);
+	put(b,0,'invalid',0);
+	expect(wait(b,99) == -4);
+	expect(get(b,2).ready == 0);
+	put(b,0,'invalid',65537);
+	expect(wait(b,99) == -4);
+	c = Buffer<PollEntry>(1);
+	put(c,0,'full',PollWrite);
+	expect(wait(c,0) == 0);
+	put(b,0,'drain',PollRead);
+	expect(readInto(get(b,0).handle,bytes,0,131072) >> Int32 { $ > 0 } | Error { false });
+	expect(wait(c,0) == 1);
+	expect(get(c,0).ready == PollWrite);
+	put(c,0,'broken',PollWrite);
+	expect(wait(c,0) == 1);
+	expect((get(c,0).ready & PollError) != 0);
+	put(c,0,'fail',PollRead);
+	expect(wait(c,82) == 1);
+	expect(wait(c,0) == -7);
+	expect(get(c,0).ready == 0);
+	expect(wait(c,0) == 1);
+	expect(close(get(c,0).handle) >> IoError { true } | Closed { false } | Unsupported { false } | Int32 { false });
+	put(b,0,'replacement',PollRead);
+	expect(wait(c,99) == -2);
+	expect(get(c,0).ready == 0);
+	put(c,0,'live',PollRead);
+	expect(wait(c,0) == 1);
+	expect(close(get(c,0).handle) >> Int32 { true } | Error { false });
+	expect(wait(c,99) == -2);
+	loop >> (i:Int32) { i >= 100 ? break; cycle() };
+	'ok' >> out
+}

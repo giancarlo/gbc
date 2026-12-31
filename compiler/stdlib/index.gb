@@ -273,3 +273,16 @@ export readInto = (h: NativeHandle, bytes: var Buffer<Uint8>, offset: Int32, cou
 export writeFrom = (h: NativeHandle, bytes: Buffer<Uint8>, offset: Int32, count: Int32): own TransferResult {
 	transferStatus(writeFromHost(h, bytes, offset, count))
 };
+
+export type PollEntry = [handle: NativeHandle, events: Int32, ready: Int32];
+export PollRead = 1;
+export PollWrite = 4;
+export PollError = 8;
+export PollHangup = 16;
+
+external pollHost: (entries: var Buffer<PollEntry>, timeoutMs: Int32): Int32;
+
+export poll = (entries: var Buffer<PollEntry>, timeoutMs: Int32): own Int32 | Unsupported | Closed | InvalidRange | Interrupted | OutOfMemory | IoError {
+	n = pollHost(entries, timeoutMs);
+	next n >= 0 ? n : n == -4 ? InvalidRange() : n == -6 ? Interrupted() : n == -7 ? OutOfMemory() : handleStatus(n)
+};
