@@ -7091,18 +7091,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (!stage) return BaseTypes.Void;
 
 		if (stage.kind === '.') {
-			const intrinsic = resolveStaticMemberFn(stage);
+			const member = resolveStaticMemberFn(stage);
 			const field = stage.children[1];
-			if (
-				intrinsic &&
-				intrinsic.flags & Flags.Intrinsic &&
-				field.kind === 'ident'
-			)
-				return driveIntrinsicStage(
-					field,
-					intrinsic,
-					inputType,
+			if (member && field.kind === 'ident')
+				return driveNamedOrUnionStage(
+					{ ...field, symbol: member },
 					rest,
+					inputType,
 					fn,
 				);
 			const outType = emitHostStage(stage, fn);

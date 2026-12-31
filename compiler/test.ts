@@ -5599,6 +5599,23 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		return out;
 	};
 
+	s.test('direct Wasm calls GB module functions as pipe stages', (a: TestApi) => {
+		for (const port of ['@tcp.localPort(h)', 'h >> @tcp.localPort']) {
+			const result = Program().compile(`main {
+				@tcp.listen('127.0.0.1',0,1) >> (h: own Listener) {
+					${port} >> Int32 { 'ok' >> out } | Error { 'error' >> out }
+				} | Error { 'error' >> out }
+			}`);
+			a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+			const imports = WebAssembly.Module.imports(new WebAssembly.Module(result.bytes));
+			a.ok(!imports.some(i => i.name.includes('localPort')));
+			const output: string[] = [];
+			runWasm(result.bytes, value => output.push(value));
+			a.equal(output.join(''), 'error');
+		}
+		a.equalValues(runEmissionProgram(a, 'main { 0.0 >> @math.cos >> out }'), ['1']);
+	});
+
 	s.test('TCP roles are opaque, distinct and preserved through ownership and dispatch', (a: TestApi) => {
 		const program = Program();
 		const reject = (source: string, reason: string) =>
@@ -5623,6 +5640,9 @@ main { recursive(2) >> out; generic(2) >> out }`);
 				} | Error { 'error' >> out }
 			}`;
 		reject(invalid, '"Pending" is not assignable to parameter of type "Listener"');
+		reject("export use = (h: Pending) { h >> @tcp.localPort >> Int32 { $ >> out } | Error { 'error' >> out } }; main {}",
+			'pipe stage does not consume "Pending"');
+		reject("main { 1 >> @tcp.localPortHost >> out }", 'Property "localPortHost" does not exist');
 		reject("main { @tcp.connectedHost(1) >> out }", 'connectedHost');
 	});
 
