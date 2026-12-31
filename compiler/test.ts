@@ -5698,10 +5698,44 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		}
 	});
 
-	s.test('poll needs a mutable buffer and no disabled resource imports', (a: TestApi) => {
+	s.test('mutable buffer diagnostics across call and pipe forms', (a: TestApi) => {
+		const failures: string[] = [];
+		const shared = 'cannot mutably borrow shared binding "b"';
+		for (const { name, element, args, result } of [
+			{ name: 'set', element: 'Int32', args: '0,1', result: '' },
+			{ name: 'poll', element: 'PollEntry', args: '0', result: ' >> out' },
+		]) {
+			const call = (buffer: string) => `${name}(${buffer},${args})${result}`;
+			for (const mode of ['var ', '']) {
+				const entry = (body: string) =>
+					`export f = (b: ${mode}Buffer<${element}>) { ${body} }; main { }`;
+				const thread = `b -> ${name}(${args})${result || ' -> length() >> out'}`;
+				for (const [form, source, diagnostic] of [
+					['direct', entry(call('b')), shared],
+					['threaded', entry(thread), 'a `var` thread stage requires a mutable carrier'],
+					['inline', entry(`b >> { ${call('$')}; done }`), 'a `var` parameter requires a mutable binding'],
+					['specialized', `probe = <T>(b: ${mode}T) { ${call('b')} }; ${entry('probe(b)')}`, shared],
+				] as const) {
+					const expected = mode ? 'Wasm without diagnostics' : diagnostic;
+					const label = `${name}/${form}/${mode ? 'mutable' : 'shared'}: expected ${expected}`;
+					try {
+						const { bytes, errors } = Program().compile(source);
+						const messages = errors.map(e => e.message);
+						if (mode ? bytes && !errors.length : !bytes && messages.length === 1 && messages[0] === diagnostic)
+							continue;
+						const output = bytes ? 'Wasm' : 'no Wasm';
+						failures.push(`${label}; got ${output}: ${messages.join('; ') || 'no diagnostics'}`);
+					} catch (error) {
+						failures.push(`${label}; threw ${String(error)}`);
+					}
+				}
+			}
+		}
+		a.ok(!failures.length, failures.join('\n'));
+	});
+
+	s.test('poll needs no disabled resource imports', (a: TestApi) => {
 		const program = Program();
-		const immutable = program.compile('export wait = (b: Buffer<PollEntry>) { poll(b,0) >> out }; main { }');
-		a.ok(immutable.errors.some(e => e.message.includes('cannot mutably borrow shared binding')));
 		const source = 'main { b = Buffer<PollEntry>(1); poll(b,0) >> out; length(b) >> out }';
 		const direct = program.compile(source);
 		a.assert(direct.bytes);
