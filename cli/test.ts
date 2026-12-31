@@ -1004,7 +1004,7 @@ export ok = (n: Int32): Int32 { n };`);
 			const host = nativeToolchain('linux', process.arch);
 			const artifact = join(cwd, 'tcp');
 			const wrapper = new URL('../../cli/test-tcp.c', import.meta.url).pathname;
-			const wrap = 'malloc calloc free socket connect getpeername accept4 close open flock openat listen unlink'.split(' ').map(name => '-Wl,--wrap=' + name);
+			const wrap = 'malloc calloc free socket connect getpeername accept4 close open flock openat listen unlink fcntl'.split(' ').map(name => '-Wl,--wrap=' + name);
 			for (const fixture of ['tcp', 'tcp-faults', 'unix-faults']) {
 				const faults = fixture === 'tcp-faults';
 				const unix = fixture === 'unix-faults';

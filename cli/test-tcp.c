@@ -3,7 +3,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <string.h>
@@ -18,11 +20,14 @@ int __real_connect(int, const struct sockaddr *, socklen_t);
 int __real_getpeername(int, struct sockaddr *, socklen_t *);
 int __real_accept4(int, struct sockaddr *, socklen_t *, int);
 int __real_close(int);
+int __real_fcntl(int, int, ...);
 int __real_openat(int, const char *, int, ...);
 int __real_listen(int, int);
 int __real_unlink(const char *);
 static int unix_faults, failed_listen, failed_unlink;
 static struct stat original;
+static struct rlimit original_limit;
+static int limited_fd = -1;
 
 static void stale(const char *path) {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -39,6 +44,12 @@ __attribute__((constructor)) static void setup(void) {
 	assert(!mkdir("dir", 0700));
 	assert(!__real_close(__real_openat(AT_FDCWD, "file", O_CREAT | O_WRONLY, 0600)));
 	assert(!symlink("file", "link"));
+	assert(!getrlimit(RLIMIT_NOFILE, &original_limit));
+	limited_fd = __real_socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(limited_fd >= 0 && !__real_close(limited_fd));
+	struct rlimit limit = original_limit;
+	limit.rlim_cur = limited_fd + 1;
+	assert(!setrlimit(RLIMIT_NOFILE, &limit));
 }
 
 static int live, descriptors, connects, accepted, attempts, checks, fail, reuse = -1;
@@ -74,6 +85,18 @@ static int track(int fd) {
 	return fd;
 }
 
+int __wrap_fcntl(int fd, int cmd, ...) {
+	if (cmd == F_GETFL || cmd == F_GETFD) return __real_fcntl(fd, cmd);
+	assert(cmd == F_DUPFD_CLOEXEC || cmd == F_SETFL);
+	va_list args;
+	va_start(args, cmd);
+	int arg = va_arg(args, int);
+	va_end(args);
+	int rc = __real_fcntl(fd, cmd, arg);
+	if (cmd == F_DUPFD_CLOEXEC && rc >= 0) return track(rc);
+	return rc;
+}
+
 int __wrap_socket(int domain, int type, int protocol) {
 	int fd = track(__real_socket(domain, type, protocol));
 	if (reuse >= 0) {
@@ -86,6 +109,13 @@ int __wrap_socket(int domain, int type, int protocol) {
 int __wrap_close(int fd) {
 	assert(!__real_close(fd));
 	descriptors--;
+	if (fd == limited_fd) {
+		struct stat st;
+		assert(!descriptors);
+		assert(lstat("limited", &st) && errno == ENOENT);
+		assert(!setrlimit(RLIMIT_NOFILE, &original_limit));
+		limited_fd = -1;
+	}
 	if (faults() && !connects) reuse = fd;
 	return 0;
 }
@@ -190,6 +220,7 @@ __attribute__((destructor)) static void verify(void) {
 	assert(!live && !descriptors && !fail);
 	if (unix_faults) {
 		struct stat st;
+		assert(limited_fd == -1);
 		assert(accepted >= 100 && connects >= 200 && failed_listen == 2 && failed_unlink == 1);
 		assert(!lstat("stale", &st) && S_ISSOCK(st.st_mode));
 		assert(!lstat("file", &st) && S_ISREG(st.st_mode));

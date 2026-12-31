@@ -1619,7 +1619,7 @@ ${members.join('\n')}
 							useSocket(operation);
 							runtime.add(nativeUnixSocket(closeOnExec));
 							runtime.add(nativeUnixOperation(operation));
-							if (operation === 'bind') runtime.add(nativeUnixCleanup);
+							if (operation === 'bind') runtime.add(nativeFcntl).add(nativeUnixCleanup);
 							fd = register(`call i32 @gb.unix.${operation}(ptr ${source}, i32 ${length(input)}, ptr ${payload(cell.operand)})`);
 							break;
 						}
@@ -1735,7 +1735,7 @@ ${members.join('\n')}
 				case 'checkHost':
 					return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
 				case 'nonblockingHost':
-					runtime.add(nativeNonblocking);
+					runtime.add(nativeFcntl).add(nativeNonblocking);
 					return value('i32', `call i32 @gb.nonblocking(i32 ${fd})`);
 				case 'readIntoHost': case 'writeFromHost':
 					return emitTransfer(name === 'readIntoHost' ? 'read' : 'write', node, fd, args);
@@ -2863,8 +2863,8 @@ finish:
 }`;
 
 const nonblocking = 0o4000;
-const nativeNonblocking = `declare i32 @fcntl(i32, i32, ...)
-define internal i32 @gb.nonblocking(i32 %fd) {
+const nativeFcntl = `declare i32 @fcntl(i32, i32, ...)`;
+const nativeNonblocking = `define internal i32 @gb.nonblocking(i32 %fd) {
   %closed = icmp eq i32 %fd, -1
   br i1 %closed, label %stale, label %get
 stale:
@@ -3697,6 +3697,12 @@ open:
 
 function nativeUnixOperation(op: 'bind' | 'connect') {
 	const noFollowArm64 = 0o100000, noFollowX64 = 0o400000;
+	const dupFdCloexec = 1030;
+	const reserve = `  %reserve = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 ${dupFdCloexec}, i32 0)
+  %available = icmp sge i32 %reserve, 0
+  br i1 %available, label %bind, label %error
+bind:
+`;
 	const pin = `  %path = getelementptr i8, ptr %addr, i32 2
   %pin = call i32 (i32, ptr, i32, ...) @openat(i32 -100, ptr %path, i32 ${0o10000000 | noFollowArm64 | noFollowX64 | 0o2000000})
   %pinned = icmp sge i32 %pin, 0
@@ -3715,9 +3721,9 @@ save:
   %failed = icmp slt i32 %fd, 0
   br i1 %failed, label %result, label %start
 start:
-  %size = add i32 %length, 3
+${op === 'bind' ? reserve : ''}  %size = add i32 %length, 3
   %rc = call i32 @${op}(i32 %fd, ptr %addr, i32 %size)
-  %ok = icmp eq i32 %rc, 0
+${op === 'bind' ? '  call i32 @close(i32 %reserve)\n' : ''}  %ok = icmp eq i32 %rc, 0
   br i1 %ok, label %success, label %error
 success:
 ${op === 'bind' ? pin : ''}  br label %result
