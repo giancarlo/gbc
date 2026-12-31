@@ -9318,6 +9318,17 @@ main { b = Buffer<String>(1); set(b, 0, 'value'); ${call} }`;
 			}
 			checkBorrowedCall(a, inspect("b -> inspect('safe') -> length() >> out"), ['safe', '1']);
 			checkBorrowedCall(a, inspect("b -> set(0, 'new') -> inspect('safe') -> length() >> out"), ['safe', '1']);
+			const replace = "inspect = (b: var Buffer<String>, value: String) { set(b, 0, 'new'); value >> out }";
+			for (const [call, expected] of [
+				['inspect(b, alias)', ['original1']],
+				['b -> inspect(alias) -> length() >> out', ['original1', '1']],
+			] as const) {
+				const result = Program().compile(inspect(`alias = get(b, 0); ${call}`, replace));
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 2')), call);
+				checkBorrowedCall(a, inspect(`other = Buffer<String>(1); set(other, 0, 'original\${1}'); alias = get(other, 0); ${call}`, replace),
+					[...expected]);
+			}
 			const size = 'size = (n: Int32, b: var Buffer<String>, value: String): Int32 { length(value) + n }';
 			a.compileError({
 				src: inspect('(1, b) -> size(get(b, 0)) >> out', size),
@@ -9326,7 +9337,12 @@ main { b = Buffer<String>(1); set(b, 0, 'value'); ${call} }`;
 			checkBorrowedCall(a, inspect("(1, b) -> size('safe') >> out", size), ['5']);
 		});
 		p('Copy arguments read the pre-mutation value in ordinary and threaded calls.', a => {
-			for (const call of ['write(b, get(b, 0)); get(b, 0)', 'b -> write(get(b, 0)) -> get(0)'])
+			for (const call of [
+				'write(b, get(b, 0)); get(b, 0)',
+				'b -> write(get(b, 0)) -> get(0)',
+				'alias = get(b, 0); write(b, alias); get(b, 0)',
+				'alias = get(b, 0); b -> write(alias) -> get(0)',
+			])
 				checkBorrowedCall(a, `write = (b: var Buffer<Int32>, value: Int32) { set(b, 0, 9); value >> out };
 main { b = Buffer<Int32>(1); set(b, 0, 3); ${call} >> out }`, ['3', '9']);
 		});

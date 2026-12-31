@@ -977,7 +977,7 @@ export function checker({
 					i !== mutableIndex &&
 					arg &&
 					!isCopyType(resolver(arg)) &&
-					referencesSymbol(arg, symbol)
+					(referencesSymbol(arg, symbol) || (arg.kind === 'ident' && borrowOrigins(arg).includes(symbol)))
 				)
 					error(
 						`mutable borrow of "${symbol.name ?? ''}" overlaps argument ${i + 1}`,
