@@ -2394,7 +2394,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileArgument(arg: Node, fn: FuncBuilder, drops: ComparisonDrops | undefined, param?: GbcSymbol, projection?: RecordType): Type {
 		const target = projection ?? param?.type;
-		if (param?.ownership !== 'own') return compileComparisonValue(arg, fn, drops);
+		if (param?.ownership !== 'own') return compileValueExpr(arg, fn, drops);
 		const inferred = inferType(arg, fn);
 		if (target?.kind !== 'type' || !hasHandle(target)) return compileStored(arg, inferred, fn, drops);
 		const expected = target.family === 'union' && !isUnionType(inferred)

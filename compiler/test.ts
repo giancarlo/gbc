@@ -4745,6 +4745,52 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 		a.equal(run.pages, 1);
 	});
 
+	s.test('passes union dispatch results to calls across stdout failure and retry', (a: TestApi) => {
+		const result = Program().compile(`expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out };
+		main { b = Buffer<Uint8>(1); expect(stdout(b) >> Int32 { $ == 1 } | Error { false }) }`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		let writes = 0;
+		const output: string[] = [];
+		const { main } = instantiateWasm(result.bytes, undefined, {
+			stdout(bytes) {
+				if (bytes.length === 1) {
+					if (++writes === 2) throw new Error('write failed');
+				} else output.push(new TextDecoder().decode(bytes));
+				return bytes.length;
+			},
+		}).exports;
+		a.assert(main);
+		main();
+		a.equalValues(output, []);
+		main();
+		a.equalValues(output, ['bad']);
+		main();
+		a.equalValues(output, ['bad']);
+		a.equal(writes, 3);
+	});
+
+	s.test('stages named pipeline arguments without changing subsequent statement dispatch', (a: TestApi) => {
+		const result = Program().compile(`check = (ok: Bool, expected: Bool = true) {
+			ok >> Bool { $ != expected ? 'bad' } >> out
+		};
+		main {
+			b = Buffer<Uint8>(1);
+			check(ok = stdout(b) >> Int32 { $ == 1 } | Error { false });
+			empty = Buffer<Uint8>(0);
+			check(stdout(empty) >> Int32 { $ == 1 } | Error { true }, false);
+			stdout(empty) >> Int32 { 'done' >> out } | Error { 'failed' >> out }
+		}`);
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+		const output: string[] = [];
+		runWasm(result.bytes, undefined, {
+			stdout(bytes) {
+				output.push(new TextDecoder().decode(bytes));
+				return bytes.length;
+			},
+		});
+		a.equalValues(output, ['\0', 'done']);
+	});
+
 	s.test('transfers loop ownership to direct and overloaded writer stages', (a: TestApi) => {
 		for (const extra of ['', " | (n: Int32): Void { n >> out }"]) {
 			const result = Program().compile(`consume = (chunk: own Buffer<Uint8>): Void {
