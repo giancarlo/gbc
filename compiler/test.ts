@@ -10034,6 +10034,34 @@ export clear = <T>(b:T) { alias = pick(b); ${use} };`;
 		}
 	});
 
+	s.test('var field arguments use the record initializer overload selected per specialization', a => {
+		const borrowed = '(x: State): State { x } | (x): own State { [buffer = Buffer<Int32>(1)] }';
+		const owned = '(x: State): own State { [buffer = Buffer<Int32>(1)] } | (x): State { x }';
+		const shared = ['cannot mutably borrow shared binding "alias"'];
+		for (const [use, writer] of [
+			['set(alias.buffer,0,7)', ''],
+			['write(alias.buffer)', 'write = (target: var Buffer<Int32>) { set(target,0,7) };'],
+		] as const) {
+			function check(pick: string, calls: string, expected: string[], signature = '<T>(b:T)') {
+				const source = `type State = [buffer: Buffer<Int32>];
+pick = ${pick}; ${writer}
+clear = ${signature} { alias = pick(b); ${use} };
+main { state: State = [buffer = Buffer<Int32>(1)]; ${calls}; get(state.buffer,0) >> out }`;
+				for (const target of ['wasm', 'llvm'] as const) {
+					const result = Program().compile(source, { target });
+					a.equalValues(result.errors.map(e => e.message), expected);
+				}
+			}
+			check(borrowed, 'clear(state)', shared);
+			check(owned, 'clear(state)', []);
+			check(borrowed, 'clear(state)', shared, '(b: State)');
+			check(owned, 'clear(state)', [], '(b: State)');
+			check(borrowed, 'clear(1)', []);
+			check(borrowed, 'clear(1); clear(state)', shared);
+			check(borrowed, 'clear(state); clear(1)', shared);
+		}
+	});
+
 	s.test('emits typed WebAssembly SIMD operations', (a: TestApi) => {
 	const source = `twice = (value: Vector<Float32>): Vector<Float32> { value + value };
 identity = <T>(value: T): T { value };

@@ -906,7 +906,13 @@ export function checker({
 		}
 	}
 
+	function fieldRoot(arg: Node | undefined) {
+		while (arg?.kind === '.') arg = arg.children[0];
+		return arg;
+	}
+
 	function deferredInitializer(arg: Node | undefined) {
+		arg = fieldRoot(arg);
 		if (arg?.kind !== 'ident' || arg.symbol.definition?.kind !== 'def') return;
 		const value = collapsedValue(arg.symbol.definition.value);
 		if (value.kind !== 'call') return;
@@ -926,7 +932,7 @@ export function checker({
 		initializer = threaded ? undefined : deferredInitializer(arg),
 	): Symbol | undefined {
 		const position = arg;
-		while (arg?.kind === '.') arg = arg.children[0];
+		arg = fieldRoot(arg);
 		if (!arg || arg.kind !== 'ident' || arg.symbol.kind !== 'variable') {
 			if (threaded) return;
 			error('a `var` parameter requires a mutable binding', position ?? node);
