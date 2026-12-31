@@ -9127,7 +9127,7 @@ a = {
 		},
 	);
 
-	h('Assignment', ({ ast, rule, compileError, testBlock }) => {
+	h('Assignment', ({ ast, rule, compileError, testBlock, p }) => {
 		compileError({
 			p: 'An immutable Copy local is redundant when every reference occurs in the immediately following statement and its other inputs are Copy values; repeated references in that statement use one piped value.',
 			src: `double = (n: Int32): Int32 {
@@ -9293,11 +9293,38 @@ export target = (): Int32 {
 }`,
 			out: [],
 		});
-		compileError({
-			p: 'A mutable borrow cannot overlap another argument that remains borrowed from the same owner.',
-			src: `inspect = (b: var Buffer<String>, value: String) { value >> out };
-main { b = Buffer<String>(1); set(b, 0, 'value'); inspect(b, get(b, 0)) }`,
-			expected: 'overlaps argument',
+		p('Mutable arguments cannot overlap non-Copy borrows in ordinary or threaded calls.', a => {
+			const inspect = (call: string, stage = 'inspect = (b: var Buffer<String>, value: String) { value >> out }') => `${stage};
+main { b = Buffer<String>(1); set(b, 0, 'value'); ${call} }`;
+			for (const call of [
+				'inspect(b, get(b, 0))',
+				'b -> inspect(get(b, 0)) -> length() >> out',
+				"b -> set(0, 'new') -> inspect(get(b, 0)) -> length() >> out",
+			]) {
+				const result = Program().compile(inspect(call));
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 2')), call);
+			}
+			checkBorrowedCall(a, inspect("b -> inspect('safe') -> length() >> out"), ['safe', '1']);
+			checkBorrowedCall(a, inspect("b -> set(0, 'new') -> inspect('safe') -> length() >> out"), ['safe', '1']);
+			const size = 'size = (n: Int32, b: var Buffer<String>, value: String): Int32 { length(value) + n }';
+			a.compileError({
+				src: inspect('(1, b) -> size(get(b, 0)) >> out', size),
+				expected: 'mutable borrow of "b" overlaps argument 3',
+			});
+			checkBorrowedCall(a, inspect("(1, b) -> size('safe') >> out", size), ['5']);
+		});
+		p('Copy arguments read the pre-mutation value in ordinary and threaded calls.', a => {
+			for (const call of ['write(b, get(b, 0)); get(b, 0)', 'b -> write(get(b, 0)) -> get(0)'])
+				checkBorrowedCall(a, `write = (b: var Buffer<Int32>, value: Int32) { set(b, 0, 9); value >> out };
+main { b = Buffer<Int32>(1); set(b, 0, 3); ${call} >> out }`, ['3', '9']);
+		});
+		p('Mutable thread inputs must be distinct from other mutable arguments.', a => {
+			const pair = (other: string) => `write = (a: var Buffer<Int32>, b: var Buffer<Int32>) { set(a, 0, 1); set(b, 0, 2) };
+main { a = Buffer<Int32>(1); b = Buffer<Int32>(1); a -> write(${other}) -> get(0) >> out; get(b, 0) >> out }`;
+			a.compileError({ src: pair('a'), expected: 'mutable borrow of "a" overlaps another argument' });
+			checkBorrowedCall(a, pair('b'), ['1', '2']);
+			checkBorrowedCall(a, 'main { Buffer<Int32>(1) -> set(0, 7) -> get(0) >> out }', ['7']);
 		});
 		testBlock({
 			p: 'An explicit `var` result preserves mutable access derived from any mutable parameter.',

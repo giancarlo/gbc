@@ -883,14 +883,15 @@ export function checker({
 		);
 	}
 
-	function mutableArgRoot(arg: Node | undefined, node: Node): Symbol | undefined {
+	function mutableArgRoot(arg: Node | undefined, node: Node, threaded: boolean): Symbol | undefined {
 		const position = arg;
 		while (arg?.kind === '.') arg = arg.children[0];
 		if (!arg || arg.kind !== 'ident' || arg.symbol.kind !== 'variable') {
+			if (threaded) return;
 			error('a `var` parameter requires a mutable binding', position ?? node);
 			return;
 		}
-		if (mutableSymbol(arg.symbol)) return arg.symbol;
+		if (threaded || mutableSymbol(arg.symbol)) return arg.symbol;
 		error(`cannot mutably borrow shared binding "${arg.symbol.name}"`, arg);
 	}
 
@@ -916,10 +917,10 @@ export function checker({
 		deferOverlap = false,
 	): void {
 		const roots = new Map<Symbol, number>();
-		for (let i = threadArgCount; i < args.length; i++) {
+		for (let i = 0; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const arg = args[i];
-			const root = mutableArgRoot(arg, node);
+			const root = mutableArgRoot(arg, node, i < threadArgCount);
 			if (!root) continue;
 			const previous = roots.get(root);
 			if (previous !== undefined)
