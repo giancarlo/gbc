@@ -2414,6 +2414,18 @@ main { divide(Int64(7), Uint32(2)) >> Int64 { $ } | Error { Int64(0) } >> out }`
 		a.equal(wideConversion.maximum, 2 ** 64);
 		a.equalValues(unchanged(), []);
 	});
+	s.test('generic multi-emit calls preserve tagged arguments across emissions', (a: TestApi) => {
+		const probe = 'probe = <T>(x: T) { x, x };';
+		const divide = 'divide = (n: Int32): Int32 | DivByZero | NumericOverflow { 3 / n };';
+		const dispatch = 'Int32 { $ } | DivByZero { 7 } | NumericOverflow { 8 }';
+		checkBorrowedCall(a, `${probe} ${divide} main { probe(divide(3)) >> out }`, ['1', '1']);
+		checkBorrowedCall(a, `${probe} ${divide}
+main {
+	probe(divide(0)) >> ${dispatch} >> out;
+	probe(divide(3)) >> ${dispatch} >> out
+}`, ['7', '7', '1', '1']);
+		checkBorrowedCall(a, `${probe} main { probe(1) >> out }`, ['1', '1']);
+	});
 	s.test('anonymous division keeps the lexical function without a file', (a: TestApi) => {
 		const source = `divide = (a: Int32, b: Int32): Int32 | DivByZero | NumericOverflow { a / b };
 main { divide(1, 0) >> out }`;

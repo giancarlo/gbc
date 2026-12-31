@@ -6053,10 +6053,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		) {
 			environment.types.set(pSym, parameterType = argType);
 		}
-		const localIdx = allocLocal(fn, gbcToWasm(parameterType));
-		fn.body.push(OP_LOCAL_SET);
-		uleb128(localIdx, fn.body);
-		fn.paramMap.set(pSym, localIdx);
+		const { localIdx } = bindStageLocal(p, parameterType, fn);
 		trackInlineOwned(p, argNode, argType, localIdx, ownArgs, ownedInFlag, fn);
 	}
 
