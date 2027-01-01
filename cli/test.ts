@@ -768,6 +768,17 @@ main { lib.value() >> out }`);
 		}
 	}
 
+	s.test('inline record pipes reorder only complete label matches across targets', a => {
+		checkTargets(a, `main {
+	[a=41,b='ok'] >> (b: Int32,x: String) { b >> out; x >> out };
+	[a=12,b=34] >> (b,x) { b >> out; x >> out };
+	[a=56,b=78] >> (x,a) { x >> out; a >> out };
+	[a=90,b='yes'] >> (b,a) { b >> out; a >> out };
+	[a=[v=41],b=[v=42]] >> (b,a) { b.v >> out; a.v >> out };
+	[a=[v=13],b=[v=24]] >> (x,a) { x.v >> out; a.v >> out }
+}`, '41ok12345678yes9042411324');
+	});
+
 	s.test('dispatches named subunions in streams and values across targets', a => {
 		checkTargets(a, `type Choice = Unsupported | OutOfMemory;
 make = (n: Int32): own Choice | Int32 { n == 1 ? Unsupported() : n == 2 ? OutOfMemory() : 3 };

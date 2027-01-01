@@ -6370,6 +6370,8 @@ main { }`).errors.map(error => error.message);
 			'export f = () { b = Buffer<Row>(1); [0,0] >> (i:Int32,j:Int32) { unset(b,i+j); done } }',
 			'export f = () { b = Buffer<Row>(1); [0,0,0] >> (i,j) { unset(b,i+j.0+j.1); done } }',
 			'export f = () { b = Buffer<Row>(1); [j=1,i=0] >> (i:Int32,j:Int32) { j >> out; unset(b,i); done } }',
+			'export f = () { b = Buffer<Row>(1); [x=0,i=1] >> (i:Int32,j:Int32) { j >> out; unset(b,i); done } }',
+			'type Point = [x:Int32,y:Int32]; export f = () { b = Buffer<Row>(1); Point([y=1,x=0]) >> (x,j) { j >> out; unset(b,x); done } }',
 			'type Point = [x:Int32,y:Int32]; export f = () { b = Buffer<Row>(1); p = Point([x=0,y=0]); p >> (x:Int32,y:Int32) { x >> out; unset(b,y); done } }',
 			"export f = () { b = Buffer<Row>(2); unset(b,length('a')) }",
 			"export f = () { b = Buffer<Row>(2); unset(b,length(void)) }",
@@ -6519,6 +6521,8 @@ main { }`).errors.map(error => error.message);
 			['export f = () { b = Buffer<Row>(1); [1,0] >> (i:Int32,j:Int32) { unset(b,i+j); done } }', 'less than buffer capacity'],
 			['export f = () { b = Buffer<Row>(1); [0,0,1] >> (i,j) { unset(b,i+j.0+j.1); done } }', 'less than buffer capacity'],
 			['export f = () { b = Buffer<Row>(1); [j=0,i=1] >> (i:Int32,j:Int32) { j >> out; unset(b,i); done } }', 'less than buffer capacity'],
+			['export f = () { b = Buffer<Row>(1); [x=1,i=0] >> (i:Int32,j:Int32) { j >> out; unset(b,i); done } }', 'less than buffer capacity'],
+			['type Point = [x:Int32,y:Int32]; export f = () { b = Buffer<Row>(1); Point([y=0,x=1]) >> (x,j) { j >> out; unset(b,x); done } }', 'less than buffer capacity'],
 			['type Point = [x:Int32,y:Int32]; export f = () { b = Buffer<Row>(1); p = Point([x=0,y=1]); p >> (x:Int32,y:Int32) { x >> out; unset(b,y); done } }', 'less than buffer capacity'],
 			["export f = () { b = Buffer<Row>(2); unset(b,length([x=1,y=2])) }", 'less than buffer capacity'],
 			["export f = () { b = Buffer<Row>(2); unset(b,length('é')) }", 'less than buffer capacity'],
@@ -7823,6 +7827,15 @@ main {
 			a.equalValues(out, ['7', '1', 'true', '2', 'false']);
 		},
 	);
+
+	s.test('partial inline pipe labels bind by position', (a: TestApi) => {
+		const source = "main { [a=41,b='ok'] >> (b: Int32,x: String) { b >> out; x >> out } }";
+		checkBorrowedCall(a, source, ['41', 'ok']);
+		const bad = Program().compile(source.replace('b: Int32', 'b: String'));
+		a.equalValues(bad.errors.map(e => e.message), [
+			'stage parameter of type "String" is not assignable from "Int32"',
+		]);
+	});
 
 	s.test('inline pipe slots bind reordered record types by label', (a: TestApi) => {
 		const program = Program();

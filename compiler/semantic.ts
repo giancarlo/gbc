@@ -1,4 +1,4 @@
-import { astDispatchArms, text, type NumericOperationFacts } from '@cxl/gbc.sdk';
+import { astDispatchArms, inlinePipeOrder, text, type NumericOperationFacts } from '@cxl/gbc.sdk';
 
 import { childNodes } from './node.js';
 import type { CompilerAstContext, InfixNode, Node, NodeMap } from './node.js';
@@ -1240,9 +1240,14 @@ export function createSemanticContext(
 		}
 	}
 
-	function stageBindings(input: Node, parameters: Symbol[]) {
+	function stageBindings(input: Node, type: Type, parameters: Symbol[]) {
 		const source = recordInitializer(initializer(input));
-		const items = source?.kind === 'data' ? dataItems(source) : [input];
+		const values = source?.kind === 'data' ? dataItems(source) : [input];
+		const labels = values.map((item, i) => item.kind === 'propdef' ? item.symbol.name : String(i));
+		const keys = type.kind === 'type' && type.family === 'data' ? dataMemberKeys(type.members) : labels;
+		const layout = inlinePipeOrder(labels, keys);
+		const items = layout?.flatMap(index => values[index] ?? []) ?? values;
+		const order = inlinePipeOrder(keys, parameters.map(parameter => parameter.name));
 		parameters.forEach((parameter, i) => {
 			if (i === parameters.length - 1 && items.length > parameters.length && source?.kind === 'data') {
 				const list = source.children[0];
@@ -1250,14 +1255,13 @@ export function createSemanticContext(
 					pipeInputs.set(parameter, { ...source, children: [{ ...list, children: items.slice(i).map(itemValue) }] });
 				return;
 			}
-			const named = items.find(item => item.kind === 'propdef' && item.symbol.name === parameter.name);
-			const item = named ?? items[i];
+			const item = items[order?.[i] ?? i];
 			if (item) pipeInputs.set(parameter, itemValue(item));
 		});
 	}
 
 	function annotateStage(statements: Node[], type: Type, input: Node, parameters: Symbol[] = []) {
-		if (parameters.length > 1) stageBindings(input, parameters);
+		if (parameters.length > 1) stageBindings(input, type, parameters);
 		else if (parameters[0]) pipeInputs.set(parameters[0], input);
 		for (const statement of statements) annotateDollar(statement, type, input);
 	}

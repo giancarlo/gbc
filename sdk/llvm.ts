@@ -3,6 +3,7 @@ import { CompilerError, Flags, text } from './frontend.js';
 import {
 	astDispatchArms,
 	hasHandle,
+	inlinePipeOrder,
 	recordFields,
 	type AstContext,
 	type AstNode,
@@ -2057,9 +2058,12 @@ ${members.join('\n')}
 			locals = new Map(locals);
 			dollar = carrier;
 			const parameters = stage.parameters ?? [];
+			const order = parameters.length > 1
+				? inlinePipeOrder(Object.keys(recordFields(carrier?.heap)), parameters.map(p => p.symbol.name))
+				: undefined;
 			if (carrier) parameters.forEach((parameter, index) => {
 				const symbol = parameter.symbol;
-				const value = parameters.length === 1 ? carrier : recordMember(carrier, symbol.name, parameter, index);
+				const value = parameters.length === 1 ? carrier : recordMember(carrier, order?.[index] ?? index, parameter);
 				locals.set(symbol, value);
 			});
 			try {

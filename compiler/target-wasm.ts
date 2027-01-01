@@ -1,5 +1,5 @@
 import { decodeEscapes } from './literals.js';
-import { isResourceHost, resourceResults, sleb128, sleb128big, text, uleb128 } from '@cxl/gbc.sdk';
+import { inlinePipeOrder, isResourceHost, resourceResults, sleb128, sleb128big, text, uleb128 } from '@cxl/gbc.sdk';
 import { checkHostVectorSignature } from './checker.js';
 
 import {
@@ -6566,10 +6566,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const inputLayout = inputData ? fieldLayout(inputData.members) : undefined;
 		const itemSize =
 			inputType.kind === 'type' && inputType.size > 0 ? inputType.size : 4;
-		const inputMembers = inputLayout?.keys.length ? inputLayout.keys : undefined;
+		const inputMembers = inputLayout?.keys ?? [];
+		const order = inlinePipeOrder(inputMembers, params.map(p => p.symbol.name));
 		const headCount = params.length - 1;
 
-		const allKeys = inputMembers ?? [];
+		const allKeys = order?.map(index => inputMembers[index] ?? '') ?? inputMembers;
 		if (inTemplateInline > 0)
 			params.forEach((p, idx) =>
 				rederiveSlotType(p, idx, inputType, headCount, allKeys),
@@ -6658,13 +6659,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const localIdx = allocLocal(fn, gbcToWasm(typeOf(pSym)));
 			// Multi-element rest materializes a sub-data-block; a
 			// single-element rest falls through to slot read.
-			if (isLast && isInlineData(ptype)) {
+			if (isLast && inputMembers.length > params.length && isInlineData(ptype)) {
 				bindRestSubBlock(pSym, ptype, localIdx);
 				return;
 			}
-			const labelIdx =
-				inputMembers && pSym.name ? inputMembers.indexOf(pSym.name) : -1;
-			const slotIdx = labelIdx >= 0 ? labelIdx : idx;
+			const slotIdx = order?.[idx] ?? idx;
 			const sft =
 				inputData && inputLayout
 					? (inputData.members[inputLayout.keys[slotIdx] ?? '']?.type ??

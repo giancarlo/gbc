@@ -121,6 +121,20 @@ export function recordFields(type: CheckedAstType | undefined): RecordFields {
 	return type?.family === 'data' && isRecordFields(type.members) ? type.members : {};
 }
 
+export function inlinePipeOrder(keys: readonly string[], names: readonly (string | undefined)[]) {
+	if (keys.length !== names.length) return;
+	const slots = new Map(keys.map((key, index) => [key, index]));
+	const order: number[] = [];
+	for (const name of names) {
+		if (!name) return;
+		const index = slots.get(name);
+		if (index === undefined) return;
+		order.push(index);
+		slots.delete(name);
+	}
+	return order;
+}
+
 export function isNativeHandle(type: CheckedAstType): boolean {
 	return type.family === 'data' && !!recordFields(type).__handle;
 }

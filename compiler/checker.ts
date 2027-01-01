@@ -1,4 +1,4 @@
-import { CompilerError, type Position, text } from '@cxl/gbc.sdk';
+import { CompilerError, inlinePipeOrder, type Position, text } from '@cxl/gbc.sdk';
 
 import { createCtorLookup } from './ownership.js';
 import { createSpecializationKey } from './specialization.js';
@@ -29,7 +29,7 @@ import type {
 } from './symbol-table.js';
 
 import { decodeEscapes } from './literals.js';
-import { collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
+import { collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, dataMemberKeys, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 function requiresOwner(type: Type) {
@@ -3802,13 +3802,9 @@ export function checker({
 							type: inputType,
 						},
 					};
-		let keys = Object.keys(members);
-		if (
-			stage.kind === 'fn' &&
-			keys.length === params.length &&
-			params.every(p => p.name && Object.hasOwn(members, p.name))
-		)
-			keys = params.map(p => p.name ?? '');
+		const fields = stage.kind === 'fn' ? dataMemberKeys(members) : Object.keys(members);
+		const order = stage.kind === 'fn' ? inlinePipeOrder(fields, params.map(p => p.name)) : undefined;
+		const keys = order?.map(index => fields[index] ?? '') ?? fields;
 		if (keys.length === 0) return; // unknown arity — leave slots uninferred
 		const headCount = params.length - 1;
 		if (keys.length < headCount) {
