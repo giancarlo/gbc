@@ -2068,6 +2068,21 @@ main {
 		}
 	});
 
+	s.test('Int32 arithmetic consumes inline pipe values once in operand order', (a: TestApi) => {
+		const check = (expr: string, ...expected: string[]) =>
+			checkBorrowedCall(a, `main { (${expr}) >> out; 9 >> out }`, [...expected, '9']);
+		check('(1 >> { $ + 1 }) + 3', '5');
+		check('3 - (1 >> { $ + 1 })', '1');
+		check('(1 >> { $ + 1 }) * 3', '6');
+		check('(1 >> { 7 >> out; next $ + 1 }) + (3 >> { 8 >> out; next $ })', '7', '8', '5');
+	});
+
+	s.test('Int32 subtraction rejects a string inline pipe value', (a: TestApi) => {
+		const result = Program().compile("main { ((1 >> { 's' }) - 3) >> out; 9 >> out }");
+		a.ok(result.errors.some(e => e.message.includes('Operator "-" cannot be applied')));
+		a.ok(!result.bytes);
+	});
+
 	s.test('labeled projections retain implicit and explicit inline pipe results', (a: TestApi) => {
 		const mark = 'mark = (i: Int32): Int32 { i >> out; next i };';
 		for (const emission of ['mark(1)', 'next mark(1)']) {

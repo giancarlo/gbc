@@ -2756,10 +2756,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (checked) return checked;
 		}
 
-		const actualLt = compileExpr(lhs, fn);
+		const compileOperand = intType === BaseTypes.Int32 && !divisor
+			? compileValueExpr
+			: compileExpr;
+		const actualLt = compileOperand(lhs, fn);
 		if (floatType) coerceToFloat(actualLt, fn, floatType);
 		else if (useWide) coerceToInt64(actualLt, fn);
-		const actualRt = compileExpr(rhs, fn);
+		const actualRt = compileOperand(rhs, fn);
 		if (floatType) coerceToFloat(actualRt, fn, floatType);
 		else if (useWide) coerceToInt64(actualRt, fn);
 
