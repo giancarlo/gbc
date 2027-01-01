@@ -667,6 +667,32 @@ main { s = [z = 1, y = 7, x = 42]; forward(s) >> out; s.y >> out }`;
 				a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '42', '7', '7']);
 			}
 		});
+		s.test(`nested borrowed arguments preserve field labels (debug=${debug})`, (a: TestApi) => {
+			const show = `type Point = [x: Int32, y: Int32];
+show = (a: [p: Point]) { a.p.x >> out; a.p.y >> out };`;
+			for (const point of ['[x = 42, y = 7]', '[y = 7, x = 42]']) {
+				for (const call of [`show([p = ${point}])`, `r = ${point}; show([p = r])`, `r = [p = ${point}]; show(r)`])
+					a.equalValues(runBorrowedCall(a, `${show} main { ${call} }`, { debug }), ['42', '7']);
+			}
+			const bad = Program({ debug }).compile(`${show} main { show([p = [y = 7, x = 'bad']]) }`);
+			a.ok(bad.errors.length > 0);
+			a.equal(bad.bytes, undefined);
+		});
+		s.test(`nested borrowed calls release projections and preserve the caller (debug=${debug})`, (a: TestApi) => {
+			a.equalValues(runBorrowedCall(a, `type Point = [x: Int32, y: Int32];
+check = (a: [p: Point]) {
+	a.p.x >> (v: Int32) { v != 42 ? v >> out };
+	a.p.y >> (v: Int32) { v != 7 ? v >> out }
+};
+main {
+	r = [p = [y = 7, x = 42]];
+	loop >> (i: Int32) {
+		i >= 100000 ? break;
+		check(r)
+	};
+	r.p.y >> out; r.p.x >> out
+}`, { debug }), ['7', '42']);
+		});
 		for (const type of ['Point', '[x: Int32, y: Int32]']) {
 			s.test(`borrowed ${type} arguments preserve field labels (debug=${debug})`, (a: TestApi) => {
 				for (const call of ['r = [y = 7, x = 42]; show(r)', 'show([y = 7, x = 42])', 'r = [x = 42, y = 7]; show(r)']) {

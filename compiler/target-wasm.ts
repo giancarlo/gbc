@@ -5639,7 +5639,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (actual === target || target?.kind !== 'type' || target.family !== 'data' ||
 			actual.kind !== 'type' || actual.family !== 'data' || (namedData(actual) && namedData(target))) return false;
 		const keys = dataMemberKeys(actual.members);
-		return dataMemberKeys(target.members).some((key, i) => keys[i] !== key);
+		return dataMemberKeys(target.members).some((key, i) => {
+			if (keys[i] !== key) return true;
+			const field = actual.members[key]?.type;
+			return !!field && reorderedArgument(field, target.members[key]?.type);
+		});
 	}
 
 	function projectBorrowedValue(node: Node, actual: Type, target: Type | undefined, fn: FuncBuilder, drops?: ComparisonDrops, boundary?: 'argument'): Type {
