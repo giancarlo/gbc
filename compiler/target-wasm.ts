@@ -2764,7 +2764,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const compileOperand = floatType === BaseTypes.Float64 || (!divisor && needsIntegerValueOperand(intType))
 			? compileValueExpr
 			: compileExpr;
-		const actualLt = compileOperand(lhs, fn);
+		const actualLt = intType === BaseTypes.Int32 && (divisor?.value ?? 0) > 0
+			? compileValueExpr(lhs, fn)
+			: compileOperand(lhs, fn);
 		if (floatType) coerceToFloat(actualLt, fn, floatType);
 		else if (useWide) coerceToInt64(actualLt, fn);
 		const actualRt = compileOperand(rhs, fn);

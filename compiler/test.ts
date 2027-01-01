@@ -2133,6 +2133,22 @@ main {
 		check('(10 >> { 7 >> out; next $ }) & (3 >> { 8 >> out; next $ })', '7', '8', '2');
 	});
 
+	s.test('Int32 division and remainder consume inline pipe dividends once', (a: TestApi) => {
+		for (const [op, divisor, value, error] of [
+			['/', 3, '3', 'division by zero'],
+			['%', 4, '1', 'modulo by zero'],
+		] as const) {
+			const operation = `${op} ${divisor}`;
+			checkBorrowedCall(a, `main { n = 8 >> { $ + 1 }; (n ${operation}) >> out; 9 >> out }`, [value, '9']);
+			checkBorrowedCall(a, `main { ((8 >> { $ + 1 }) ${operation}) >> out; 9 >> out }`, [value, '9']);
+			checkBorrowedCall(a, `main { ((8 >> { 7 >> out; next $ + 1 }) ${operation}) >> out; 9 >> out }`,
+				['7', value, '9']);
+			const result = Program().compile(`main { ((8 >> { $ + 1 }) ${op} 0) >> out; 9 >> out }`);
+			a.equal(result.errors[0]?.message, error);
+			a.ok(!result.bytes);
+		}
+	});
+
 	s.test('Int32 subtraction rejects a string inline pipe value', (a: TestApi) => {
 		const result = Program().compile("main { ((1 >> { 's' }) - 3) >> out; 9 >> out }");
 		a.ok(result.errors.some(e => e.message.includes('Operator "-" cannot be applied')));
