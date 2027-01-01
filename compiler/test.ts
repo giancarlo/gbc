@@ -3743,6 +3743,31 @@ main { spin(0, 0) >> out }`), ['200000']);
 		}
 	});
 
+	s.test('LLVM mixed records use source positions for numeric access', (a: TestApi) => {
+		const source = 'show = (r: [name: Int32, Int32]) { (r.1 + 1) >> out }; main { show([name = 3, 41]) }';
+		const interleaved = 'show = (r: [Int32, name: Int32, Int32]) { r.0 >> out; r.1 >> out; r.name >> out; r.2 >> out }; main { show([3, name = 5, 41]) }';
+		const labeled = 'show = (r: [x: Int32, Infinity: Int32, y: Int32]) { r.1 >> out }; main { show([x = 3, Infinity = 41, y = 5]) }';
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			for (const [program, expected] of [[source, [41]], [interleaved, [3, 5, 5, 41]], [labeled, [41]]] as const) {
+				const { errors, ir } = Program().compile(program, { target });
+				a.equalValues(errors, []);
+				a.assert(ir);
+				const stores = new Map<string, number>();
+				const loads: string[] = [];
+				for (const [, slot, value] of ir.matchAll(/getelementptr \{ i32, i32(?:, i32)? \}, ptr %\w+, i32 0, i32 (\d+)\s+(?:store i32 (\d+),|%\w+ = load i32,)/g)) {
+					if (slot === undefined) continue;
+					if (value === undefined) loads.push(slot);
+					else stores.set(slot, Number(value));
+				}
+				a.equalValues(loads.map(slot => stores.get(slot)), [...expected]);
+				if (program === source) a.ok(/add i32 %\w+, 1\b/.test(ir));
+			}
+			const invalid = Program().compile(source.replace('r.1', 'r.2'), { target });
+			a.ok(invalid.errors.length > 0);
+			a.equal(invalid.ir, undefined);
+		}
+	});
+
 	s.test('LLVM target validates its bounded native subset', (a: TestApi) => {
 		const program = Program();
 		const source = 'main { 42 >> out; -2147483648 >> out; 2147483647 >> out; 0 >> out }';

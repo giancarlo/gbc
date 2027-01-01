@@ -834,9 +834,17 @@ export function compileLlvm<Context extends LlvmAstContext>(
 		}
 
 		function recordLayout(type: CheckedAstType | undefined, node: Node) {
-			const fields = Object.entries(recordFields(type)).flatMap(([key, member], position) =>
-				member.type?.family === 'void' ? [] :
-					[[key, shape(key === '__trace' ? entry?.traceType : member.type, node), position] as const]);
+			const members = recordFields(type);
+			let nextLabel = 0;
+			const fields = Object.entries(members).flatMap(([key, member]) => {
+				let position = Number(key);
+				if (!Number.isInteger(position) || position < 0 || String(position) !== key) {
+					while (Object.hasOwn(members, nextLabel)) nextLabel++;
+					position = nextLabel++;
+				}
+				return member.type?.family === 'void' ? [] :
+					[[key, shape(key === '__trace' ? entry?.traceType : member.type, node), position] as const];
+			});
 			const layout = `{ ${fields.map(([, type]) => memoryType(type)).join(', ')} }`;
 			return { fields, layout };
 		}
@@ -885,9 +893,8 @@ ${members.join('\n')}
 			const record = allocateRecord(type, node);
 			const { result, data, fields, layout } = record;
 			storeTrace(record, type, node);
-			let positional = 0;
-			for (const item of items) {
-				const key = item.kind === 'propdef' && item.label ? text(item.label) : String(positional++);
+			for (const [position, item] of items.entries()) {
+				const key = item.kind === 'propdef' && item.label ? text(item.label) : String(position);
 				const index = fields.findIndex(field => field[0] === key);
 				const target = fields[index]?.[1];
 				const child = item.kind === 'propdef' ? item.value : item;
