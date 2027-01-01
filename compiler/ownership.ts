@@ -496,17 +496,34 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		return fn?.kind === 'fn' && conversionOrigin(returnedValue(fn), fn, context, seen);
 	}
 
-	function returnsLocalRecord(node: Node | undefined, context: ExpressionContext) {
-		if (node?.kind !== 'call') return false;
-		const [callee, args] = node.children;
-		if (callee.kind !== 'typeident' || args?.kind !== 'ident') return false;
-		const def = args.symbol.definition;
-		if (def?.kind !== 'def') return false;
-		const owner = definitionOwners.get(def);
-		if (!owner || returnedValue(owner) !== node) return false;
+	function localBinding(node: NodeMap['ident'], owner: NodeMap['fn']) {
+		const seen = new Set<Node>();
+		while (!seen.has(node)) {
+			seen.add(node);
+			const def = node.symbol.definition;
+			if (def?.kind !== 'def' || definitionOwners.get(def) !== owner) return;
+			if (def.value.kind !== 'ident') return { node, value: def.value };
+			node = def.value;
+		}
+	}
+
+	function returnedRecordSource(owner: NodeMap['fn'], context: ExpressionContext, constructor?: NodeMap['call']) {
+		const last = returnedValue(owner);
+		const call = last?.kind === 'ident' ? localBinding(last, owner)?.value : last;
+		if (call?.kind !== 'call' || (constructor && constructor !== call)) return;
+		const [callee, args] = call.children;
+		if (callee.kind !== 'typeident' || args?.kind !== 'ident') return;
 		const target = typeOf(callee.symbol, context.environment);
-		return target.kind === 'type' && target.family === 'data' && !hasHandle(target) &&
-			ownableExpr(def.value, context);
+		if (target.kind !== 'type' || target.family !== 'data' || hasHandle(target)) return;
+		const source = localBinding(args, owner);
+		if (source && ownableExpr(source.value, context)) return source.node;
+	}
+
+	function movedRecordSource(call: NodeMap['call'], context: ExpressionContext) {
+		const args = call.children[1];
+		const def = args?.kind === 'ident' && args.symbol.definition;
+		const owner = def && def.kind === 'def' && definitionOwners.get(def);
+		if (owner) return returnedRecordSource(owner, context, call);
 	}
 
 	function fnReturnsOwned(fnNode: NodeMap['fn'], context: ExpressionContext): boolean {
@@ -519,7 +536,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		const last = returnedValue(fnNode);
 		const type = fnNode.symbol.returnType;
 		const result = mode === 'borrow'
-			? returnsLocalRecord(last, context) ||
+			? !!returnedRecordSource(fnNode, context) ||
 				type?.kind === 'type' && type.family === 'union' && conversionOrigin(last, fnNode, context)
 			: !!last && returnPathOwned(last, fnNode, context);
 		context.environment.returnsOwned.set(fnNode, result);
@@ -576,7 +593,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			if (flags) return flags;
 		}
 	}
-	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, returnsLocalRecord, returnedBorrowArguments, ctorAllocsFresh, findCtorArm };
+	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, movedRecordSource, returnedBorrowArguments, ctorAllocsFresh, findCtorArm };
 }
 
 export function createCtorLookup(root: Node) {

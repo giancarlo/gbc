@@ -1526,15 +1526,41 @@ main {
 		}
 	});
 
-	s.test('returned record constructors keep the local wrapper live until caller cleanup', (a: TestApi) => {
-		for (const debug of [false, true]) {
+	s.test('returned record constructors preserve values through local aliases', (a: TestApi) => {
+		for (const debug of [false, true]) for (const body of [
+			'next Point(r)',
+			'p=Point(r); next p',
+			's=r; next Point(s)',
+			's=r; t=s; p=Point(t); next p',
+		]) {
+			const direct = Program({ debug }).compile(`
+				type Point = [x:Int32,y:Int32];
+				make=():Point { r=[x=42,y=7]; ${body} };
+				main { p=make(); q=[x=9,y=8]; p.x >> out; p.y >> out; q.x >> out }
+			`);
+			a.equalValues(direct.errors, []);
+			a.assert(direct.bytes);
+			const values: string[] = [];
+			runWasm(direct.bytes, value => values.push(value));
+			a.equalValues(values, ['42', '7', '9']);
+		}
+	});
+
+	s.test('returned record aliases preserve local and borrowed cleanup', (a: TestApi) => {
+		for (const debug of [false, true]) for (const [make, setup, last] of [
+			['():Point { r=[x=42,y=7]; next Point(r) }', 'p=make()', 'p.y'],
+			['():Point { r=[x=42,y=7]; t=Point(r); next t }', 'p=make()', 'p.y'],
+			['():Point { r=[x=42,y=7]; s=r; next Point(s) }', 'p=make()', 'p.y'],
+			['():Point { r=[x=42,y=7]; s=r; t=Point(s); next t }', 'p=make()', 'p.y'],
+			['(r:[x:Int32,y:Int32]):Point { s=r; t=Point(s); next t }', 'r=[x=42,y=7]; p=make(r)', 'r.y'],
+		]) {
 			const result = Program({ debug }).compile(`
 				type Point = [x:Int32,y:Int32];
-				make=():Point { r=[x=42,y=7]; next Point(r) };
+				make=${make};
 				check=() {
-					p=make(); q=[x=9,y=8];
+					${setup}; q=[x=9,y=8];
 					(p.x == 42 ? 'x' : 'bad') >> out;
-					(p.y == 7 ? 'y' : 'bad') >> out;
+					(${last} == 7 ? 'y' : 'bad') >> out;
 					(q.y == 8 ? 'q' : 'bad') >> out
 				};
 				main { check() }
