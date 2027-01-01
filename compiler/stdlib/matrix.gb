@@ -24,9 +24,13 @@ extend set (matrix: var Matrix, row: Int32, column: Int32, value: Float32): Void
 };
 
 matrixCellCount = (rows: Int32, columns: Int32): Int32 {
-	rows < 0 || columns < 0 || (columns != 0 && rows > 2147483647 / columns)
+	rows < 0 || columns < 0
 		? 0 - 1
-		: rows * columns
+		: columns == 0
+			? 0
+			: (2147483647 / columns
+				>> Int32 { rows > $ ? 0 - 1 : rows * columns }
+				| Error { 0 - 1 })
 };
 
 extend Matrix (rows: Int32, columns: Int32): own Matrix {

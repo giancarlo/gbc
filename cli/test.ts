@@ -768,6 +768,26 @@ main { lib.value() >> out }`);
 		}
 	}
 
+	s.test('matrix cell counts reject invalid dimensions across targets', a => {
+		const source = readFileSync(new URL('../../compiler/stdlib/matrix.gb', import.meta.url), 'utf8');
+		const helper = source.match(/^matrixCellCount = [\s\S]*?^};/m);
+		a.ok(helper);
+		const cases = [
+			[3, 3, 9],
+			[2, 3, 6],
+			[0, 3, 0],
+			[3, 0, 0],
+			[-1, 0, -1],
+			[0, -1, -1],
+			[2147483647, 1, 2147483647],
+			[1073741823, 2, 2147483646],
+			[1073741824, 2, -1],
+			[46341, 46341, -1],
+		];
+		const calls = cases.map(([rows, columns]) => `matrixCellCount(${rows}, ${columns}) >> out`);
+		checkTargets(a, `${helper?.[0]}\nmain { ${calls.join('; ')} }`, cases.map(c => c[2]).join(''));
+	});
+
 	s.test('inline record pipes reorder only complete label matches across targets', a => {
 		checkTargets(a, `main {
 	[a=41,b='ok'] >> (b: Int32,x: String) { b >> out; x >> out };
