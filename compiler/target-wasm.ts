@@ -2010,9 +2010,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const rhs = node.children[1];
 		const type = inferType(node, fn);
 		const useWide = isInt64Type(type);
-		const actualLt = compileExpr(lhs, fn);
+		const compileOperand = type === BaseTypes.Int32 ? compileValueExpr : compileExpr;
+		const actualLt = compileOperand(lhs, fn);
 		if (useWide) coerceToInt64(actualLt, fn);
-		const actualRt = compileExpr(rhs, fn);
+		const actualRt = compileOperand(rhs, fn);
 		if (useWide) coerceToInt64(actualRt, fn);
 		fn.body.push(bitwiseOpcode(node.kind, type));
 		return type;

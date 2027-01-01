@@ -2079,6 +2079,16 @@ main {
 		check('(1 >> { 7 >> out; next $ + 1 }) + (3 >> { 8 >> out; next $ })', '7', '8', '5');
 	});
 
+	s.test('Int32 bitwise operators consume inline pipe values once in operand order', (a: TestApi) => {
+		const check = (expr: string, ...expected: string[]) =>
+			checkBorrowedCall(a, `main { (${expr}) >> out; 9 >> out }`, [...expected, '9']);
+		for (const [op, result] of [['&', '2'], ['^', '9'], ['|', '11'], ['<:', '80'], [':>', '1']] as const) {
+			check(`(10 >> { $ }) ${op} 3`, result);
+			check(`10 ${op} (3 >> { $ })`, result);
+		}
+		check('(10 >> { 7 >> out; next $ }) & (3 >> { 8 >> out; next $ })', '7', '8', '2');
+	});
+
 	s.test('Int32 subtraction rejects a string inline pipe value', (a: TestApi) => {
 		const result = Program().compile("main { ((1 >> { 's' }) - 3) >> out; 9 >> out }");
 		a.ok(result.errors.some(e => e.message.includes('Operator "-" cannot be applied')));
