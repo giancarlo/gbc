@@ -2402,7 +2402,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileArgument(arg: Node, fn: FuncBuilder, drops: ComparisonDrops | undefined, param?: GbcSymbol, projection?: RecordType): Type {
 		const target = projection ?? param?.type;
-		if (param?.ownership !== 'own') return compileValueExpr(arg, fn, drops);
+		if (param?.ownership !== 'own') {
+			if (drops && !projection && arg.kind === '?' && target?.kind === 'type' &&
+				target.family === 'data' && !hasHandle(target) && !evaluatedArguments.get(fn)?.has(arg) &&
+				!hasHandle(inferType(arg, fn)) && argumentNeedsProjection(arg, target, fn))
+				return withPipeValue(fn, () => compileInlineView(arg, target, fn, drops));
+			return compileValueExpr(arg, fn, drops);
+		}
 		const inferred = inferType(arg, fn);
 		if (target?.kind !== 'type' || !hasHandle(target)) return compileStored(arg, inferred, fn, drops);
 		const expected = target.family === 'union' && !isUnionType(inferred)
@@ -6364,6 +6370,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Unknown;
 	}
 
+	function argumentNeedsProjection(arg: Node, target: RecordType, fn: FuncBuilder): boolean {
+		if (arg.kind === '?' && arg.children[2] && !hasHandle(target))
+			return argumentNeedsProjection(arg.children[1], target, fn) ||
+				argumentNeedsProjection(arg.children[2], target, fn);
+		return reorderedArgument(inferType(arg, fn), target);
+	}
+
 	function needsRecordProjection(signature: SymbolMap['function'], args: Node[], fn: FuncBuilder) {
 		const params = signature.parameters;
 		if (!params?.some(p => p.type?.kind === 'type' && p.type.family === 'data') || !scalarOrVoidReturn(abiReturnType(signature)))
@@ -6372,7 +6385,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return params.some((p, i) => {
 			const arg = bound.arguments[i];
 			return p.type?.kind === 'type' && p.type.family === 'data' && p.ownership !== 'own' && !!arg &&
-				reorderedArgument(inferType(arg, fn), p.type) &&
+				argumentNeedsProjection(arg, p.type, fn) &&
 				!ownership.ownedParameters(signature, environment)?.[i];
 		});
 	}
