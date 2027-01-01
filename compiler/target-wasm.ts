@@ -1181,6 +1181,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	 * specialization via `getOrCreateSpec`.
 	 */
 	const fnTemplates = new Map<GbcSymbol, NodeMap['fn']>();
+	const inferredTemplates = new Set<NodeMap['fn']>();
 	const specCache = new Map<string, number>();
 	// Depth guard for inlining emit-position calls (re-emission). Bounded
 	// recursion (e.g. `each` over fixed-arity data) unrolls; unbounded runtime
@@ -4694,14 +4695,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	// An inline fn literal passed as a higher-order argument (`reduce(t, 0, (a,
 	// b){ a + b })`) is lifted to a real top-level function — declared and
 	// compiled on first use — so it gets a `builderIdx` and binds to the param
-	// like a named fn. Untyped params fall back to the Int32 default.
+	// like a named fn.
 	function liftFnArg(node: Node): SymbolMap['function'] | undefined {
 		if (node.kind !== 'fn') return undefined;
 		const sym = node.symbol;
-		if (!fnDefBuilderIdx.has(sym)) {
+		if (!fnDefBuilderIdx.has(sym) && !fnTemplates.has(sym)) {
 			const declared = declareFn(sym, node);
-			if (!declared) return undefined;
-			compileFnBody(declared.builder, declared.fnNode);
+			if (declared) compileFnBody(declared.builder, declared.fnNode);
 		}
 		return sym;
 	}
@@ -4918,7 +4918,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type {
 		const calleeSym = callee.symbol;
 		const bound = boundFunction(calleeSym);
-		if (bound) return compileDirectCall(bound, args, fn);
+		if (bound) {
+			const template = fnTemplates.get(bound);
+			return template ? compileTemplateCall(template, args, fn) : compileDirectCall(bound, args, fn);
+		}
 		if (calleeSym.kind === 'function' && calleeSym.flags & Flags.Intrinsic)
 			return compileBoundIntrinsic(calleeSym, args, fn);
 		const templateNode = fnTemplates.get(calleeSym);
@@ -7997,10 +8000,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					t.family === 'union'
 				);
 			});
-		if (needsSpec) {
+		if (needsSpec || paramSyms.some(p => isUnknownType(typeOf(p.symbol)))) {
 			fnTemplates.set(defSym, fnNode);
 			fnTemplates.set(fnSym, fnNode);
-			return null;
+			if (needsSpec) return null;
+			inferredTemplates.add(fnNode);
+			if (!hostExports?.some(def => def.value === fnNode)) return null;
 		}
 		const { builder, builderIdx, returnType } = allocFuncBuilder(fnNode);
 		builder.name = defSym.name;
@@ -8037,7 +8042,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		for (const [symbol, bound] of bindings) scope.bindings.set(symbol, bound);
 		params.forEach((p, i) => {
 			const type = argTypes[i];
-			if (type?.kind === 'type' && p.symbol.type?.kind !== 'function')
+			const declared = p.symbol.type;
+			if (inferredTemplates.has(template) && declared && !isUnknownType(declared)) return;
+			if (type?.kind === 'type' && declared?.kind !== 'function')
 				scope.types.set(p.symbol, type);
 		});
 		return inEnvironment(scope, () => {
@@ -8087,24 +8094,36 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 		target: SymbolMap['function'],
 		args: readonly Node[],
+		inferred?: Type[],
 	): boolean {
 		const params = target.parameters ?? [];
-		if (params.every(p => scalarOrVoidReturn(p.type))) return true;
+		const typeAt = (p: GbcSymbol, i: number) =>
+			p.type && !isUnknownType(p.type) ? p.type : inferred?.[i] ?? p.type;
+		if (params.every((p, i) => scalarOrVoidReturn(typeAt(p, i)))) return true;
 		if (fn.owned?.some(o => !o.temp && !o.paramOwned)) return false;
 		const bound = bindCallArguments(params, args);
 		return params.every((p, i) => {
-			if (p.ownership === 'own' || !isHeapType(p.type) && !typeOwnsHeap(p.type)) return true;
+			const type = typeAt(p, i);
+			if (p.ownership === 'own' || !isHeapType(type) && !typeOwnsHeap(type)) return true;
 			const arg = bound.arguments[i];
 			if (!arg) return false;
 			if (arg.kind === 'ident' && arg.symbol === p) return true;
-			return stableTailLoan(arg, p.type, fn);
+			return stableTailLoan(arg, type, fn);
 		});
 	}
 
 	function directFnTarget(
 		sym: GbcSymbol,
-	): { builderIdx: number; fnSym: SymbolMap['function'] } | undefined {
-		if (boundFunction(sym) || fnTemplates.has(sym)) return undefined;
+		fn?: FuncBuilder,
+		args?: Node,
+	): { builderIdx: number; fnSym: SymbolMap['function']; inferred?: Type[] } | undefined {
+		if (boundFunction(sym)) return undefined;
+		const template = fnTemplates.get(sym);
+		if (template) {
+			if (!fn || !inferredTemplates.has(template) || hasNonScalarEmission(template.symbol)) return;
+			const types = collectArgTypes(args, fn, template.symbol);
+			return { builderIdx: getOrCreateSpec(template, types), fnSym: template.symbol, inferred: types };
+		}
 		if (
 			sym.kind === 'function' &&
 			!!(sym.flags & (Flags.Intrinsic | Flags.External))
@@ -8129,7 +8148,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const callee = node.children[0];
 		if (callee.kind !== 'ident') return false;
 		const template = fnTemplates.get(callee.symbol);
-		if (template) {
+		if (template && !inferredTemplates.has(template)) {
 			const sym = template.symbol;
 			const params = sym.parameters ?? [];
 			if (
@@ -8142,10 +8161,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (idx === undefined || funcBuilders[idx] !== fn) return false;
 			return trySelfLoopArgs(argListFromCall(node.children[1]), params, sym, fn, true);
 		}
-		const target = directFnTarget(callee.symbol);
+		const target = directFnTarget(callee.symbol, fn, node.children[1]);
 		if (!target) return false;
 		const { builderIdx, fnSym } = target;
-		if (!tailCallOwnedOk(fn, fnSym, argListFromCall(node.children[1]))) return false;
+		if (!tailCallOwnedOk(fn, fnSym, argListFromCall(node.children[1]), target.inferred)) return false;
 		if (!sameWasmShape(abiReturnType(fnSym) ?? BaseTypes.Void, fn.returnType))
 			return false;
 		if (
@@ -8231,7 +8250,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const target = p.type;
 			const param = fn.paramMap.get(p);
 			const arg = facts.arguments[i];
-			if (!target || param === undefined || !arg) return false;
+			if (!target || isUnknownType(target) || param === undefined || !arg) return false;
 			const owned = p.ownership === 'own' || !!ownedIn?.[i];
 			const union = isUnionType(target);
 			if (unionTemplate && !union && !sameWasmShape(target, typeOf(p))) return false;
@@ -8280,7 +8299,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const source = flat[0];
 		const last = flat[1];
 		if (!source || last?.kind !== 'ident') return false;
-		const target = directFnTarget(last.symbol);
+		const target = directFnTarget(last.symbol, fn, source);
 		if (!target) return false;
 		const { builderIdx, fnSym } = target;
 		const params = fnSym.parameters ?? [];
@@ -8290,7 +8309,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const st = inferType(source, fn);
 		if (params[0]?.ownership !== 'own' && reorderedArgument(st, params[0]?.type))
 			return { ...last, kind: 'call', children: [last, source] };
-		if (!tailCallOwnedOk(fn, fnSym, [source])) return false;
+		if (!tailCallOwnedOk(fn, fnSym, [source], target.inferred)) return false;
 		if (
 			funcBuilders[builderIdx] === fn &&
 			trySelfLoopArgs([source], params, fnSym, fn)

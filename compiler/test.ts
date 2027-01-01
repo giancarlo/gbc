@@ -7622,13 +7622,73 @@ main { v = [1]; v >> pair >> out; v >> size >> out; v >> sizes >> out; v >> size
 		}
 	});
 
-	s.test('bare pipe overloads prefer typed matches to an untyped unary fallback', (a: TestApi) => {
-		const result = Program().compile('f = (b: Bool): Int32 { 1 } | (x): Int32 { 2 }; main { true >> f >> out; 3 >> f >> out }');
+	s.test('untyped output parameters use the concrete Wasm argument type', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const program = Program({ debug });
+			for (const [parameter, body, expected] of [
+				['s', "show('hello')", ['hello']],
+				['s:String', "show('hello')", ['hello']],
+				['s', "show(42); show('hello')", ['42', 'hello']],
+				['x, s:Int64', 'show(1, 5)', ['5']],
+				['s', "'hello' >> show", ['hello']],
+			] as const) {
+				const result = program.compile(`show=(${parameter}) { s >> out }; main { ${body} }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, [...expected]);
+			}
+			const invalid = program.compile('show=(s:String) { s >> out }; main { show(42) }');
+			a.assert(invalid.errors.some(error => error.message.includes('not assignable to parameter of type "String"')));
+			a.equal(invalid.bytes, undefined);
+		}
+	});
+
+	s.test('untyped parameters preserve callback binding and tail recursion', (a: TestApi) => {
+		const result = Program().compile(`
+			identity=(x):Int32 { x };
+			apply=(f:(Int32):Int32):Int32 { f(41) };
+			countdown=(x,n:Int32):Int32 { n == 0 ? 0 : countdown(x,n-1) };
+			forward=(x,s:String,n:Int32):Int32 { n == 0 ? 0 : forward(x,s,n-1) };
+			main {
+				apply(identity) >> out;
+				apply((x):Int32 { x }) >> out;
+				countdown(1,1000000) >> out;
+				forward(1,'hello',1000000) >> out;
+				forward('world','hello',1000000) >> out
+			}
+		`);
 		a.equalValues(result.errors, []);
 		a.assert(result.bytes);
 		const output: string[] = [];
 		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
-		a.equalValues(output, ['1', '2']);
+		a.equalValues(output, ['41', '41', '0', '0', '0']);
+	});
+
+	s.test('untyped host exports retain their ABI alongside specialized GB calls', (a: TestApi) => {
+		const program = Program({ sys: {
+			readFile: () => "export show=(s) { s >> out }; export go=() { show('hello') }",
+			readBytes: () => new Uint8Array(),
+		} });
+		const result = program.compileFile('/entry.gb');
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		const { show, go } = instantiateWasm(result.bytes, value => output.push(value)).exports;
+		a.assert(typeof show === 'function' && typeof go === 'function');
+		show(42);
+		go();
+		a.equalValues(output, ['42', 'hello']);
+	});
+
+	s.test('direct calls and bare pipes prefer typed matches to an untyped unary fallback', (a: TestApi) => {
+		const result = Program().compile('f = (b: Bool): Int32 { 1 } | (x): Int32 { 2 }; main { f(true) >> out; f(3) >> out; true >> f >> out; 3 >> f >> out }');
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['1', '2', '1', '2']);
 	});
 
 	s.test('bare pipe stages preserve named fields across omitted middle defaults', (a: TestApi) => {
