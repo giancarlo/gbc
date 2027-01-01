@@ -10586,6 +10586,20 @@ set(b,0,'original\${1}'); alias = get(b,0); ${input} >> { ${body}; done } }`;
 				checkBorrowedCall(a, source("set(c,0,'new'); alias >> out", 'c = Buffer<String>(1);'), ['original1']);
 			}
 		});
+		p('Captured element loans span inline stages through the last read.', a => {
+			const source = (first: string, second: string, setup = '') => `main { b = Buffer<String>(1); ${setup}
+set(b,0,'original\${1}'); alias = get(b,0); 1 >> { ${first}; next $ } >> { ${second}; done } }`;
+			const write = "set(b,0,'new')";
+			const read = 'alias >> out';
+			for (const body of [read, "t = 'changed!${2}'; alias >> out; t >> out"]) {
+				const src = source(write, body);
+				const result = Program().compile(src);
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')), src);
+			}
+			checkBorrowedCall(a, source(read, write), ['original1']);
+			checkBorrowedCall(a, source("set(c,0,'new')", read, 'c = Buffer<String>(1);'), ['original1']);
+		});
 		p('Element loans follow inline inputs and only the emitted borrow.', a => {
 			a.compileError({
 				src: "main { b = Buffer<String>(1); set(b,0,'old'); b >> { alias = get($,0); set($,0,'new'); alias >> out; done } }",

@@ -1315,19 +1315,19 @@ export function checker({
 		value: Node,
 		context: typeof semantic,
 		visit: (access: BufferLocation, node: Node) => void,
-		visitStage?: (statements: Node[]) => void,
+		visitStage?: (statements: Node[], usedLater?: (alias: Symbol) => boolean) => void,
 	) {
 		function stageAccess(root: Symbol, path: string, node: Node) {
 			visit(stageLocation({ root, path }), node);
 		}
-		function collect(node: Node, input?: Symbol) {
+		function collect(node: Node, input?: Symbol, usedLater?: (alias: Symbol) => boolean) {
 			const source = borrows.mutableStageInputs.get(node);
 			if (source)
 				for (const origin of context.borrowOrigins(source))
 					if (origin.kind === 'variable') stageAccess(origin, fieldPath(source), node);
 			if (node.kind === 'fn') {
 				if (stages.has(node) && node.statements) {
-					if (visitStage) visitStage(node.statements);
+					if (visitStage) visitStage(node.statements, usedLater);
 					else for (const statement of node.statements) collect(statement, stageInputs.get(node));
 				}
 				return;
@@ -1336,7 +1336,15 @@ export function checker({
 			for (const access of roots?.get(context.resolver) ?? roots?.get(resolver) ?? [])
 				if (access.root === input) stageAccess(input, access.path, node);
 				else visit(access, node);
-			for (const child of childNodes(node)) if (child) collect(child, input);
+			if (visitStage && node.kind === '>>') {
+				let uses: ReadonlyMap<BorrowOrigin, number> | undefined;
+				for (const [index, stage] of node.children.entries()) {
+					collect(stage, input, alias => {
+						uses ??= context.borrowLastUses(node.children);
+						return (uses.get(alias) ?? -1) > index || !!usedLater?.(alias);
+					});
+				}
+			} else for (const child of childNodes(node)) if (child) collect(child, input, usedLater);
 		}
 		collect(value);
 	}
@@ -2640,12 +2648,12 @@ export function checker({
 				const loan = active.find(l => l.last > index && overlapsBuffer(access, l.location));
 				if (loan)
 					error(`mutable borrow of "${access.root.name}${access.path}" overlaps live element borrow "${loan.alias.name}"`, position);
-			}, body => {
+			}, (body, usedLater) => {
 				let localUses: ReadonlyMap<BorrowOrigin, number> | undefined;
 				const captured: typeof loans = [];
 				for (const loan of active) {
 					if (loan.last < index) continue;
-					if (loan.last > index) captured.push({ ...loan, last: body.length });
+					if (loan.last > index || usedLater?.(loan.alias)) captured.push({ ...loan, last: body.length });
 					else {
 						localUses ??= context.borrowLastUses(body);
 						const last = localUses.get(loan.alias);
