@@ -10716,7 +10716,7 @@ main { b = Buffer<String>(1); set(b,0,'original\${1}'); ${body} }`;
 			checkBorrowedCall(a, source('alias = get(b,0); c = Buffer<String>(1); show([n=replace(c),s=alias])'), ['original1', 'changed!1']);
 			checkBorrowedCall(a, source('show([n=replace(b),s=get(b,0)])'), ['new', 'changed!1']);
 		});
-		p('A later operand or record field keeps an element alias live.', a => {
+		p('A later operand, record field or interpolation hole keeps an element alias live.', a => {
 			const source = (body: string) => `replace = (x: var Buffer<String>) { set(x,0,'new'); next 1 };
 read = (s: String): Int32 { t = 'changed!\${1}'; s >> out; t >> out; next 2 };
 main { b = Buffer<String>(1); set(b,0,'original\${1}'); alias = get(b,0); ${body} }`;
@@ -10728,6 +10728,13 @@ main { b = Buffer<String>(1); set(b,0,'original\${1}'); alias = get(b,0); ${body
 				a.equal(result.bytes, undefined);
 				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')), body);
 			}
+			const invalid = source("('${replace(b)}:${read(alias)}') >> out");
+			const result = Program().compile(invalid);
+			a.equal(result.bytes, undefined);
+			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps live element borrow "alias"']);
+			a.equal(result.errors[0]?.position.start, invalid.lastIndexOf('replace'));
+			checkBorrowedCall(a, source("('${read(alias)}:${replace(b)}') >> out"), ['original1', 'changed!1', '2:1']);
+			checkBorrowedCall(a, source("c = Buffer<String>(1); set(c,0,'old'); ('${replace(c)}:${read(alias)}') >> out"), ['original1', 'changed!1', '1:2']);
 			const output = ['original1', 'changed!1', '3'];
 			checkBorrowedCall(a, source('(read(alias) + replace(b)) >> out'), output);
 			checkBorrowedCall(a, source('r = [s = read(alias), n = replace(b)]; (r.s + r.n) >> out'), output);

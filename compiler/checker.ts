@@ -1346,6 +1346,7 @@ export function checker({
 					return node.children;
 				case 'call':
 				case 'data':
+				case 'interp':
 					break;
 				default:
 					return;
