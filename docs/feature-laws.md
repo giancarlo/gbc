@@ -10,7 +10,7 @@ Apply these rules to language and standard-library features.
 4. Defined Behavior: Define all valid behavior. Reject invalid operations or specify their failure.
 5. No Bloat: Include only essential features.
 6. Readable: Prioritize clarity.
-7. Performant: Adapt the language when efficient code generation requires it.
+7. Performant: Make the most performant correct and safe implementation the canonical one. Change the language when necessary.
 
 ## Feature Laws
 
