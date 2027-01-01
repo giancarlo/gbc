@@ -9420,6 +9420,34 @@ main {
 			checkBorrowedCall(a, strings('other'), ['original1', '1']);
 			checkBorrowedCall(a, source('Int32', '7', '9', 'b'), ['7', '1']);
 		});
+		p('A projection borrows only the selected literal member across later arguments and fields.', a => {
+			for (const field of [false, true]) {
+				const source = (owner: string, extra = 'n = 1') => {
+					const value = `[s = get(b, 0), ${extra}].s`;
+					const mutation = `replace(${owner})`;
+					return `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+show = (s: String, n: Int32) { t = 'changed!\${n}'; s >> out; t >> out };
+${field ? 'display = (r: [s: String, n: Int32]) { show(r.s, r.n) };' : ''}
+f = (b: var Buffer<String>, c: var Buffer<String>) {
+	${field ? `display([s = ${value}, n = ${mutation}])` : `show(${value}, ${mutation})`}
+};
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	c = Buffer<String>(1); set(c, 0, 'old');
+	f(b, c)
+}`;
+				};
+				const result = Program().compile(source('b'));
+				a.equal(result.bytes, undefined);
+				const earlier = field ? 'record field 1' : 'argument 1 of the outer call';
+				a.equalValues(result.errors.map(e => e.message), [`mutable borrow of "b" overlaps ${earlier}`]);
+				checkBorrowedCall(a, source('c'), ['original1', 'changed!1']);
+				checkBorrowedCall(a, source('c', 'other = get(c, 0)'), ['original1', 'changed!1']);
+			}
+			checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
+show = (s: Int32, n: Int32) { s >> out; n >> out };
+main { b = Buffer<Int32>(1); set(b, 0, 7); show([s = get(b, 0), n = 1].s, replace(b)) }`, ['7', '1']);
+		});
 		p('Later record fields cannot mutate the owner of an earlier borrowed field.', a => {
 			const strings = (owner: string, nominal: boolean) => {
 				const fields = `[s = get(b, 0), n = replace(${owner})]`;

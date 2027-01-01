@@ -72,7 +72,8 @@ export function dataMemberKeys(members: Record<string, Symbol>): string[] {
 	return keys;
 }
 
-export function dataMemberValue(receiver: NodeMap['data'], field: Node): Node | undefined {
+export function dataMemberValue(receiver: Node, field: Node): Node | undefined {
+	if (receiver.kind !== 'data') return undefined;
 	const items = dataItems(receiver);
 	const item = field.kind === 'number' ? items[Number(field.value)]
 		: field.kind === 'ident' ? items.find(candidate =>
@@ -1318,7 +1319,10 @@ export function createSemanticContext(
 		const merge = (values: readonly (Node | undefined)[]) => [...new Set(values.flatMap(value => value ? roots(value) : []))];
 		if (node.kind === 'next') return node.children?.[0] ? roots(node.children[0]) : [];
 		if (node.kind === '?') return merge(node.children.slice(1));
-		if (node.kind === '.') return roots(node.children[0]);
+		if (node.kind === '.') {
+			const [receiver, field] = node.children;
+			return roots(dataMemberValue(receiver, field) ?? receiver);
+		}
 		if (node.kind === 'interp') return [node];
 		if (node.kind === 'data') {
 			const items = dataItems(node);
