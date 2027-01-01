@@ -1567,20 +1567,33 @@ main {
 		a.equalValues(output, ['original1', 'changed!1']);
 	});
 
-	s.test('next checks local fields against anonymous record results before lowering', (a: TestApi) => {
+	s.test('next checks local record fields before lowering', (a: TestApi) => {
 		for (const debug of [false, true]) for (const [fields, diagnostic] of [
 			["x='abc',y=7", /field x.*String.*Int32/],
 			["y=7,x='abc'", /field x.*String.*Int32/],
 			['y=7', /Missing record field: x/],
 		] as const) {
-			for (const source of [
+			const sources = [
+				`type Point=[x:Int32,y:Int32];
+				make = ():Point { r=[${fields}]; next r };
+				main { p=make(); p.x >> out; p.y >> out }`,
 				`make = ():[x:Int32,y:Int32] { r=[${fields}]; next r };
 				main { p=make(); p.x >> out; p.y >> out }`,
 				`make = ():[x:Int32,y:Int32] { r=[${fields}]; next [r] };
 				main { p=make(); p.x >> out; p.y >> out }`,
 				`make = <T>(v:T):[x:Int32,y:Int32] { r=v; next r };
 				main { p=make([${fields}]); p.x >> out; p.y >> out }`,
-			]) {
+			];
+			for (const type of ['Point', '[x:Int32,y:Int32]'])
+				for (const arms of ['bad : good', 'good : bad'])
+					sources.push(`
+						type Point=[x:Int32,y:Int32];
+						make=(b:Bool):${type} {
+							bad=[${fields}]; good=[y=7,x=42]; next b ? ${arms}
+						};
+						main { p=make(true); p.x >> out }
+					`);
+			for (const source of sources) {
 				const parsed = Program({ debug }).parse(source);
 				checker(parsed).run();
 				a.ok(parsed.errors.some(e => diagnostic.test(e.message)));
@@ -1588,6 +1601,53 @@ main {
 				a.ok(result.errors.some(e => diagnostic.test(e.message)));
 				a.equal(result.bytes, undefined);
 			}
+		}
+	});
+
+	s.test('conditional local returns preserve reordered fields in both arms', (a: TestApi) => {
+		for (const debug of [false, true]) for (const type of ['Point', '[x:Int32,y:Int32]']) {
+			const result = Program({ debug }).compile(`
+				type Point=[x:Int32,y:Int32];
+				make=(b:Bool):${type} {
+					left=[y=7,x=42]; right=[y=8,x=43]; next b ? left : right
+				};
+				main {
+					p=make(true); p.x >> out; p.y >> out;
+					q=make(false); q.x >> out; q.y >> out
+				}
+			`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+			a.equalValues(output, ['42', '7', '43', '8']);
+		}
+	});
+
+	s.test('inferred record results do not constrain other arms to one literal', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compile(`
+				pick=(b:Bool) { a=[x='a']; c=[x='c']; next b ? a : c };
+				main { p=pick(true); p.x >> out; q=pick(false); q.x >> out }
+			`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+			a.equalValues(output, ['a', 'c']);
+		}
+	});
+
+	s.test('local return fields respect nominal identity', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compile(`
+				type Other=[x:Int32,y:Int32]; type Inner=[x:Int32,y:Int32];
+				type Point=[x:Inner,y:Int32];
+				make=():Point { r=[x=Other([x=1,y=2]),y=7]; next r };
+				main { p=make(); p.x.x >> out }
+			`);
+			a.ok(result.errors.some(e => /field x.*Other.*Inner/.test(e.message)));
+			a.equal(result.bytes, undefined);
 		}
 	});
 

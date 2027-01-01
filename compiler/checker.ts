@@ -1706,16 +1706,16 @@ export function checker({
 	) {
 		const resolve = concrete?.resolver ?? resolveType;
 		const localRecordOnly = node.statements?.length !== 1 && !hasHandle(ret);
-		if (localRecordOnly && node.returnType?.kind !== 'data') return;
+		if (localRecordOnly && (!node.returnType || ret.kind !== 'type' || ret.family !== 'data')) return;
 		function checkValue(value: Node | undefined) {
 			if (!value || value.kind === 'done' || value.kind === 'break') return;
-			if (value.kind === '?' && hasHandle(ret)) {
+			if (localRecordOnly) value = collapsedValue(value);
+			if (value.kind === '?' && (localRecordOnly || hasHandle(ret))) {
 				checkValue(value.children[1]);
 				checkValue(value.children[2]);
 				return;
 			}
 			if (localRecordOnly) {
-				value = collapsedValue(value);
 				if (value.kind !== 'ident') return;
 				const expected = concrete?.specializeRecordFields(node.symbol.returnType) ?? ret;
 				const actual = concrete
