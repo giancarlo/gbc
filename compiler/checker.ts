@@ -719,7 +719,7 @@ export function checker({
 		if (
 			at.kind === 'type' &&
 			at.family !== 'unknown' &&
-			(!canAssign(target, at) || !resourceArmsFit(args, target))
+			!argumentFits(args, at, target, resolve)
 		)
 			error(
 				`Type "${typeToStr(at)}" is not assignable to "${target.name}"`,
