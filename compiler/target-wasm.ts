@@ -1958,7 +1958,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 	): Type {
 		const child = node.children[0];
-		const t = compileExpr(child, fn);
+		const t = compileValueExpr(child, fn);
 		if (isFloatType(t)) {
 			fn.body.push(gbcToWasm(t) === F32 ? OP_F32_NEG : OP_F64_NEG);
 			return t;
@@ -2519,7 +2519,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				return BaseTypes.Bool;
 			}
 			case '~': {
-				const at = compileExpr(node.children[0], fn);
+				const at = compileValueExpr(node.children[0], fn);
 				const wide = isInt64Type(at);
 				fn.body.push(wide ? OP_I64_CONST : OP_I32_CONST);
 				sleb128(-1, fn.body);

@@ -771,6 +771,10 @@ main {
 	(${lhs} ${op} (1 >> { 7 >> out; next $ > 0 })) >> out
 }`;
 		for (const [name, src, expected] of [
+			['Int32 -', 'main { (-(1 >> { $ + 1 })) >> out; 9 >> out }', ['-2', '9']],
+			['Int32 - with output', 'main { (-(1 >> { 7 >> out; next $ + 1 })) >> out; 9 >> out }', ['7', '-2', '9']],
+			['Int32 ~', 'main { (~(1 >> { $ + 1 })) >> out; 9 >> out }', ['-3', '9']],
+			['Int32 ~ with output', 'main { (~(1 >> { 7 >> out; next $ + 1 })) >> out; 9 >> out }', ['7', '-3', '9']],
 			['Bool !', 'main { (!(1 >> { $ > 0 })) >> out; 9 >> out }', ['false', '9']],
 			['Bool ! with output', 'main { (!(0 >> { 7 >> out; next $ > 0 })) >> out; 9 >> out }', ['7', 'true', '9']],
 			['Bool left', 'main { ((1 >> { $ > 0 }) && true) >> out; 9 >> out }', ['true', '9']],
