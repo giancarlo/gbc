@@ -2657,7 +2657,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const rhs = node.children[1];
 		if (!zeroError && !overflowError) return undefined;
 		const lhs = node.children[0];
-		const compileOperand = intType === BaseTypes.Int32 ? compileValueExpr : compileExpr;
+		const compileOperand = needsIntegerValueOperand(intType) ? compileValueExpr : compileExpr;
 		const at = compileOperand(lhs, fn);
 		if (useWide) coerceToInt64(at, fn);
 		const dividendLocal = allocLocal(fn, payWasm);

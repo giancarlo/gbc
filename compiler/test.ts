@@ -2168,6 +2168,20 @@ main { f(3); f(0) }`;
 		}
 	});
 
+	s.test('checked Int64 division and remainder consume inline pipe operands in order', (a: TestApi) => {
+		for (const [op, value] of [['/', '3'], ['%', '1']] as const) {
+			const source = (lhs: string, rhs: string) =>
+				`f = (a: Int64, b: Int64) { (${lhs} ${op} ${rhs}) >> Int64 { $ } | Error { Int64(42) } >> out; 9 >> out };
+main { f(Int64(10), Int64(3)); f(Int64(10), Int64(0)) }`;
+			const expected = [value, '9', '42', '9'];
+			checkBorrowedCall(a, source('a', 'b'), expected);
+			checkBorrowedCall(a, source('(a >> { $ })', 'b'), expected);
+			checkBorrowedCall(a, source('a', '(b >> { $ })'), expected);
+			checkBorrowedCall(a, source('(a >> { 7 >> out; next $ })', '(b >> { 8 >> out; next $ })'),
+				['7', '8', value, '9', '7', '8', '42', '9']);
+		}
+	});
+
 	s.test('checked Int32 pipe divisors preserve signed minimum behavior', (a: TestApi) => {
 		checkBorrowedCall(a, `f = (d: Int32) {
 	(-2147483648 / (d >> { $ })) >> Int32 { $ } | DivByZero { 10 } | NumericOverflow { 20 } >> out;
