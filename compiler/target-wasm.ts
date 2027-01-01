@@ -24,6 +24,7 @@ import {
 	namedPipeFields,
 	pipeArgumentNodes,
 	pipeSlot,
+	isCopyType,
 	isVoidType,
 	type BorrowOrigin,
 } from './semantic.js';
@@ -2868,7 +2869,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileComparisonValue(node: Node, fn: FuncBuilder, drops?: ComparisonDrops): Type {
 		if (!drops || evaluatedArguments.get(fn)?.has(node)) return compileExpr(node, fn);
-		node = literalFieldValue(node);
 		if (node.kind === '.') return compileMember(node, fn, drops);
 		if (node.kind === 'data') return compileData(node, fn, drops);
 		if (node.kind === '?') return compileTernary(node, fn, undefined, drops);
@@ -5423,7 +5423,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileMember(node: NodeMap['.'], fn: FuncBuilder, drops?: ComparisonDrops): Type {
 		const recv = node.children[0];
 		const field = node.children[1];
-		if (recv.kind === 'data') return compileExpr(memberDataTarget(recv, field), fn);
+		if (recv.kind === 'data') {
+			if (!dataItems(recv).some(item => item.kind === 'propdef') || !isCopyType(inferType(node, fn)))
+				return compileComparisonValue(memberDataTarget(recv, field), fn, drops);
+			const cleanup = drops ?? [];
+			const result = compileLiteralProjection(recv, field, fn, cleanup);
+			if (!drops) for (const drop of cleanup) drop();
+			return result;
+		}
 		if (
 			recv.kind === 'ident' &&
 			recv.symbol.kind === 'variable' &&
@@ -5469,21 +5476,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			: undefined;
 	}
 
+	function isStaticMember(value: Node): boolean {
+		return value.kind === 'number' ||
+			(value.kind === 'ident' &&
+				(value.symbol.kind === 'literal' ||
+					value.symbol.kind === 'function' ||
+					typeOf(value.symbol).kind === 'function'));
+	}
+
 	function isStaticNamespace(value: NodeMap['data']): boolean {
 		const items = dataItems(value).flatMap(flattenDataItem);
-		return (
-			items.length > 0 &&
-			items.every(item => {
-				const value = itemValue(item);
-				return (
-					value.kind === 'number' ||
-					(value.kind === 'ident' &&
-						(value.symbol.kind === 'literal' ||
-							value.symbol.kind === 'function' ||
-							typeOf(value.symbol).kind === 'function'))
-				);
-			})
-		);
+		return items.length > 0 && items.every(item => isStaticMember(itemValue(item)));
 	}
 
 	function compileLiteralProjection(
@@ -5494,8 +5497,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type {
 		const selected = memberDataTarget(literal, field);
 		let result: Type = BaseTypes.Unknown;
-		for (const item of dataItems(literal)) {
+		function evaluate(item: Node) {
 			const value = itemValue(item);
+			if (value !== selected) {
+				if (value.kind === ',') return value.children.forEach(evaluate);
+				if (isStaticMember(value)) return;
+			}
 			const type = compileComparisonValue(value, fn, drops);
 			if (value === selected) result = type;
 			else if (hasRuntimeValue(type)) {
@@ -5503,6 +5510,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				if (isUnionType(type)) fn.body.push(OP_DROP);
 			}
 		}
+		dataItems(literal).forEach(evaluate);
 		return result;
 	}
 

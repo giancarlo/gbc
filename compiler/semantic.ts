@@ -355,6 +355,20 @@ export function namedPipeFields(keys: string[], params: readonly Symbol[]) {
 	return keys.length < params.length && keys.some(key => Number.isNaN(Number(key))) ? keys : undefined;
 }
 
+export function isCopyType(type: Type): boolean {
+	if (type.kind !== 'type') return false;
+	if (type.family === 'union') return type.members.every(isCopyType);
+	return (
+		type.family === 'int' ||
+		type.family === 'uint' ||
+		type.family === 'float' ||
+		type.family === 'char' ||
+		type.family === 'bool' ||
+		type.family === 'void' ||
+		type.family === 'literal'
+	);
+}
+
 export function isVoidType(type: Type | undefined) {
 	return type?.kind === 'type' && type.family === 'void';
 }

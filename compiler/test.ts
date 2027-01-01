@@ -9526,6 +9526,36 @@ main {
 			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps record field 1']);
 			checkBorrowedCall(a, source('other'), ['original1', '1']);
 		});
+		p('Copy projections evaluate record initializers in order around the snapshot.', a => {
+			const source = (expr: string) => `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
+f = (b: var Buffer<Int32>) { b >> { ${expr} >> out; get($, 0) >> out; done } };
+main { b = Buffer<Int32>(1); set(b, 0, 7); f(b) }`;
+			const snapshot = '[s = get($, 0), n = replace($)].s';
+			checkBorrowedCall(a, source(snapshot), ['7', '9']);
+			checkBorrowedCall(a, source('[n = replace($), s = get($, 0)].s'), ['9', '9']);
+			checkBorrowedCall(a, source(`(${snapshot} == 7)`), ['true', '9']);
+		});
+		p('Copy projections run record initializers once and preserve positional tuple selection.', a => {
+			const source = (expr: string) => `mark = (n: Int32): Int32 { n >> out; next n };
+main { ${expr} >> out }`;
+			const record = '[a = mark(1), b = mark(2), c = mark(3)]';
+			checkBorrowedCall(a, source(`${record}.b`), ['1', '2', '3', '2']);
+			checkBorrowedCall(a, source(`${record}.1`), ['1', '2', '3', '2']);
+			checkBorrowedCall(a, source('[mark(1), mark(2)].1'), ['2', '2']);
+			checkBorrowedCall(a, 'main { [s = 7, void].s >> out }', ['7']);
+			checkBorrowedCall(a, 'f = (x: Int32): Int32 { x >> out; next x }; main { [s = 7, callback = f, n = f(1)].s >> out }', ['1', '7']);
+			checkBorrowedCall(a, 'mark = () { 1 >> out }; main { [s = 7, void, mark()].s >> out }', ['1', '7']);
+		});
+		p('A later initializer can exit before the projected value is printed.', (a: TestApi) => {
+			const { bytes, errors } = Program().compile(`stop = (): Int32 { runtime.exit(3); next 1 };
+main { [s = 7, n = stop()].s >> out }`);
+			a.equalValues(errors, []);
+			a.assert(bytes);
+			a.ok(WebAssembly.validate(bytes));
+			const output: string[] = [];
+			a.equal(runWasm(bytes, text => output.push(text)).exitCode, 3);
+			a.equalValues(output, []);
+		});
 		p('Projecting a record field still evaluates later initializers.', a => {
 			const source = (owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
 main {

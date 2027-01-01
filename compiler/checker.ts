@@ -27,7 +27,7 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { argumentNodes, dataItems, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
+import { isCopyType, argumentNodes, dataItems, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 function requiresOwner(type: Type) {
@@ -1426,20 +1426,6 @@ export function checker({
 		if (node.kind === 'fn') return referencesSymbol(node, symbol);
 		return childNodes(node).some(
 			child => !!child && nestedFunctionReferences(child, symbol),
-		);
-	}
-
-	function isCopyType(type: Type): boolean {
-		if (type.kind !== 'type') return false;
-		if (type.family === 'union') return type.members.every(isCopyType);
-		return (
-			type.family === 'int' ||
-			type.family === 'uint' ||
-			type.family === 'float' ||
-			type.family === 'char' ||
-			type.family === 'bool' ||
-			type.family === 'void' ||
-			type.family === 'literal'
 		);
 	}
 
