@@ -1077,7 +1077,7 @@ export function checker({
 	function checkNestedMutations(node: Node, bound: Evaluation, context: typeof semantic) {
 		const resolve = context.resolver;
 		const later = new Map<Symbol, Node>();
-		const stageInputsToCheck = node.kind === 'interp' ? borrows.mutableStageInputs : undefined;
+		const stageInputsToCheck = node.kind === '==' || node.kind === '!=' || node.kind === 'data' ? undefined : borrows.mutableStageInputs;
 		function collect(node: Node, input?: Symbol) {
 			const source = stageInputsToCheck?.get(node);
 			if (source)

@@ -9591,15 +9591,16 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 			for (const [same, other] of [
 				['replace(b)', 'replace(other)'],
 				['b -> replace()', 'other -> replace()'],
+				['b >> replace', 'other >> replace'],
 				['0 >> { next replace(b) }', '0 >> { next replace(other) }'],
 				['b >> { next replace($) }', 'other >> { next replace($) }'],
 			] as const) {
 				for (const body of [allocate, 's >> out; n >> out']) {
-					const result = Program().compile(source(`show(get(b, 0), ${same})`, body));
+					const result = Program().compile(source(`show(get(b, 0), ${same}); get(b, 0) >> out`, body));
 					a.equal(result.bytes, undefined);
 					a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 1 of the outer call']);
 				}
-				checkBorrowedCall(a, source(`other = Buffer<String>(1); set(other, 0, 'old'); show(get(b, 0), ${other})`), ['original1', 'changed!1']);
+				checkBorrowedCall(a, source(`other = Buffer<String>(1); set(other, 0, 'old'); show(get(b, 0), ${other}); get(b, 0) >> out`), ['original1', 'changed!1', 'original1']);
 				checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
 show = (s: Int32, n: Int32) { t = 'changed!\${n}'; s >> out; t >> out };
 main { b = Buffer<Int32>(1); set(b, 0, 7); show(get(b, 0), ${same}); get(b, 0) >> out }`, ['7', 'changed!1', '9']);
