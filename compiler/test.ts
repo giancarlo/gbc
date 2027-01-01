@@ -6159,6 +6159,24 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		checkBorrowedCall(a, 'main { b=Buffer<Int32>(2); set(b,1,42); get(b,(1 >> { $ })) >> out }', ['42']);
 	});
 
+	s.test('Buffer set consumes inline pipe indices once', (a: TestApi) => {
+		const write = (body: string) =>
+			`main { b = Buffer<Int32>(1); set(b, (0 >> { ${body} }), 42); get(b, 0) >> out }`;
+		checkBorrowedCall(a, write('$'), ['42']);
+		checkBorrowedCall(a, write('7 >> out; next $'), ['7', '42']);
+	});
+
+	s.test('Buffer set traps when the inline pipe yields the fixed length', (a: TestApi) => {
+		const { bytes, errors } = Program().compile(`
+			write = (i:Int32) { b = Buffer<Int32>(1); set(b, (i >> { $ }), 42) };
+			main { write(1) }
+		`);
+		a.equalValues(errors, []);
+		a.assert(bytes);
+		a.ok(WebAssembly.validate(bytes));
+		a.throws(() => runWasm(bytes), { message: 'unreachable' });
+	});
+
 	s.test('unset checks the parameter type through an identity pipe', (a: TestApi) => {
 		const clear = (type: string, value: string) =>
 			`clear = (i:${type}) { b=Buffer<NativeHandle>(1); unset(b,(i >> { next $ })) }; main { clear(${value}) }`;

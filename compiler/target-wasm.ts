@@ -4488,7 +4488,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		compileExpr(bNode, fn);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(base, fn.body);
-		compileExpr(iNode, fn);
+		compileValueExpr(iNode, fn);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(idx, fn.body);
 		fn.body.push(OP_LOCAL_GET);
