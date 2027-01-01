@@ -2657,11 +2657,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const rhs = node.children[1];
 		if (!zeroError && !overflowError) return undefined;
 		const lhs = node.children[0];
-		const at = compileExpr(lhs, fn);
+		const compileOperand = intType === BaseTypes.Int32 ? compileValueExpr : compileExpr;
+		const at = compileOperand(lhs, fn);
 		if (useWide) coerceToInt64(at, fn);
 		const dividendLocal = allocLocal(fn, payWasm);
 		emitStoreLocal(dividendLocal, fn);
-		const bt = compileExpr(rhs, fn);
+		const bt = compileOperand(rhs, fn);
 		if (useWide) coerceToInt64(bt, fn);
 		const divLocal = allocLocal(fn, payWasm);
 		emitStoreLocal(divLocal, fn);

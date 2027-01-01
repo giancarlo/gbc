@@ -2155,6 +2155,27 @@ main {
 		}
 	});
 
+	s.test('checked Int32 division and remainder consume inline pipe operands in order', (a: TestApi) => {
+		for (const [op, value] of [['/', '3'], ['%', '1']] as const) {
+			const source = (lhs: string, rhs: string) =>
+				`f = (d: Int32) { (${lhs} ${op} ${rhs}) >> Int32 { $ } | Error { 42 } >> out; 9 >> out };
+main { f(3); f(0) }`;
+			const expected = [value, '9', '42', '9'];
+			checkBorrowedCall(a, source('(10 >> { $ })', 'd'), expected);
+			checkBorrowedCall(a, source('10', '(d >> { $ })'), expected);
+			checkBorrowedCall(a, source('(10 >> { 7 >> out; next $ })', '(d >> { 8 >> out; next $ })'),
+				['7', '8', value, '9', '7', '8', '42', '9']);
+		}
+	});
+
+	s.test('checked Int32 pipe divisors preserve signed minimum behavior', (a: TestApi) => {
+		checkBorrowedCall(a, `f = (d: Int32) {
+	(-2147483648 / (d >> { $ })) >> Int32 { $ } | DivByZero { 10 } | NumericOverflow { 20 } >> out;
+	(-2147483648 % (d >> { $ })) >> Int32 { $ } | DivByZero { 10 } >> out
+};
+main { f(-1) }`, ['20', '0']);
+	});
+
 	s.test('Int32 subtraction rejects a string inline pipe value', (a: TestApi) => {
 		const result = Program().compile("main { ((1 >> { 's' }) - 3) >> out; 9 >> out }");
 		a.ok(result.errors.some(e => e.message.includes('Operator "-" cannot be applied')));
