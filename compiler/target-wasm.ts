@@ -2236,7 +2236,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (!taken) return BaseTypes.Void;
 			return compileArm(taken, drops);
 		}
-		compileExpr(cond, fn);
+		compileValueExpr(cond, fn);
 		const branches = comparisonBranches(fn, drops);
 		fn.body.push(OP_IF);
 		if (!elseBranch) {

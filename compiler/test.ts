@@ -732,6 +732,30 @@ main {
 	});
 });
 
+const inlinePipeConditions = spec('Inline pipe ternary conditions', s => {
+	for (const [pipe, expected] of [
+		['1 >> { $ > 0 }', ['2', '9']],
+		['0 >> { $ > 0 }', ['3', '9']],
+		['1 >> { 7 >> out; next $ > 0 }', ['7', '2', '9']],
+		['0 >> { 7 >> out; next $ > 0 }', ['7', '3', '9']],
+	] as const)
+		s.test(`${pipe}`, (a: TestApi) => {
+			for (const source of [
+				`main { ok = ${pipe}; (ok ? 2 : 3) >> out; 9 >> out }`,
+				`main { ((${pipe}) ? 2 : 3) >> out; 9 >> out }`,
+			]) {
+				const result = Program().compile(source);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [...expected]);
+			}
+		});
+});
+
 const inlinePipeComparisons = spec('Inline pipe comparisons', s => {
 	for (const debug of [false, true]) {
 		const compare = (op: string, value: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
@@ -1420,6 +1444,7 @@ main { check(Buffer<Int32>(4)) }`);
 			b = Array<Int32>(2); set(b,0,7); set(b,1,9); f(b) >> out }`, ['hello', '7', '9']);
 	});
 	s.addSpec(inlinePipeComparisons);
+	s.addSpec(inlinePipeConditions);
 	s.addSpec(borrowingUnionResults);
 	s.addSpec(borrowingBufferResults);
 	s.addSpec(borrowingRecordResults(''));
