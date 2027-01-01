@@ -1,0 +1,88 @@
+fail = (): Void { runtime.exit(1) };
+Clients = 2;
+Ok = 75;
+Locked = 66;
+Failed = 69;
+
+update = (data: Buffer<Uint8>): Int32 {
+	@fs.tryLock('data.lock') >> (lock: own NativeHandle) {
+		status = @fs.write('data',data) >> Int32 { $ == 1 ? Ok : Failed } | Error { Failed };
+		next close(lock) >> Int32 { status } | Error { Failed }
+	} | Busy { Locked } | IoError { Failed } | Unsupported { Failed }
+		| InvalidRange { Failed } | OutOfMemory { Failed }
+};
+
+reply = (peer: NativeHandle, data: var Buffer<Uint8>) {
+	status = update(data);
+	set(data,0,Uint8(status));
+	writeFrom(peer,data,0,1) >> Int32 { $ != 1 ? 'lost:' >> out } | Error { 'lost:' >> out }
+};
+
+receive = (peer: NativeHandle): Bool {
+	data = Buffer<Uint8>(1);
+	next readInto(peer,data,0,1) >> Int32 { reply(peer,data); next false }
+		| WouldBlock { true } | Interrupted { true } | EndOfFile { false }
+		| Closed { false } | IoError { false } | Unsupported { false } | InvalidRange { false }
+};
+
+again = (q: var @event.Loop) {
+	@event.rearm(q,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
+};
+
+admit = (q: var @event.Loop, peer: own NativeHandle) {
+	@event.submit(q,peer,PollRead,0.0,1) >> Int64 {
+		@event.bytes(q) > Clients ? (!@event.cancel(q,$) ? fail())
+	} | Busy { 'full:' >> out } | Closed { fail() } | InvalidRange { fail() }
+};
+
+type Accepted = NativeHandle | Closed | WouldBlock | Interrupted | IoError | OutOfMemory | Unsupported;
+
+ready = (h: PollHandle): own Accepted | Bool {
+	h >> (l: Listener): own Accepted { @socket.accept(l) }
+		| NativeHandle { receive($) } | Pending { IoError() }
+};
+
+dispatch = (q: var @event.Loop) {
+	ok = ready(get(q.entries,@event.slot(q)).handle) >> (peer: own NativeHandle) {
+		admit(q,peer); again(q); next true
+	} | Bool { $ ? again(q) : @event.release(q); next true }
+		| WouldBlock { again(q); next true } | Interrupted { again(q); next true }
+		| Closed { false } | IoError { false } | Unsupported { false } | OutOfMemory { false };
+	ok >> Bool { !$ ? fail() }
+};
+
+report = (q: @event.Loop) {
+	@event.count(q) >> out;
+	@event.bytes(q) >> out;
+	line = Buffer<Uint8>(1);
+	set(line,0,Uint8(10));
+	stdout(line) >> Int32 { $ != 1 ? fail() } | Error { fail() }
+};
+
+complete = (q: var @event.Loop) {
+	@event.flags(q) == @event.Cancelled ? ('cancel:' >> out, @event.release(q)) : dispatch(q);
+	report(q)
+};
+
+serve = (q: var @event.Loop, listener: own Listener, port: Int32) {
+	@event.submit(q,listener,PollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
+	port >> out;
+	':' >> out;
+	report(q);
+	loop >> (i: Int32) {
+		@event.step(q,60000) >> Int64 {
+			$ > Int64(0) ? complete(q)
+		} | Error { fail() }
+	}
+};
+
+main {
+	@tcp.listen('127.0.0.1',0,8) >> (listener: own Listener) {
+		port = @tcp.localPort(listener) >> Int32 { $ } | Error { -1 };
+		port < 1 ? fail();
+		@event.create(Clients + 2,Clients + 1) >> (q: own @event.Loop) {
+			serve(q,listener,port); done
+		} | Error { fail() }; done
+	} | Unsupported { 'Unsupported' >> out } | IoError { fail() }
+		| InvalidRange { fail() } | OutOfMemory { fail() }
+}

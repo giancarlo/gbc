@@ -1163,6 +1163,34 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('packaged loopback service coordinates file updates and drains excess clients', (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-service-'));
+		const options = { cwd, encoding: 'utf8', timeout: 20000 } as const;
+		const cli = (...args: string[]) => execFileSync(process.execPath, [executable, ...args], options);
+		try {
+			const source = readFileSync(new URL('../../cli/service.gb', import.meta.url), 'utf8');
+			writeFileSync(join(cwd, 'service.gb'), source);
+			a.equal(cli('run', 'service.gb'), 'Unsupported');
+			if (hasLinker) {
+				cli('build', '--llvm-wasm', 'service.gb');
+				a.equal(cli('run', 'service.wasm'), 'Unsupported');
+			}
+			cli('build', '--native', 'service.gb');
+			if (process.platform === 'linux') {
+				if (process.arch !== 'x64') {
+					const result = Program().compile(source, { target: 'llvm', nativeOS: 'linux' });
+					a.equalValues(result.errors, []);
+					a.assert(result.ir);
+					compileObject(result.ir, '-mtriple=x86_64-linux-gnu', join(cwd, 'service.x64.o'));
+				}
+				const peer = new URL('../../cli/test-service.mjs', import.meta.url).pathname;
+				execFileSync(process.execPath, [peer], options);
+			} else a.equal(execFileSync(join(cwd, 'service'), [], options), 'Unsupported');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('packaged event loop matches listener, pending connection and FIFO by ID', (a: TestApi) => {
 		if (process.platform !== 'linux') a.ok(true);
 		else {

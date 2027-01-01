@@ -37,6 +37,47 @@ NUL returns `InvalidRange`, handle allocation failure returns `OutOfMemory`,
 and other file or lock failures return `IoError`. Wasm, macOS and native tests return
 `Unsupported`.
 
+### Concurrent loopback example
+
+From a repository checkout with npm dependencies installed on Linux x86-64
+or ARM64, put `opt`, `llc` and `cc` on PATH. Build the packaged CLI and run
+the GB service in its own empty directory (it **overwrites** `data`):
+
+```sh
+for pkg in sdk compiler cli; do npm run build package --prefix "$PWD/$pkg" || exit 1; done
+bin="$PWD/dist/cli/package/index.js"
+dir=$(mktemp -d)
+cp cli/service.gb "$dir/"
+cd "$dir"
+node "$bin" build --native service.gb
+./service
+```
+
+The first line is `PORT:10`. From another terminal, substitute that port
+for 12345 below. Each connection sends one byte, receives a one-byte status
+and closes. Stop the server with Ctrl-C.
+
+```sh
+node -e "require('node:net').connect(12345,'127.0.0.1').on('data', b => console.log(b.toString())).end('x')"
+```
+
+`K` means the service wrote exactly that byte, `B` means another process
+holds `data.lock` (retry on a new connection), and `E` means a file or lock
+error. A lost reply does not imply the write failed. Keep the lock file
+stable across restarts. File I/O and diagnostic output are synchronous;
+use a local directory and drain stdout. This is not an atomic store.
+
+The two digits after each event are live operations and reserved client
+bytes. The listener stays active. Two clients may wait indefinitely;
+an extra slot lets the loop cancel a third client without reading it
+(`43`, then `cancel:32` if both others stay idle). Disconnects release
+slots. Wasm and macOS report `Unsupported`.
+
+To repeat the contention, recovery and 100-cycle cleanup checks, run
+`npm test --prefix "$PWD/cli"` from the repository root. The Linux test
+uses Node clients, the system `flock` command and `/proc`; the service
+executable itself requires none of these.
+
 ## CLI test coverage
 
 From the repository root, run `npm run build --prefix cli -- test --grep ''`
