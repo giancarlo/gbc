@@ -676,6 +676,45 @@ main { s = [z = 1, y = 7, x = 42]; forward(s) >> out; s.y >> out }`;
 				a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '42', '7', '7']);
 			}
 		});
+		s.test(`conditional record arguments reject incompatible fields in either arm (debug=${debug})`, (a: TestApi) => {
+			for (const arms of ['[x=8,y=9] : r', 'r : [x=8,y=9]']) {
+				const result = Program({ debug }).compile(`type Point=[x:Int32,y:Int32];
+show=(p:own Point) { p.x >> out; p.y >> out };
+test=(flag:Bool) { r=[y='bad',x=42]; show(flag ? ${arms}) };
+main { test(false) }`);
+				a.ok(result.errors.some(e => e.message.includes('not assignable to parameter of type "Point"')));
+				a.equal(result.bytes, undefined);
+			}
+		});
+		s.test(`conditional record arguments use specialized arm types (debug=${debug})`, (a: TestApi) => {
+			for (const arms of ['[x=8,y=9] : r', 'r : [x=8,y=9]']) {
+				for (const field of [false, true]) {
+					const compile = (y: string) => Program({ debug }).compile(`type Point=[x:Int32,y:Int32];
+show=(p:own Point) { p.x >> out; p.y >> out };
+test=<T>(flag:Bool,${field ? 'v:T' : 'r:own T'}) {
+	${field ? 'r=[y=v,x=42];' : ''}
+	show(flag ? ${arms})
+};
+main { test(false,${field ? y : `[y=${y},x=42]`}) }`);
+					const bad = compile("'bad'");
+					a.ok(bad.errors.some(e => e.message.includes('not assignable to parameter of type "Point"')));
+					a.equal(bad.bytes, undefined);
+					a.ok(compile('1').bytes);
+				}
+			}
+		});
+		s.test(`nested conditional record arguments specialize field types (debug=${debug})`, (a: TestApi) => {
+			for (const arms of ['[p=[x=8,y=9]] : r', 'r : [p=[x=8,y=9]]']) {
+				const compile = (y: string) => Program({ debug }).compile(`type Point=[x:Int32,y:Int32];
+show=(a:own [p:Point]) { a.p.x >> out; a.p.y >> out };
+test=<T>(flag:Bool,v:T) { r=[p=[x=42,y=v]]; show(flag ? ${arms}) };
+main { test(false,${y}) }`);
+				const bad = compile("'bad'");
+				a.ok(bad.errors.some(e => e.message.includes('not assignable to parameter')));
+				a.equal(bad.bytes, undefined);
+				a.ok(compile('1').bytes);
+			}
+		});
 		s.test(`conditional arguments preserve field labels across ownership modes (debug=${debug})`, (a: TestApi) => {
 			for (const [arms, expected] of [
 				['[x=8,y=9] : r', ['8', '9', '42', '1']],

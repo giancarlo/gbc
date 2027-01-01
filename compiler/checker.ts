@@ -553,12 +553,32 @@ export function checker({
 			error(`unset index must be less than buffer capacity ${capacity}`, index);
 	}
 
+	function argumentFits(arg: Node | undefined, actual: Type, target: Type, resolve: typeof resolver) {
+		if (literalFits(arg, target)) return true;
+		if (arg?.kind !== '?' || target.kind !== 'type' || target.family !== 'data')
+			return canAssign(target, actual) && resourceArmsFit(arg, target);
+
+		function recordType(type: Type): Type {
+			if (!hasUnresolvedType(type)) return type;
+			if (resolve === resolver) return BT.Unknown;
+			return semantic.specializeRecordFields(type, resolveField) ?? type;
+		}
+
+		function resolveField(node: Node): Type {
+			return recordType(resolve(node));
+		}
+
+		const value = recordType(actual);
+		return (value === BT.Unknown || canAssign(target, value)) &&
+			branchesFit(arg, target, resolveField);
+	}
+
 	function checkCallArgs(
 		chosen: SymbolMap['function'],
 		argTypes: Type[],
 		node: Node,
 		argNodes: readonly (Node | undefined)[],
-		specialized = false,
+		resolve = resolver,
 		slots?: readonly number[],
 	) {
 		const params = chosen.parameters;
@@ -576,16 +596,16 @@ export function checker({
 			const parameterType = params[i]?.type;
 			if (!typeA || !parameterType) continue;
 			const typeB = reduceType(parameterType, bindings);
-			if (literalFits(argNodes[i], typeB)) continue;
-			if (!canAssign(typeB, typeA) || !resourceArmsFit(argNodes[i], typeB))
-				error(
-					`Argument of type "${typeToStr(
-						typeA,
-					)}" is not assignable to parameter of type "${typeToStr(
-						typeB,
-					)}".`,
-					specialized ? argNodes[i] ?? node : node,
-				);
+			const arg = argNodes[i];
+			if (argumentFits(arg, typeA, typeB, resolve)) continue;
+			error(
+				`Argument of type "${typeToStr(
+					typeA,
+				)}" is not assignable to parameter of type "${typeToStr(
+					typeB,
+				)}".`,
+				resolve !== resolver ? arg ?? node : node,
+			);
 		}
 	}
 
@@ -956,7 +976,7 @@ export function checker({
 			if (bound.errors.length) return;
 			argTypes = bound.arguments.map(arg => arg ? resolveArg(arg) : BT.Unknown);
 			if (!argTypes.some(isTypeParam)) {
-				if (!intrinsic) checkCallArgs(chosen, argTypes, node, bound.arguments, true);
+				if (!intrinsic) checkCallArgs(chosen, argTypes, node, bound.arguments, resolveArg);
 				checkDeferredMutableArgs(fn, chosen, node, bound.arguments, threadArgCount, resolve);
 			}
 			if (ordinaryCall) return;
@@ -2379,7 +2399,7 @@ export function checker({
 				const actual = bound.arguments.map(arg => arg ? values.get(arg)?.type ?? typeOf(arg) : BT.Unknown);
 				const roles = target.parameters?.flatMap((param, i) => param.type && isNativeHandle(param.type) ? [i] : []);
 				if (roles?.length && !errors.length)
-					checkCallArgs(target, actual, call, bound.arguments, true, roles);
+					checkCallArgs(target, actual, call, bound.arguments, typeOf, roles);
 				checkSpecialization(target, actual);
 				if (isCopyType(output)) return;
 				if (ownResult(target))
@@ -3477,7 +3497,7 @@ export function checker({
 		if (types.some(isTypeParam)) return;
 		const args = bound?.arguments ?? (source && isStringRead(fn)
 			? semantic.stageArguments(source, input, fn.parameters).args : []);
-		checkCallArgs(fn, types, stage, args, false, defaultsOnly ? bound?.defaulted : undefined);
+		checkCallArgs(fn, types, stage, args, resolve, defaultsOnly ? bound?.defaulted : undefined);
 	}
 
 	function recordPipeGrowth(stage: Node, emit: Type, source: Node) {

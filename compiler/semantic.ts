@@ -1615,14 +1615,14 @@ export function createSemanticContext(
 		if (type.kind === 'type' && type.family !== 'fn') return type;
 	}
 
-	function specializeRecordFields(type: Type | undefined) {
+	function specializeRecordFields(type: Type | undefined, resolve = resolver) {
 		if (type?.kind === 'type' && type.family === 'unknown') type = reduceType(type);
 		if (type?.kind !== 'type' || type.family !== 'data') return type;
 		const members: Record<string, Symbol> = {};
 		for (const [key, member] of Object.entries(type.members)) {
 			const field = member.definition;
 			const concrete = field?.kind === 'propdef' && field.value
-				? resolver(field.value)
+				? resolve(field.value)
 				: member.type && reduceType(member.type);
 			members[key] = member.kind === 'variable' && concrete ? { ...member, type: concrete } : member;
 		}
