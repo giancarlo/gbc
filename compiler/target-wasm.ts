@@ -14,6 +14,7 @@ import {
 	numericConversion,
 	setDivByZero,
 	dataItems,
+	dataMemberKeys,
 	dataMemberValue,
 	staticLength,
 	lengthEffects,
@@ -683,14 +684,7 @@ function fieldLayout(members: Record<string, GbcSymbol>): {
 	offs: number[];
 	total: number;
 } {
-	const keys = Object.keys(members);
-	const firstLabel = keys.findIndex(key => Number.isNaN(Number(key)));
-	if (firstLabel > 0) {
-		const labels = keys.slice(firstLabel);
-		let label = 0;
-		for (let i = 0; i < keys.length; i++)
-			keys[i] = Object.hasOwn(members, i) ? String(i) : labels[label++] ?? String(i);
-	}
+	const keys = dataMemberKeys(members);
 	const { offs, total } = layoutTypes(
 		keys.map(k => members[k]?.type ?? BaseTypes.Int32),
 	);

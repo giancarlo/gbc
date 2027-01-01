@@ -1397,6 +1397,31 @@ main { spin(0, 0, 'ok') >> out }`);
 		});
 	});
 
+	s.test('mixed record positions retain their declared types during interpolation', (a: TestApi) => {
+		const result = Program().compile(`replace = (b: var Buffer<String>): [v: Int32] { set(b, 0, 'new'); next [v = 1] };
+show = (r: [s: String, Int32]) { t = 'changed!\${r.1}'; r.s >> out; t >> out };
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	other = Buffer<String>(1); set(other, 0, 'old');
+	show([s = get(b, 0), replace(other).v])
+}`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		const runtime = runWasm(result.bytes, text => output.push(text.slice(0, 10)));
+		a.equal(runtime.exitCode, 0);
+		a.equalValues(output, ['original1', 'changed!1']);
+	});
+
+	s.test('numeric access to a mixed record follows source order', (a: TestApi) => {
+		const source = (slot: number) => `show = (r: [s: String, Int32]) { (r.${slot} + 1) >> out };
+main { show([s = 'ok', 1]) }`;
+		checkBorrowedCall(a, source(1), ['2']);
+		const result = Program().compile(source(0));
+		a.equal(result.bytes, undefined);
+		a.ok(result.errors.some(e => e.message.includes('types "String" and "Int32"')));
+	});
+
 	s.test('interpolation evaluates each choice once and preserves borrowed Strings', (a: TestApi) => {
 		const result = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
 make = (i: Int32): own String { 'made' >> out; next 'v\${i}' };

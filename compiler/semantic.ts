@@ -60,6 +60,18 @@ export function dataItems(node: Node): Node[] {
 	return node.kind === 'data' ? argumentNodes(node.children[0]) : [];
 }
 
+export function dataMemberKeys(members: Record<string, Symbol>): string[] {
+	const keys = Object.keys(members);
+	const firstLabel = keys.findIndex(key => Number.isNaN(Number(key)));
+	if (firstLabel > 0) {
+		const labels = keys.slice(firstLabel);
+		let label = 0;
+		for (let i = 0; i < keys.length; i++)
+			keys[i] = Object.hasOwn(members, i) ? String(i) : labels[label++] ?? String(i);
+	}
+	return keys;
+}
+
 export function dataMemberValue(receiver: NodeMap['data'], field: Node): Node | undefined {
 	const items = dataItems(receiver);
 	const item = field.kind === 'number' ? items[Number(field.value)]
@@ -1946,9 +1958,8 @@ export function createSemanticContext(
 		}
 		const lt = resolve(left);
 		if (lt.kind === 'type' && lt.family === 'data') {
-			const keys = Object.keys(lt.members);
 			let key: string | undefined;
-			if (right.kind === 'number') key = keys[Number(right.value)];
+			if (right.kind === 'number') key = dataMemberKeys(lt.members)[Number(right.value)];
 			else if (right.kind === 'ident') key = right.symbol.name;
 			const m = key !== undefined && !isOpaqueSlot(key) ? lt.members[key] : undefined;
 			if (m?.kind === 'variable' && m.type) return m.type;
