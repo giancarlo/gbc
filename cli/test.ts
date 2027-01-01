@@ -1270,6 +1270,58 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('signal source reports Unsupported without Linux resources', (a: TestApi) => {
+		const source = `main {
+			@process.signals() >> NativeHandle { @process.readSignal($) >> Int32 { $ >> out } | Error { 'bad' >> out } }
+				| Unsupported { 'unsupported' >> out } | Busy { 'busy' >> out }
+				| IoError { 'io' >> out } | OutOfMemory { 'oom' >> out }
+		}`;
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-signals-'));
+		const options = { cwd, encoding: 'utf8', timeout: 10000 } as const;
+		const cli = (...args: string[]) => execFileSync(process.execPath, [executable, ...args], options);
+		try {
+			for (const nativeOS of [undefined, 'darwin'] as const) {
+				const result = Program().compile(source, { target: 'llvm', nativeOS });
+				a.equalValues(result.errors, []);
+				a.assert(result.ir);
+				a.ok(!result.ir.includes('@signalfd') && !result.ir.includes('@gb.readSignal'));
+			}
+			writeFileSync(join(cwd, 'probe.gb'), source);
+			a.equal(cli('run', 'probe.gb'), 'unsupported');
+			if (hasLinker) {
+				cli('build', '--llvm-wasm', 'probe.gb');
+				a.equal(cli('run', 'probe.wasm'), 'unsupported');
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('signal source wakes event waits and restores state after failure, release and drop', (a: TestApi) => {
+		if (process.platform !== 'linux') a.ok(true);
+		else {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-signals-'));
+			try {
+				const source = readFileSync(new URL('../../cli/test-signals.gb', import.meta.url), 'utf8');
+				const wrapper = new URL('../../cli/test-signals.c', import.meta.url).pathname;
+				const host = nativeToolchain('linux', process.arch);
+				const artifact = join(cwd, 'signals');
+				const wrap = 'open flock signalfd pthread_sigmask poll'.split(' ').map(name => '-Wl,--wrap=' + name);
+				for (const debug of [false, true]) {
+					const result = Program({ debug }).compile(source, { target: 'llvm', nativeOS: 'linux' });
+					a.equalValues(result.errors, []);
+					a.assert(result.ir);
+					if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
+					compileObject(result.ir, '-mtriple=' + host.target, artifact + '.o');
+					execFileSync(host.command, [...host.args, wrapper, ...wrap, artifact + '.o', '-o', artifact]);
+					a.equal(execFileSync(artifact, [], { cwd, encoding: 'utf8', timeout: 10000 }), 'ok');
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		}
+	});
+
 	s.test('event loop batches ready pipes, bounds admission and recovers from clock and wait errors', (a: TestApi) => {
 		if (process.platform !== 'linux') a.ok(true);
 		else {

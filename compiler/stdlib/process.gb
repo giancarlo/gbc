@@ -1,0 +1,27 @@
+export SIGINT = 2;
+export SIGTERM = 15;
+
+type Subscription = NativeHandle | Busy | IoError | OutOfMemory | Unsupported;
+type SignalResult = Int32 | Unsupported | InvalidRange | Closed | WouldBlock | Interrupted | IoError;
+
+type CellError = Unsupported | OutOfMemory;
+type SignalHostResult = NativeHandle | CellError | Int32;
+external signalsHost: (interrupt: Int32, terminate: Int32): own SignalHostResult;
+external readSignalHost: (source: NativeHandle): Int32;
+
+failure = (e: own CellError): own Subscription { e };
+
+export signals = (): own Subscription {
+	signalsHost(SIGINT,SIGTERM)
+		>> (h: own NativeHandle): own NativeHandle { h }
+		| (e: own Unsupported): own Subscription { failure(e) }
+		| (e: own OutOfMemory): own Subscription { failure(e) }
+		| (n: Int32): own Subscription { n == -5 ? Busy() : IoError() }
+};
+
+export readSignal = (source: NativeHandle): own SignalResult {
+	readSignalHost(source) >> (n: Int32) {
+		n == SIGINT || n == SIGTERM ? n : n == -1 ? Unsupported() : n == -2 ? Closed()
+			: n == -4 ? InvalidRange() : n == -5 ? WouldBlock() : n == -6 ? Interrupted() : IoError()
+	}
+}

@@ -1,0 +1,49 @@
+expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out; done };
+ordinary = () {
+	@fs.tryLock('pipe') >> (h: own NativeHandle) {
+		expect(@process.readSignal(h) >> InvalidRange { true } | Int32 { false } | Closed { false }
+			| Unsupported { false } | WouldBlock { false } | Interrupted { false } | IoError { false });
+		b = Buffer<Uint8>(1);
+		expect(readInto(h,b,0,1) >> Int32 { $ == 1 } | Error { false });
+		expect(Int32(get(b,0)) == 65); done
+	} | Error { 'pipe' >> out }
+};
+receive = (q: var @event.Loop, id: Int64, signal: Int32) {
+	expect(id > Int64(0));
+	expect(@event.step(q,2000) >> Int64 { $ == id } | Error { false });
+	expect(@event.flags(q) == PollRead);
+	get(q.entries,@event.slot(q)).handle >> NativeHandle {
+		expect(@process.readSignal($) >> Int32 { $ == signal } | Error { false });
+		expect(@process.readSignal($) >> WouldBlock { true } | Int32 { false } | Closed { false }
+			| Unsupported { false } | InvalidRange { false } | Interrupted { false } | IoError { false }); done
+	} | Pending { 'pending' >> out } | Listener { 'listener' >> out }
+};
+run = (q: var @event.Loop, h: own NativeHandle) {
+	id = @event.submit(q,h,PollRead,0.0,0) >> Int64 { $ } | Error { Int64(-1) };
+	@process.signals() >> NativeHandle { 'overlap' >> out } | Busy { expect(true) }
+		| IoError { 'io' >> out } | Unsupported { 'unsupported' >> out } | OutOfMemory { 'oom' >> out };
+	ordinary();
+	receive(q,id,@process.SIGINT);
+	nextId = @event.rearm(q,PollRead,0.0) >> Int64 { $ } | Error { Int64(-1) };
+	receive(q,nextId,@process.SIGTERM);
+	@event.release(q)
+};
+cycle = (q: var @event.Loop) {
+	@process.signals() >> (h: own NativeHandle) {
+		expect(close(h) >> Int32 { true } | Error { false });
+		expect(@process.readSignal(h) >> Closed { true } | Int32 { false } | WouldBlock { false }
+			| Unsupported { false } | InvalidRange { false } | Interrupted { false } | IoError { false }); done
+	} | Error { 'close' >> out };
+	@process.signals() >> (h: own NativeHandle) {
+		expect(@event.submit(q,h,PollRead,0.0,1) >> Busy { true } | Int64 { false } | Closed { false } | InvalidRange { false }); done
+	} | Error { 'submit' >> out };
+	@process.signals() >> (h: own NativeHandle) { run(q,h); done } | Error { 'subscribe' >> out }
+};
+main {
+	@process.signals() >> NativeHandle { 'unexpected' >> out } | IoError { expect(true) }
+		| Busy { 'busy' >> out } | Unsupported { 'unsupported' >> out } | OutOfMemory { 'oom' >> out };
+	@event.create(1,0) >> (q: own @event.Loop) {
+		loop >> (i: Int32) { i >= 4 ? break; cycle(q) };
+		'ok' >> out
+	} | Error { 'create' >> out }
+}

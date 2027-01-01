@@ -1603,7 +1603,7 @@ ${members.join('\n')}
 			return value('double', `call double @gb.clock(i32 ${id})`);
 		}
 
-		function emitAcquisition(node: Node, enabled: boolean, name: 'pipeHost' | 'tryLockHost' | 'unixBindHost' | 'unixConnectHost' | 'bindHost' | 'connectHost' | 'acceptHost' | 'connectedHost', args: readonly Value[]): Value {
+		function emitAcquisition(node: Node, enabled: boolean, name: 'signalsHost' | 'pipeHost' | 'tryLockHost' | 'unixBindHost' | 'unixConnectHost' | 'bindHost' | 'connectHost' | 'acceptHost' | 'connectedHost', args: readonly Value[]): Value {
 			const result = shape(facts?.types.get(node), node);
 			const variant = (name: string) => result.variants?.find(item => item.heap?.name === name)?.heap ?? unsupported(node);
 			const oom = variant('OutOfMemory');
@@ -1641,9 +1641,13 @@ ${members.join('\n')}
 					return branch(register(`icmp eq i32 ${fd}, -2`), () => error('InvalidRange'), io, node, result);
 				}
 				return endpoint(handle, [], cell => {
-					const source = payload(input.operand);
+					const source = name === 'signalsHost' ? '' : payload(input.operand);
 					let fd: string;
 					switch (name) {
+						case 'signalsHost':
+							runtime.add(nativeSignalOwner).add(nativeSignalMask).add(nativeSignals);
+							fd = register(`call i32 @gb.signals(ptr ${cell.operand}, i32 ${input.operand}, i32 ${scalarArgument(args[1] ?? unsupported(node), 'i32', node)})`);
+							break;
 						case 'tryLockHost':
 							useNativePath();
 							runtime.add(nativeLock(closeOnExec));
@@ -1764,7 +1768,7 @@ ${members.join('\n')}
 			const [handle] = args;
 			const enabled = target === 'native' && nativeOS === 'linux';
 			switch (name) {
-				case 'pipeHost': case 'tryLockHost': case 'unixBindHost': case 'unixConnectHost': case 'bindHost': case 'connectHost': case 'acceptHost': case 'connectedHost':
+				case 'signalsHost': case 'pipeHost': case 'tryLockHost': case 'unixBindHost': case 'unixConnectHost': case 'bindHost': case 'connectHost': case 'acceptHost': case 'connectedHost':
 					return emitAcquisition(node, enabled && (name === 'pipeHost' || !entry?.testMode), name, args);
 				default: break;
 			}
@@ -1791,6 +1795,10 @@ ${members.join('\n')}
 					runtime.add('declare ptr @__errno_location()');
 					runtime.add(name === 'localPortHost' ? nativeLocalPort : name === 'peerHost' ? nativePeer : nativeFinish);
 					return value('i32', `call i32 @gb.${name}(i32 ${fd})`);
+				case 'readSignalHost':
+					runtime.add(nativeSignalOwner).add(nativeReadSignal);
+					useTransfer('read');
+					return value('i32', `call i32 @gb.readSignal(ptr ${handle.operand}, i32 ${fd})`);
 				case 'checkHost':
 					return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
 				case 'nonblockingHost':
@@ -1803,14 +1811,18 @@ ${members.join('\n')}
 			}
 		}
 
+		function useTransfer(op: 'read' | 'write') {
+			runtime.add(`declare i64 @${op}(i32, ptr, i64)`);
+			runtime.add('declare ptr @__errno_location()');
+			if (op === 'write') runtime.add(nativeSignalMask).add(nativePipeGuard);
+			runtime.add(nativeTransfer(op));
+		}
+
 		function emitTransfer(op: 'read' | 'write', node: Node, fd: string, args: readonly Value[]): Value {
 			const [, bytes, offset, count] = args;
 			if (bytes?.heap?.family !== 'buffer' || bytes.heap.elem?.name !== 'Uint8' || !offset || !count)
 				return unsupported(node);
-			runtime.add(`declare i64 @${op}(i32, ptr, i64)`);
-			runtime.add('declare ptr @__errno_location()');
-			if (op === 'write') runtime.add(nativePipeGuard);
-			runtime.add(nativeTransfer(op));
+			useTransfer(op);
 			return value('i32', `call i32 @gb.${op}.once(i32 ${fd}, ptr ${payload(bytes.operand)}, i32 ${length(bytes)}, i32 ${offset.operand}, i32 ${count.operand})`);
 		}
 
@@ -2789,14 +2801,14 @@ ${members.join('\n')}
 function runtimeDefinitions(runtime: Set<string>): string[] {
 	if (runtime.has(nativeOutput)) runtime.delete(emptyFlush);
 	else if (runtime.has(allocator)) runtime.add(emptyFlush);
-	if (runtime.has(nativeHandle)) runtime.add(handleRuntime(runtime.has(nativeUnixCleanup)));
+	if (runtime.has(nativeHandle)) runtime.add(handleRuntime(runtime.has(nativeUnixCleanup), runtime.has(nativeSignals)));
 	const heapPrelude = runtime.delete(referenceRuntime) ? [referenceRuntime] : [];
 	return [...heapPrelude, ...runtime];
 }
 
 const nativeHandle = 'declare i32 @close(i32)';
 
-function handleRuntime(unix: boolean) {
+function handleRuntime(unix: boolean, signals: boolean) {
 	return `define internal i32 @gb.close(ptr %object) {
 entry:
   %slot = getelementptr %gb.heap, ptr %object, i32 1
@@ -2810,7 +2822,9 @@ close:
   %rc = call i32 @close(i32 %fd)
 ${unix ? `  %cleanup = call i32 @gb.unix.cleanup(ptr %object, ptr %slot)
   %status = or i32 %rc, %cleanup` : ''}
-  %ok = icmp eq i32 ${unix ? '%status' : '%rc'}, 0
+${signals ? `  %restore = call i32 @gb.signals.release(ptr %object)
+  %combined = or i32 ${unix ? '%status' : '%rc'}, %restore` : ''}
+  %ok = icmp eq i32 ${signals ? '%combined' : unix ? '%status' : '%rc'}, 0
   %result = select i1 %ok, i32 0, i32 -3
   ret i32 %result
 }
@@ -3000,8 +3014,79 @@ done:
 }`;
 }
 
-const nativePipeGuard = `declare i32 @pthread_sigmask(i32, ptr, ptr)
-declare i32 @sigpending(ptr)
+const nativeSignalMask = 'declare i32 @pthread_sigmask(i32, ptr, ptr)';
+const nativeSignalOwner = '@gb.signalOwner = internal global ptr null';
+const nativeSignals = `declare i32 @sigaddset(ptr, i32)
+declare i32 @signalfd(i32, ptr, i32)
+@gb.unblock = internal global [16 x i64] zeroinitializer
+define internal i32 @gb.signals(ptr %object, i32 %interrupt, i32 %terminate) {
+  %owner = load ptr, ptr @gb.signalOwner
+  %free = icmp eq ptr %owner, null
+  br i1 %free, label %setup, label %busy
+busy:
+  ret i32 -5
+setup:
+  %mask = alloca [16 x i64]
+  %old = alloca [16 x i64]
+  store [16 x i64] zeroinitializer, ptr %mask
+  call i32 @sigaddset(ptr %mask, i32 %interrupt)
+  call i32 @sigaddset(ptr %mask, i32 %terminate)
+  %rc = call i32 @pthread_sigmask(i32 0, ptr %mask, ptr %old)
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %open, label %error
+open:
+  %prior = load i64, ptr %old
+  %inverse = xor i64 %prior, -1
+  %requested = load i64, ptr %mask
+  %added = and i64 %requested, %inverse
+  store i64 %added, ptr @gb.unblock
+  store ptr %object, ptr @gb.signalOwner
+  %fd = call i32 @signalfd(i32 -1, ptr %mask, i32 ${0o2000000 | 0o4000})
+  %failed = icmp slt i32 %fd, 0
+  br i1 %failed, label %rollback, label %done
+rollback:
+  call i32 @gb.signals.release(ptr %object)
+  br label %error
+error:
+  ret i32 -3
+done:
+  ret i32 %fd
+}
+define internal i32 @gb.signals.release(ptr %object) {
+  %owner = load ptr, ptr @gb.signalOwner
+  %active = icmp eq ptr %owner, %object
+  br i1 %active, label %restore, label %skip
+restore:
+  store ptr null, ptr @gb.signalOwner
+  %rc = call i32 @pthread_sigmask(i32 1, ptr @gb.unblock, ptr null)
+  ret i32 %rc
+skip:
+  ret i32 0
+}`;
+
+const nativeReadSignal = `define internal i32 @gb.readSignal(ptr %object, i32 %fd) {
+  %owner = load ptr, ptr @gb.signalOwner
+  %active = icmp eq ptr %owner, %object
+  br i1 %active, label %read, label %invalid
+invalid:
+  %closed = icmp eq i32 %fd, -1
+  %error = select i1 %closed, i32 -2, i32 -4
+  ret i32 %error
+read:
+  %info = alloca [16 x i64]
+  %n = call i32 @gb.read.once(i32 %fd, ptr %info, i32 128, i32 0, i32 128)
+  %full = icmp eq i32 %n, 128
+  br i1 %full, label %done, label %failure
+failure:
+  %negative = icmp slt i32 %n, 0
+  %status = select i1 %negative, i32 %n, i32 -3
+  ret i32 %status
+done:
+  %signal = load i32, ptr %info
+  ret i32 %signal
+}`;
+
+const nativePipeGuard = `declare i32 @sigpending(ptr)
 declare i32 @sigtimedwait(ptr, ptr, ptr)
 define internal i64 @gb.guarded.write(i32 %fd, ptr %data, i64 %size) {
   %mask = alloca [16 x i64]
