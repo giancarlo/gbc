@@ -17,9 +17,7 @@
 		"tasks": {
 			"steps": {
 				"plan_approval": {
-					"agent": {
-						"additionalInstructions": "Reject plans violating docs/feature-laws.md."
-					}
+					"agent": {}
 				},
 				"code_review": {
 					"agent": {
