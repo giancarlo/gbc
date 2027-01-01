@@ -2204,12 +2204,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	function compileTernaryBranch(branch: Node, fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops, stored = false): Type {
+	function compileTernaryBranch(branch: Node, fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops, stored = false, initializer?: RecordType): Type {
 		if (drops) return target?.family === 'data'
 			? compileInlineView(branch, target, fn, drops)
 			: compileComparisonValue(branch, fn, drops);
 		const before = fn.owned;
-		const type = compileExpr(branch, fn, target, stored);
+		const type = initializer ? compileRecordInitializer(branch, initializer, fn) : compileExpr(branch, fn, target, stored);
 		const move = stored || target && hasHandle(target);
 		if (move) releaseOwned(fn, branch);
 		if (before && fn.owned !== before) restoreConditionalOwners(before, fn);
@@ -2222,12 +2222,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return type;
 	}
 
-	function compileTernary(node: NodeMap['?'], fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops, stored = false): Type {
+	function compileTernary(node: NodeMap['?'], fn: FuncBuilder, target?: ResolvedType, drops?: ComparisonDrops, stored = false, initializer?: RecordType): Type {
 		const cond = node.children[0];
 		const thenBranch = node.children[1];
 		const elseBranch = node.children[2];
 		const compileArm = (branch: Node, cleanup?: ComparisonDrops) => {
-			const actual = compileTernaryBranch(branch, fn, target, cleanup, stored);
+			const actual = compileTernaryBranch(branch, fn, target, cleanup, stored, initializer);
 			const other = branch === thenBranch ? elseBranch : thenBranch;
 			if (!target && !cleanup && other && hasHandle(inferType(node, fn)) &&
 				ownableExpr(branch, fn) && !ownableExpr(other, fn)) trackConditionalTemp(actual, fn);
@@ -2252,7 +2252,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.blockDepth--;
 			return BaseTypes.Void;
 		}
-		const inferred = ternaryType(thenBranch, elseBranch, fn);
+		const inferred = initializer ?? ternaryType(thenBranch, elseBranch, fn);
 		const effective = target && (stored || drops || hasHandle(target)) ? target : isStringType(inferred) && target?.family === 'union' &&
 			target.members.some(m => m.kind === 'type' && m.family === 'literal' && typeof m.value === 'string')
 			? target : inferred;
@@ -5664,17 +5664,27 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileInitializer(node: Node, declared: Type | undefined, fn: FuncBuilder) {
 		const target = declared ?? (node.kind === '?' ? inferType(node, fn) : undefined);
 		if (target && hasHandle(target) && ownableExpr(node, fn)) return compileStored(node, target, fn);
-		const record = declared?.kind === 'type' && declared.family === 'data' &&
-			namedData(declared) && !hasHandle(declared) ? declared : undefined;
-		const actual = record && node.kind === 'data' && reorderedArgument(inferType(node, fn), record)
+		if (target?.kind === 'type' && target.family === 'data' && !hasHandle(target) &&
+			(namedData(target) || node.kind === '?' && !declared))
+			return compileRecordInitializer(node, target, fn);
+		return projectBorrowedValue(node, compileExpr(node, fn), declared, fn);
+	}
+
+	function compileRecordInitializer(node: Node, record: RecordType, fn: FuncBuilder): Type {
+		if (node.kind === '?' && node.children[2]) {
+			const inferred = inferType(node, fn);
+			if (inferred.kind === 'type' && inferred.family === 'data' && !hasHandle(inferred))
+				return compileTernary(node, fn, undefined, undefined, false, record);
+		}
+		const actual = node.kind === 'data' && reorderedArgument(inferType(node, fn), record)
 			? compileData(node, fn, undefined, record, true)
 			: compileExpr(node, fn);
-		if (record && actual.kind === 'type' && actual.family === 'data' &&
+		if (actual.kind === 'type' && actual.family === 'data' &&
 			!hasHandle(actual) && reorderedArgument(actual, record)) {
 			projectRecordArgument(node, actual, record, fn, ownableExpr(node, fn), undefined, undefined, fn.bindingSym);
 			return record;
 		}
-		return projectBorrowedValue(node, actual, declared, fn);
+		return projectBorrowedValue(node, actual, record, fn);
 	}
 
 	function compileLocalDef(node: NodeMap['def'], fn: FuncBuilder): Type {

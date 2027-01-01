@@ -1796,6 +1796,34 @@ main {
 		}
 	});
 
+	s.test('conditional local initializers preserve structural field labels', (a: TestApi) => {
+		for (const debug of [false, true]) for (const annotation of [': Point', '']) {
+			for (const [arms, expected] of [
+				['[x=8,y=9] : r', ['8', '9', '42', '1']],
+				['r : [x=8,y=9]', ['42', '1', '8', '9']],
+			] as const) {
+				const src = 'type Point=[x:Int32,y:Int32]; show=(flag:Bool) { r=[y=1,x=42]; ' +
+					`p${annotation}=flag ? ${arms}; p.x >> out; p.y >> out }; main { show(true); show(false) }`;
+				a.equalValues(runBorrowedCall(a, src, { debug }), [...expected]);
+			}
+		}
+	});
+
+	s.test('conditional record initializers release buffers not consumed by the selected arm', (a: TestApi) => {
+		const src = `consume = (b: own Buffer<Int32>): Int32 { capacity(b) };
+pick = (flag: Bool): Int32 {
+	b = Buffer<Int32>(256);
+	p = flag ? [x=consume(b),y=0] : [y=0,x=1];
+	next p.x
+};
+spin = (i: Int32, total: Int32): Int32 {
+	i >= 1000 ? total : spin(i + 1, total + pick(i % 2 == 0))
+};
+main { spin(0, 0) >> out }`;
+		for (const debug of [false, true])
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['128500']);
+	});
+
 	s.test('named local initializers preserve structural field labels', (a: TestApi) => {
 		const point = 'type Point = [x:Int32,y:Int32]; ';
 		for (const debug of [false, true]) {
