@@ -9362,6 +9362,22 @@ main { b = Buffer<Int32>(1); set(b, 0, 7); show(get(b, 0), ${same}); get(b, 0) >
 			}
 			checkBorrowedCall(a, source('show(n = replace(b), s = get(b, 0))'), ['new', 'changed!1']);
 		});
+		p('A later argument cannot invalidate a borrowed thread-first carrier.', a => {
+			const source = (owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+show = (s: String, n: Int32): String { t = 'changed!\${n}'; s >> out; next t };
+main {
+	other = Buffer<String>(1); set(other, 0, 'old');
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	get(b, 0) -> show(replace(${owner})) >> out
+}`;
+			const result = Program().compile(source('b'));
+			a.equal(result.bytes, undefined);
+			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 1 of the outer call']);
+			checkBorrowedCall(a, source('other'), ['original1', 'changed!1']);
+			checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
+show = (s: Int32, n: Int32): Int32 { s >> out; next n };
+main { b = Buffer<Int32>(1); set(b, 0, 7); get(b, 0) -> show(replace(b)) >> out; get(b, 0) >> out }`, ['7', '1', '9']);
+		});
 		p('Later mutation respects borrows inside record arguments.', a => {
 			const source = (type: string, initial: string, replacement: string, owner: string) => `replace = (b: var Buffer<${type}>): Int32 { set(b, 0, ${replacement}); next 1 };
 show = (r: [s: ${type}, n: Int32], n: Int32) { r.s >> out; n >> out };
@@ -9378,16 +9394,18 @@ main {
 			checkBorrowedCall(a, source('Int32', '7', '9', 'b'), ['7', '1']);
 		});
 		p('Nested mutation checks use the specialized element type.', a => {
-			const generic = `replace = <T>(b: var Buffer<T>, x: T): Int32 { set(b, 0, x); next 1 };
+			for (const call of ['show(get(b, 0), replace(b, x))', 'get(b, 0) -> show(replace(b, x))']) {
+				const generic = `replace = <T>(b: var Buffer<T>, x: T): Int32 { set(b, 0, x); next 1 };
 show = <T>(s: T, n: Int32): T { s };
-wrap = <T>(b: var Buffer<T>, x: T): T { show(get(b, 0), replace(b, x)) };`;
-			const copy = 'b = Buffer<Int32>(1); set(b, 0, 7); wrap(b, 9) >> out; get(b, 0) >> out';
-			checkBorrowedCall(a, `${generic} main { ${copy} }`, ['7', '9']);
-			const borrow = "s = Buffer<String>(1); set(s, 0, 'old'); wrap(s, 'new') >> out";
-			for (const body of [copy + '; ' + borrow, borrow + '; ' + copy]) {
-				const result = Program().compile(`${generic} main { ${body} }`);
-				a.equal(result.bytes, undefined);
-				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 1')));
+wrap = <T>(b: var Buffer<T>, x: T): T { ${call} };`;
+				const copy = 'b = Buffer<Int32>(1); set(b, 0, 7); wrap(b, 9) >> out; get(b, 0) >> out';
+				checkBorrowedCall(a, `${generic} main { ${copy} }`, ['7', '9']);
+				const borrow = "s = Buffer<String>(1); set(s, 0, 'old'); wrap(s, 'new') >> out";
+				for (const body of [copy + '; ' + borrow, borrow + '; ' + copy]) {
+					const result = Program().compile(`${generic} main { ${body} }`);
+					a.equal(result.bytes, undefined);
+					a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 1')));
+				}
 			}
 		});
 		p('Direct generic calls check mutable overlap for each concrete specialization.', a => {

@@ -595,13 +595,12 @@ export function checker({
 				if (child) visit(child, isThreadStage(node, child), child.kind === 'fn' ? undefined : dollar, inline || child.kind === 'fn');
 			if (inline && node.kind === 'call') inlineCalls.add(node);
 			checkCtorOperands(node, resolve, stage);
-			if (!stage) {
-				checkSpecializedCalls(node, concrete);
-				if (node.kind === 'call' && ordinaryArguments.has(node)) {
-					const contexts = specializedArguments.get(node) ?? [];
-					contexts.push(concrete);
-					specializedArguments.set(node, contexts);
-				}
+			if (!stage) checkSpecializedCalls(node, concrete);
+			if (node.kind === 'call' && boundCalls.has(node.children[0])) {
+				const callee = node.children[0];
+				const contexts = specializedArguments.get(callee) ?? [];
+				contexts.push(concrete);
+				specializedArguments.set(callee, contexts);
 			}
 			checkOperatorOperands(node, resolve);
 			if (node.kind === '?') return requireBoolCond(node.children[0], resolve);
@@ -765,8 +764,8 @@ export function checker({
 		const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(args));
 		for (const diagnostic of bound.errors) error(diagnostic.message, diagnostic.position ?? node);
 		if (bound.errors.length) return;
-		if (!threadArgCount && bound.evaluationOrder.length > 1)
-			ordinaryArguments.set(node, bound);
+		if (bound.evaluationOrder.length > 1)
+			boundCalls.set(node.children[0], bound);
 		contextualizeCallBlocks(chosen, bound.arguments);
 		for (const arg of bound.arguments.slice(threadArgCount))
 			if (arg) checkArgumentOperands(arg);
@@ -994,8 +993,8 @@ export function checker({
 		});
 	}
 
-	const ordinaryArguments = new Map<NodeMap['call'], ReturnType<typeof bindCallArguments>>();
-	const specializedArguments = new Map<NodeMap['call'], (typeof semantic)[]>();
+	const boundCalls = new Map<Node, ReturnType<typeof bindCallArguments>>();
+	const specializedArguments = new Map<Node, (typeof semantic)[]>();
 	const mutableCallRoots = new Map<Node, Map<typeof resolver, Map<Symbol, number>>>();
 
 	function recordMutableRoots(node: Node, resolve: typeof resolver, roots: Map<Symbol, number>) {
@@ -3505,7 +3504,7 @@ export function checker({
 			inferBorrowReturns();
 			for (const checkBorrows of pendingMutableBorrows) checkBorrows();
 			if (mutableCallRoots.size)
-				for (const [node, bound] of ordinaryArguments)
+				for (const [node, bound] of boundCalls)
 					for (const context of specializedArguments.get(node) ?? [semantic])
 						checkNestedMutations(bound, context);
 			for (const block of ownershipBlocks) checkMoves(block);
