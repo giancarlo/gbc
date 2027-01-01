@@ -5661,7 +5661,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileInitializer(node: Node, declared: Type | undefined, fn: FuncBuilder) {
 		const target = declared ?? (node.kind === '?' ? inferType(node, fn) : undefined);
 		if (target && hasHandle(target) && ownableExpr(node, fn)) return compileStored(node, target, fn);
-		const actual = compileExpr(node, fn);
+		const record = declared?.kind === 'type' && declared.family === 'data' &&
+			namedData(declared) && !hasHandle(declared) ? declared : undefined;
+		const actual = record && node.kind === 'data' && reorderedArgument(inferType(node, fn), record)
+			? compileData(node, fn, undefined, record, true)
+			: compileExpr(node, fn);
+		if (record && actual.kind === 'type' && actual.family === 'data' &&
+			!hasHandle(actual) && reorderedArgument(actual, record)) {
+			projectRecordArgument(node, actual, record, fn, ownableExpr(node, fn), undefined, undefined, fn.bindingSym);
+			return record;
+		}
 		return projectBorrowedValue(node, actual, declared, fn);
 	}
 

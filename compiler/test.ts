@@ -1736,6 +1736,30 @@ main {
 		}
 	});
 
+	s.test('named local initializers preserve structural field labels', (a: TestApi) => {
+		const point = 'type Point = [x:Int32,y:Int32]; ';
+		for (const debug of [false, true]) {
+			for (const init of [
+				'r=[y=1,x=42]; p: Point = r',
+				'p: Point = [y=1,x=42]',
+				'r=[x=42,y=1]; p: Point = r',
+				'r=[y=1,x=42]; p=Point(r)',
+			]) {
+				const result = Program({ debug }).compile(point + `main { ${init}; p.x >> out; p.y >> out }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+				a.equalValues(output, ['42', '1']);
+			}
+			const invalid = Program({ debug }).compile(point +
+				'type Other=[x:Int32,y:Int32]; main { r=Other([x=42,y=1]); p: Point=r; p.x >> out }');
+			a.ok(invalid.errors.some(e => e.message.includes('not assignable')));
+			a.equal(invalid.bytes, undefined);
+		}
+	});
+
 	s.test('record constructors store by declared label and evaluate in source order', (a: TestApi) => {
 		for (const debug of [false, true]) for (const [body, expected] of [
 			['main { r=[y=0,x=1]; p=Point(r); p.x >> out; p.y >> out }', '10'],
