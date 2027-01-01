@@ -9078,6 +9078,62 @@ main {
 		expr({ src: 'false', ast: ':false' });
 	});
 
+	h('String byte reads', ({ expr, compileError }) => {
+		expr({
+			p: 'get(String, Int32) returns a Uint8 at a zero-based UTF-8 byte offset.',
+			src: "get('é',1)",
+			ast: "(call :get (, 'é' 1))",
+			out: ['169'],
+		});
+		for (const [read, expected] of [
+			["get('x',0,1)", 'too many arguments'],
+			["['x',0,1] >> get", 'too many arguments'],
+			["get('x')", 'missing argument'],
+			["get(s='x',i=1,i=0)", 'duplicate argument'],
+			["get('x',false)", 'Int32 byte index'],
+			["get(['x',false])", 'Int32 byte index'],
+			["['x',false] >> get", 'Int32 byte index'],
+			["get('x',-1)", 'non-negative'],
+			["get('',0)", 'byte length 0'],
+			["get('\\u{1f642}',4)", 'byte length 4'],
+			["'é' -> get(3)", 'byte length 2'],
+			["['é',2] >> get", 'byte length 2'],
+			["['é',Uint8(0)] >> get", 'parameter of type "Int32"'],
+			["get(s,length(s))", 'less than String byte length'],
+			["get(s,-1)", 'non-negative'],
+			["get('',i)", 'byte length 0'],
+			["get('é',1+1)", 'byte length 2'],
+		] as const)
+			compileError({ src: `export read = (s:String,i:Int32) { ${read} >> out }`, expected });
+		compileError({ src: "main { 'é' >> { get($,2) >> out } }", expected: 'byte length 2' });
+		compileError({ src: "main { 1 >> { ['é',2] >> get >> out } }", expected: 'byte length 2' });
+		compileError({ src: "main { pair = ['é',2]; pair >> get >> out }", expected: 'byte length 2' });
+		compileError({ src: "main { pair = [text='é',offset=2]; pair >> get >> out }", expected: 'byte length 2' });
+		compileError({ src: "export f = (s:'é'):Uint8 { get(s,2) }", expected: 'byte length 2' });
+		compileError({ src: "main { s = 'x'; set(s,0,Uint8(1)) }", expected: 'Buffer<Uint8>' });
+		compileError({ src: "extend get (s:String,i:Int32):Uint8 { Uint8(1) }; main {}", expected: 'ambiguous overload' });
+	});
+
+	s.test('Tuple get preserves borrowed buffer elements across allocation', (a: TestApi) => {
+		const output = runBorrowedCall(a, `main {
+			b = Buffer<Int32>(1); set(b,0,65);
+			[b,0] >> get >> out;
+			t = Buffer<Int32>(1); set(t,0,99);
+			get(b,0) >> out
+		}`);
+		a.equalValues(output, ['65','65']);
+	});
+
+	s.test('String byte reads release temporaries without consuming the borrowed source', (a: TestApi) => {
+		const output = runBorrowedCall(a, `
+			make = (s:String): own String { 'x\${s}' };
+			spin = (s:String,i:Int32): Uint8 {
+				i == 0 ? get(s,0) : get(make(s),2) == get(i=2,s=make('xé')) ? spin(s,i-1) : Uint8(0)
+			};
+			main { spin(make('é'),100000) >> out }`);
+		a.equalValues(output, ['120']);
+	});
+
 	h('String Literals', ({ h, match, expr }) => {
 		match(`'variable length \\'string\\''`, 'string');
 		match(
@@ -9306,10 +9362,10 @@ main {
 		});
 			expr({
 				p: 'A built-in function may gain a user-defined arm while retaining its intrinsic behavior for existing inputs.',
-				pre: `extend get (s: String, i: Int32): Int32 { length(s) + i };
+				pre: `extend get (s: Int32, i: Int32): Int32 { s + i };
 b = Buffer<Int32>(1)`,
-				src: "(set(b, 0, 7) ?? (get(b, 0) >> Int32 { get('abc', 2) + $ } | Error { $ }))",
-				ast: "(?? (call :set @intrinsic (, :b 0 7)) (>> (call :get (, :b 0)) (| (fn (parameter ? typeident ?) (next (+ (call :get (, 'abc' 2)) $))) (fn (parameter ? typeident ?) (next $)))))",
+				src: "(set(b, 0, 7) ?? (get(b, 0) >> Int32 { get(3, 2) + $ } | Error { $ }))",
+				ast: "(?? (call :set @intrinsic (, :b 0 7)) (>> (call :get (, :b 0)) (| (fn (parameter ? typeident ?) (next (+ (call :get (, 3 2)) $))) (fn (parameter ? typeident ?) (next $)))))",
 			out: ['12'],
 		});
 			expr({
@@ -9317,7 +9373,7 @@ b = Buffer<Int32>(1)`,
 				pre: `extend set (s: String, i: Int32, value: Int32): Void { value >> out };
 b = Buffer<Int32>(1)`,
 				src: "(set(b, 0, 3) ?? set('abc', 0, 9) ?? (get(b, 0) >> Int32 { $ } | Error { $ }))",
-				ast: "(?? (call :set (, :b 0 3)) (?? (call :set (, 'abc' 0 9)) (>> (call :get @intrinsic (, :b 0)) (| (fn (parameter ? typeident ?) (next $)) (fn (parameter ? typeident ?) (next $))))))",
+				ast: "(?? (call :set (, :b 0 3)) (?? (call :set (, 'abc' 0 9)) (>> (call :get (, :b 0)) (| (fn (parameter ? typeident ?) (next $)) (fn (parameter ? typeident ?) (next $))))))",
 			out: ['9', '3'],
 		});
 		compileError({
@@ -10508,13 +10564,13 @@ export target = (): Int32 { 0 }`,
 		rule({
 			p: 'Binding identities are immutable. An owning binding can be borrowed mutably without making the binding reassignable.',
 			src: `main { buffer = Buffer<Int32>(1); set(buffer, 0, 10); get(buffer, 0) >> out }`,
-			ast: `(root (main (def :buffer ? (call typeident 1)) (call :set @intrinsic (, :buffer 0 10)) (>> (call :get @intrinsic (, :buffer 0)) :out)))`,
+			ast: `(root (main (def :buffer ? (call typeident 1)) (call :set @intrinsic (, :buffer 0 10)) (>> (call :get (, :buffer 0)) :out)))`,
 			out: ['10'],
 		});
 		rule({
 			p: '`var T` parameters borrow an owner exclusively for the call without moving it; the caller can use the owner afterward.',
 			src: `write = (b: var Buffer<Int32>, n: Int32) { set(b, 0, n) }; main { b = Buffer<Int32>(1); write(b, 7); get(b, 0) >> out }`,
-			ast: `(root (def :write ? (fn (parameter :b typeident ?) (parameter :n typeident ?) (next (call :set @intrinsic (, :b 0 :n))))) (main (def :b ? (call typeident 1)) (call :write (, :b 7)) (>> (call :get @intrinsic (, :b 0)) :out)))`,
+			ast: `(root (def :write ? (fn (parameter :b typeident ?) (parameter :n typeident ?) (next (call :set @intrinsic (, :b 0 :n))))) (main (def :b ? (call typeident 1)) (call :write (, :b 7)) (>> (call :get (, :b 0)) :out)))`,
 			out: ['7'],
 		});
 		for (const [call, expected] of [
@@ -11998,7 +12054,7 @@ main {
 		next get(b, 99) >> Int32 { count + $ } | IndexOutOfBounds { 0 - 1 } | OutOfMemory { 0 - 1 }
 	} | IndexOutOfBounds { 0 - 1 } | OutOfMemory { 0 - 1 } >> out
 }`,
-			ast: `(root (def :writeAll ? (fn (parameter :b typeident ?) (parameter :i typeident ?) typeident (next (?? (call :set @intrinsic (, :b :i :i)) (? (== :i 99) 100 (call :writeAll (, :b (+ :i 1)))))))) (main (def :b ? (call typeident 100)) (>> (call :writeAll (, :b 0)) (| (| (fn (parameter ? typeident ?) (def :count ? $) (next (>> (call :get @intrinsic (, :b 99)) (| (| (fn (parameter ? typeident ?) (next (+ :count $))) (fn (parameter ? typeident ?) (next (- 0 1)))) (fn (parameter ? typeident ?) (next (- 0 1))))))) (fn (parameter ? typeident ?) (next (- 0 1)))) (fn (parameter ? typeident ?) (next (- 0 1)))) :out)))`,
+			ast: `(root (def :writeAll ? (fn (parameter :b typeident ?) (parameter :i typeident ?) typeident (next (?? (call :set @intrinsic (, :b :i :i)) (? (== :i 99) 100 (call :writeAll (, :b (+ :i 1)))))))) (main (def :b ? (call typeident 100)) (>> (call :writeAll (, :b 0)) (| (| (fn (parameter ? typeident ?) (def :count ? $) (next (>> (call :get (, :b 99)) (| (| (fn (parameter ? typeident ?) (next (+ :count $))) (fn (parameter ? typeident ?) (next (- 0 1)))) (fn (parameter ? typeident ?) (next (- 0 1))))))) (fn (parameter ? typeident ?) (next (- 0 1)))) (fn (parameter ? typeident ?) (next (- 0 1)))) :out)))`,
 			out: ['199'],
 			maxPages: 2,
 		});
@@ -12457,7 +12513,7 @@ main {
 	set(buffer, 0, 7);
 	get(buffer, 0) >> out
 }`,
-			ast: `(root (main (def :cells ? (call typeident 6)) (call :set @intrinsic (, :cells 2 (call typeident 9))) (def :matrix typeident @export (data (, (propdef :rows ? 2) (propdef :columns ? 3) (propdef :values ? :cells)))) (>> (call (. :@matrix @module :get) (, :matrix 0 1)) :out) (call (. :@matrix @module :set) (, :matrix 1 2 (call typeident 4))) (>> (call (. :@matrix @module :get) (, :matrix 1 2)) :out) (def :buffer ? (call typeident 1)) (call :set @intrinsic (, :buffer 0 7)) (>> (call :get @intrinsic (, :buffer 0)) :out)))`,
+			ast: `(root (main (def :cells ? (call typeident 6)) (call :set @intrinsic (, :cells 2 (call typeident 9))) (def :matrix typeident @export (data (, (propdef :rows ? 2) (propdef :columns ? 3) (propdef :values ? :cells)))) (>> (call (. :@matrix @module :get) (, :matrix 0 1)) :out) (call (. :@matrix @module :set) (, :matrix 1 2 (call typeident 4))) (>> (call (. :@matrix @module :get) (, :matrix 1 2)) :out) (def :buffer ? (call typeident 1)) (call :set @intrinsic (, :buffer 0 7)) (>> (call :get (, :buffer 0)) :out)))`,
 			out: ['9', '4', '7'],
 		});
 		testBlock({
@@ -14485,6 +14541,20 @@ main { a.ten(4) >> out; b.eleven(4) >> out }`,
 			},
 			entry: '/main.gb',
 			out: ['40', '44'],
+		});
+		modules({
+			p: 'Bundled functions can read String bytes through the built-in get overload.',
+			bundles: {
+				'/bytes.gbm': {
+					entry: '/bytes.gb',
+					files: { '/bytes.gb': 'export byte = <T>(s:T,i:Int32): Uint8 { get(s,i) };' },
+				},
+			},
+			files: { '/main.gb': `#importmap { @bytes = './bytes.gbm'; }
+(byte) = @bytes;
+main { byte('é',1) >> out }` },
+			entry: '/main.gb',
+			out: ['169'],
 		});
 		modules({
 			p: 'Bundled signatures preserve specialized Buffer element types.',

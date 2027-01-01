@@ -99,9 +99,16 @@ function graphOfModule(
 	isExternalName: (name: string) => boolean,
 	objectSymbols: Set<Symbol>,
 ): ModuleGraph {
+	const arms = new Set<object>();
 	const objectBackedFns = new Set<object>();
 	if (m.root.kind === 'root')
-		for (const child of m.root.children)
+		for (const child of m.root.children) {
+			if (child.kind === 'extend') {
+				const dispatch = child.children[0].symbol;
+				if (dispatch.kind === 'function')
+					for (const arm of dispatch.overloads ?? [])
+						if (arm.name === dispatch.name) arms.add(arm);
+			}
 			if (
 				child.kind === 'def' &&
 				child.value.kind === 'fn' &&
@@ -109,6 +116,7 @@ function graphOfModule(
 				!functionBodyRequired(child.value)
 			)
 				objectBackedFns.add(child.value);
+		}
 	const reference = (o: object, entries: [string, unknown][]): ModuleReference | undefined => {
 		const info = encodedObjectInfo(entries);
 		const resolvedType = info.kind === 'type' && info.family !== undefined;
@@ -122,7 +130,7 @@ function graphOfModule(
 				};
 		}
 		if (
-			h === undefined &&
+			h === undefined && !arms.has(o) &&
 			info.symbol &&
 			info.name &&
 			(!resolvedType || (info.family !== 'buffer' && info.family !== 'vector')) &&

@@ -2764,6 +2764,39 @@ function resourceSlotTests(s: TestApi, hasLinker: boolean) {
 		});
 	}
 
+	slotCase('String get preserves positional binding for carried records', `
+		main {
+			b = Buffer<Int32>(1); set(b,0,65);
+			r = [items=b,offset=0]; r >> get >> out;
+			pair = [text='é',offset=1]; pair >> get >> out;
+			named = [i=0,s='é']; named >> get >> out
+		}`, '65169195');
+
+	slotCase('String get reads unsigned UTF-8 bytes and preserves borrowed owners', `
+		make = (s: String): own String { 'S' >> out; next 'A\\00\${s}' };
+		index = (): Int32 { 'I' >> out; next 3 };
+		read = <T>(s: T, i: Int32): Uint8 { [s,i] >> get };
+		spread = <T>(s: T, i: Int32): Uint8 { get([s,i]) };
+		bytes = (s: String, i: Int32): Void {
+			i == length(s) ? done;
+			read(s,i) >> out;
+			bytes(s,i+1)
+		};
+		main {
+			get(make('é'),index()) >> out;
+			spread('🙂',3) >> out;
+			s = make('é🙂');
+			bytes(s,0);
+			length(s) >> out;
+			['é',0] >> get >> out;
+			'é' -> get(1) >> out
+		}`, 'SI169130S6501951692401591531308195169');
+
+	for (const [s, i] of [['é', -1], ['é', 2], ['é', 3], ['', 0]])
+		slotCase(`String get traps at dynamic index ${i} in '${s}'`, `
+			read = (s: String,i: Int32): Uint8 { get(s,i) };
+			main { read('${s}',${i}) >> out }`);
+
 	slotCase('unset preserves adjacent owners and allows nested and union refill', `
 		type Row = [items: Buffer<NativeHandle>,key: Int32];
 		type Maybe = Row | Bool;

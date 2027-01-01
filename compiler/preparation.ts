@@ -1066,7 +1066,7 @@ export function prepareCheckedProgram(
 				case 'string': case 'interp': return literalFacts(node);
 				case 'data': {
 					for (const child of node.children) resolve(child);
-					return preparation.nominalOf(node, environment) ?? resolveCheckedType(node);
+					return preparation.nominalOf(node, environment) ?? preparation.concreteType(resolveCheckedType(node), environment.typeArguments);
 				}
 				case '.': return memberType(node);
 				case 'call': return callType(node);

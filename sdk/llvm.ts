@@ -145,6 +145,16 @@ function shape(type: CheckedAstType | undefined, node: CheckedNode): Shape {
 	return abiShape(type) ?? unsupported(node);
 }
 
+function isStringRead(bound: CheckedCall<unknown>): boolean {
+	return bound.intrinsic?.name === 'get' && bound.intrinsic.parameters?.[0]?.type?.family === 'string';
+}
+
+function slotShape(type: CheckedAstType | undefined, bound: CheckedCall<unknown>, node: CheckedNode): Shape {
+	if (type?.family === 'buffer') return shape(type.elem, node);
+	if (isStringRead(bound)) return shape(bound.intrinsic?.returnType, node);
+	return unsupported(node);
+}
+
 function isFloat(type: Representation): type is Float {
 	return type === 'float' || type === 'double';
 }
@@ -1193,10 +1203,10 @@ ${members.join('\n')}
 					? String(Object.keys(recordFields(type)).length) : length(first) };
 			}
 			if (op === 'capacity') return { type: 'i32', operand: length(first, true) };
-			if (type?.family !== 'buffer' || !second) return unsupported(node);
+			if (!second) return unsupported(node);
+			const elem = slotShape(type, bound, node);
 			const pointer = operand(first, 'ptr', node);
 			const len = length(first);
-			const elem = shape(type.elem, node);
 			const ir = memoryType(elem);
 			if (op === 'transfer') {
 				const destination = operand(second, 'ptr', node);
@@ -1527,6 +1537,8 @@ ${members.join('\n')}
 			}
 			const target = bound.target === undefined ? undefined : prepared?.[bound.target];
 			const name = bound.intrinsic?.name;
+			if (isStringRead(bound))
+				return scoped(() => emitBuiltin(bound, node, argumentsFor(bound, target, node, carrier)));
 			const delayed = !carrier && (name === 'set' || name === 'simd.store') && !bound.defaulted.length &&
 				bound.evaluationOrder.every((slot, index) => slot === index) ? bound.arguments[2] : undefined;
 			const args = argumentsFor(bound, target, node, carrier, delayed ? bound.evaluationOrder.slice(0, 2) : bound.evaluationOrder);

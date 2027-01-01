@@ -43,6 +43,7 @@ import {
 	isIntType,
 	isCollection,
 	isNumericType,
+	isStringRead,
 	isVectorType,
 	isUintType,
 	numberLiteralType,
@@ -3273,12 +3274,18 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function compileBoundIntrinsic(target: SymbolMap['function'], args: Node | undefined, fn: FuncBuilder): Type {
-		return withBoundArguments(target.parameters ?? [], bindCallArguments(target.parameters ?? [], argListFromCall(args)), fn, bound => {
+		const drops: ComparisonDrops | undefined = isStringRead(target) ? [] : undefined;
+		const params = target.parameters ?? [];
+		const result = withBoundArguments(params, bindCallArguments(params, argListFromCall(args)), fn, bound => {
 			const first = bound[0];
 			const normalized: Node | undefined = bound.length > 1 && first
 				? { ...first, kind: ',', children: bound } : first;
+			if (target.name === 'get' || target.name === 'unset')
+				return compileBufferSlot(target.name, normalized, fn, drops);
 			return compileIntrinsic(target.name ?? '', normalized, fn);
-		});
+		}, slot => slot === 0 ? drops : undefined);
+		if (drops) for (const drop of drops) drop();
+		return result;
 	}
 
 	function compileIntrinsic(
@@ -3437,7 +3444,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				return compileIntMinMax(args, fn, BaseTypes.Uint64, 'max');
 		}
 		if (name === 'length') return compileLength(args, fn);
-		if (name === 'get' || name === 'unset') return compileBufferSlot(name, args, fn);
 		if (name === 'set') return compileBufferSet(args, fn);
 		if (name === 'capacity') return compileBufferCap(args, fn);
 		if (name === 'transfer') return compileBufferTransfer(args, fn);
@@ -4204,13 +4210,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Float32;
 	}
 
-	function bufElemOf(bNode: Node, fn: FuncBuilder): Type {
-		const bt = inferType(bNode, fn);
-		return bt.kind === 'type' && bt.family === 'buffer'
-			? bt.elem
-			: BaseTypes.Unknown;
-	}
-
 	// `local.get baseLocal; i32.load off` — read a header word (len@0/cap@4).
 	function emitHeaderRead(baseLocal: number, off: number, fn: FuncBuilder) {
 		fn.body.push(OP_LOCAL_GET);
@@ -4435,11 +4434,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	function compileBufferSlot(op: 'get' | 'unset', args: Node | undefined, fn: FuncBuilder): Type {
+	function compileBufferSlot(op: 'get' | 'unset', args: Node | undefined, fn: FuncBuilder, drops?: ComparisonDrops): Type {
 		const [bNode, iNode] = bufArgList(args);
 		if (!bNode || !iNode)
 			throw new Error(`${op}(buffer, i) requires two arguments`);
-		const elem = bufElemOf(bNode, fn);
+		const type = inferType(bNode, fn);
+		const elem = type.kind === 'type' && type.family === 'buffer' ? type.elem : BaseTypes.Uint8;
 		const stride = fieldBytes(elem);
 		const byValue = !(
 			elem.kind === 'type' &&
@@ -4448,7 +4448,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		);
 		const base = allocLocal(fn, I32);
 		const idx = allocLocal(fn, I32);
-		compileExpr(bNode, fn);
+		compileComparisonValue(bNode, fn, drops);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(base, fn.body);
 		compileValueExpr(iNode, fn);
@@ -5850,8 +5850,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				: stage.kind === 'ident'
 					? functionTypeOf(stage.symbol)
 					: undefined;
-		if ((fnSym?.parameters?.length ?? 0) <= 1) return undefined;
 		const args = source.children[0];
+		if (fnSym?.overloads) {
+			const arm = preparation.resolvePipeOverload(fnSym.overloads, inferType(source, fn), fnTemplates);
+			if (arm && arm.flags & Flags.Intrinsic && arm.name === 'get')
+				return driveStages(stages.slice(1), compileBoundIntrinsic(arm, args, fn), fn);
+		}
+		if ((fnSym?.parameters?.length ?? 0) <= 1) return undefined;
 		const result =
 			stage.kind === '.'
 				? compileMemberCall(stage, args, fn)

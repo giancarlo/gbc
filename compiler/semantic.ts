@@ -1255,7 +1255,7 @@ export function createSemanticContext(
 		}
 	}
 
-	function stageBindings(input: Node, type: Type, parameters: Symbol[]) {
+	function stageArguments(input: Node, type: Type, parameters: Symbol[]) {
 		const source = recordInitializer(initializer(input));
 		const values = source?.kind === 'data' ? dataItems(source) : [input];
 		const labels = values.map((item, i) => item.kind === 'propdef' ? item.symbol.name : String(i));
@@ -1263,6 +1263,15 @@ export function createSemanticContext(
 		const layout = inlinePipeOrder(labels, keys);
 		const items = layout?.flatMap(index => values[index] ?? []) ?? values;
 		const order = inlinePipeOrder(keys, parameters.map(parameter => parameter.name));
+		const args = parameters.map((_, i) => {
+			const item = items[order?.[i] ?? i];
+			return item && itemValue(item);
+		});
+		return { source, items, args };
+	}
+
+	function stageBindings(input: Node, type: Type, parameters: Symbol[]) {
+		const { source, items, args } = stageArguments(input, type, parameters);
 		parameters.forEach((parameter, i) => {
 			if (i === parameters.length - 1 && items.length > parameters.length && source?.kind === 'data') {
 				const list = source.children[0];
@@ -1270,8 +1279,8 @@ export function createSemanticContext(
 					pipeInputs.set(parameter, { ...source, children: [{ ...list, children: items.slice(i).map(itemValue) }] });
 				return;
 			}
-			const item = items[order?.[i] ?? i];
-			if (item) pipeInputs.set(parameter, itemValue(item));
+			const arg = args[i];
+			if (arg) pipeInputs.set(parameter, arg);
 		});
 	}
 
@@ -2585,7 +2594,7 @@ export function createSemanticContext(
 		callTypeBindings,
 		functionTypeParameters,
 		selectOverload,
-		pipeArgumentTypes, selectPipeOverload,
+		pipeArgumentTypes, selectPipeOverload, stageArguments,
 		reduceType,
 		isKnownNonZeroNumber,
 		scalarCtorType,

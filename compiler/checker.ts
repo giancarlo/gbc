@@ -18,6 +18,7 @@ import {
 	isNativeHandle,
 	isIntType,
 	isNumericType,
+	isStringRead,
 	isVectorType,
 } from './symbol-table.js';
 import type {
@@ -377,11 +378,10 @@ export function checker({
 	}
 
 	function constantLength(value: Node, source: Node | undefined) {
-		if (source?.kind === 'string') {
-			const raw = source.value ?? text(source);
-			return new TextEncoder().encode(decodeEscapes(raw.slice(1, -1), source)).length;
-		}
 		const type = resolver(value);
+		const raw = source?.kind === 'string' ? (source.value ?? text(source)).slice(1, -1)
+			: type.kind === 'type' && type.family === 'literal' && typeof type.value === 'string' ? type.value : undefined;
+		if (raw !== undefined) return new TextEncoder().encode(decodeEscapes(raw, source ?? value)).length;
 		if (!isTypeParam(type) && !hasUnresolvedType(type)) return staticLength(type);
 	}
 
@@ -456,6 +456,17 @@ export function checker({
 		if (!samePath(buffer, measured)) return false;
 		if (measure.op === 'capacity') return true;
 		return measure.op === 'length' && (source === index || arrayBounds(buffer, at, source.end).limit <= arrayBounds(measured, source.end).minimum);
+	}
+
+	function checkStringIndex(value?: Node, index?: Node) {
+		if (!value || !index) return;
+		const bounds = indexBounds(index);
+		if (bounds && bounds.limit < 0) return error('get index must be non-negative', index);
+		const size = constantLength(value, initializer(value));
+		const measure = slotMeasure(initializer(index) ?? index);
+		if (size === 0 || (bounds && bounds.minimum >= (size ?? maxInt32)) ||
+			(measure?.op === 'length' && measure.buffer && samePath(value, itemValue(measure.buffer))))
+			error('get index must be less than String byte length' + (size === undefined ? '' : ' ' + size), index);
 	}
 
 	function checkUnset(type: Type | undefined, buffer: Node | undefined, index: Node | undefined, node: Node) {
@@ -553,6 +564,7 @@ export function checker({
 		const params = chosen.parameters;
 		if (!params?.length) return;
 		argTypes.forEach((_, i) => recordGrowth(chosen, argNodes[i], i, argNodes[1], node));
+		if (isStringRead(chosen)) checkStringIndex(argNodes[0], argNodes[1]);
 		if (isUnset(chosen))
 			checkUnset(argTypes[0], argNodes[0], argNodes[1], node);
 		const bindings = callTypeBindings(chosen, argTypes);
@@ -932,7 +944,7 @@ export function checker({
 		const resolveArg = resolveThreadArg ?? resolve;
 		const fn = callee.kind === 'typeident' ? checkRecordConstructor(node, resolveArg) : resolveType(callee);
 		if (fn?.kind !== 'function') return;
-		const chosen = selectCallFunction(fn, actual, resolveArg);
+		const chosen = checkedOverload(fn, node, resolveArg);
 		if (!chosen) return;
 		if (resolveThreadArg && rejectZeroArityArguments(chosen, actual)) return 'rejected' as const;
 		const ordinaryCall = !resolveThreadArg && !requiresSpecialization(chosen);
@@ -1057,17 +1069,37 @@ export function checker({
 		return checkFunctionCall(node, fn, threadArgCount);
 	}
 
+	function stringIndexMismatch(types: Type[], bindingError?: string) {
+		if (!types[0] || !canAssign(BT.String, types[0])) return;
+		if (bindingError) return bindingError;
+		if (types[1] && !canAssign(BT.Int32, types[1]))
+			return 'String get requires an Int32 byte index';
+	}
+
+	function checkedOverload(fn: SymbolMap['function'], node: NodeMap['call'], resolve = resolver) {
+		const args = node.children[1];
+		const chosen = selectCallFunction(fn, args, resolve);
+		if (chosen && chosen !== fn) return chosen;
+		const read = fn.overloads?.find(isStringRead);
+		if (chosen && !read) return chosen;
+		const raw = argumentNodes(args);
+		if (fn.overloads?.some(arm => arm.typeParams?.length) && fn.overloads.some(arm => {
+			const bound = bindCallArguments(arm.parameters ?? [], raw);
+			return !bound.errors.length && bound.arguments.some(arg => arg && hasUnresolvedType(resolve(arg)));
+		})) return;
+		const mismatch = read && stringIndexMismatch(callArgumentTypes(read, args, resolve),
+			bindCallArguments(read.parameters ?? [], raw).errors[0]?.message);
+		error(mismatch ?? `No matching overload for ${fn.name ?? '?'}(${raw.map(arg => typeToStr(resolve(itemValue(arg)))).join(', ')})`, node);
+	}
+
 	function checkFunctionCall(
 		node: NodeMap['call'],
 		fn: SymbolMap['function'],
 		threadArgCount: number,
 	): CheckedCall | 'rejected' | undefined {
 		const args = node.children[1];
-		const chosen = selectCallFunction(fn, args);
-		if (!chosen) {
-			error(`No matching overload for ${fn.name ?? '?'}(${argumentNodes(args).map(arg => typeToStr(resolver(arg))).join(', ')})`, node);
-			return;
-		}
+		const chosen = checkedOverload(fn, node);
+		if (!chosen) return;
 		if (threadArgCount && rejectZeroArityArguments(chosen, args)) return 'rejected' as const;
 		const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(args));
 		for (const diagnostic of bound.errors) error(diagnostic.message, diagnostic.position ?? node);
@@ -3184,14 +3216,23 @@ export function checker({
 		if (node.kind === '->') checkThread(node);
 		if (node.kind === '>>') {
 			const [source, stage] = node.children;
-			if (source && stage) recordPipeGrowth(stage, pipeSourceType(source, resolver(source)), source);
+			if (source && stage) {
+				const input = pipeSourceType(source, resolver(source));
+				if (pipeStageFn(stage)?.overloads?.some(isStringRead)) checkPipeInput(stage, input, source);
+				else recordPipeGrowth(stage, input, source);
+			}
 		}
-		if (node.kind !== 'call' || threadStage) return;
+		if (node.kind === 'call' && !threadStage) checkStageSlot(node);
+	}
+
+	function checkStageSlot(node: NodeMap['call']) {
 		const fn = effectiveCallFunction(node);
-		if (!fn?.parameters?.some(param => param.ownership === 'var')) return;
+		if (!fn?.parameters) return;
+		const checked = isUnset(fn) || isStringRead(fn);
+		if (!checked && !fn.parameters.some(param => param.ownership === 'var')) return;
 		const args = node.children[1];
 		const bound = bindCallArguments(fn.parameters, argumentNodes(args));
-		if (isUnset(fn)) {
+		if (checked) {
 			for (const diagnostic of bound.errors) error(diagnostic.message, diagnostic.position ?? node);
 			if (!bound.errors.length) checkCallArgs(fn, callArgumentTypes(fn, args), node, bound.arguments);
 		} else if (!bound.errors.length)
@@ -3380,7 +3421,11 @@ export function checker({
 		return { bound, message: bound.errors[0]?.message };
 	}
 
-	function pipeOverloadError(arms: SymbolMap['function'][], stage: Node, input: ResolvedType) {
+	function pipeOverloadError(arms: SymbolMap['function'][], stage: Node, input: ResolvedType, source?: Node) {
+		const read = arms.find(isStringRead);
+		const indexError = read && stringIndexMismatch(semantic.pipeArgumentTypes(input, read),
+			bindPipeArguments(read, stage, input, source).message);
+		if (indexError) return indexError;
 		let mismatch: string | undefined;
 		for (const candidate of arms) {
 			const { message, bound } = bindPipeArguments(candidate, stage, input);
@@ -3394,12 +3439,19 @@ export function checker({
 
 	function checkPipeBinding(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver) {
 		const overloads = fn.overloads;
-		if (overloads) {
-			const match = semantic.selectPipeOverload(overloads, input);
-			if (!match) return pipeOverloadError(overloads, stage, input);
-			if (!usesTupleDefaults(input, match.parameters)) return;
-			fn = match;
+		if (!overloads) return checkPipeArguments(fn, stage, input, source, resolve);
+		const match = semantic.selectPipeOverload(overloads, input);
+		if (!match) {
+			if (hasUnresolvedType(input) && overloads.some(arm => arm.typeParams?.length)) return;
+			return pipeOverloadError(overloads, stage, input, source);
 		}
+		if (match.flags & Flags.Intrinsic && match.name === 'get')
+			return checkPipeArguments(match, stage, input, source, resolve);
+		if (usesTupleDefaults(input, match.parameters))
+			return checkPipeArguments(match, stage, input, source, resolve, true);
+	}
+
+	function checkPipeArguments(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver, defaultsOnly = false) {
 		const { bound, message } = bindPipeArguments(fn, stage, input, source);
 		if (message || !fn.parameters || fn.parameters.length <= 1) return message;
 		if (bound) {
@@ -3412,8 +3464,10 @@ export function checker({
 		const types = bound
 			? bound.arguments.map((arg, i) => arg && (bound.defaulted.includes(i) || !supplied[i]) ? resolve(arg) : supplied[i] ?? BT.Unknown)
 			: supplied;
-		if (!types.some(isTypeParam))
-			checkCallArgs(fn, types, stage, bound?.arguments ?? [], false, overloads ? bound?.defaulted : undefined);
+		if (types.some(isTypeParam)) return;
+		const args = bound?.arguments ?? (source && isStringRead(fn)
+			? semantic.stageArguments(source, input, fn.parameters).args : []);
+		checkCallArgs(fn, types, stage, args, false, defaultsOnly ? bound?.defaulted : undefined);
 	}
 
 	function recordPipeGrowth(stage: Node, emit: Type, source: Node) {

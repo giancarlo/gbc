@@ -601,15 +601,29 @@ export function ProgramSymbolTable() {
 		get: {
 			kind: 'function',
 			name: 'get',
-			flags: Flags.Intrinsic,
-			returnOwnership: 'borrow',
-			returnBorrowOrigins: [0],
-			typeParams: [getType],
-			parameters: [
-				param('b', bufferTypeOf(getType)),
-				param('i', BaseTypes.Int32),
+			flags: Flags.None,
+			overloads: [
+				{
+					kind: 'function',
+					name: 'get',
+					flags: Flags.Intrinsic,
+					returnOwnership: 'borrow',
+					returnBorrowOrigins: [0],
+					typeParams: [getType],
+					parameters: [
+						param('b', bufferTypeOf(getType)),
+						param('i', BaseTypes.Int32),
+					],
+					returnType: getType,
+				},
+				{
+					kind: 'function',
+					name: 'get',
+					flags: Flags.Intrinsic,
+					parameters: [param('s', BaseTypes.String), param('i', BaseTypes.Int32)],
+					returnType: BaseTypes.Uint8,
+				},
 			],
-			returnType: getType,
 		},
 		set: {
 			kind: 'function',
@@ -693,6 +707,10 @@ function opaqueType(name: string, slot: string) {
 		name, kind: 'type', flags: 0, family: 'data', size: 4,
 		members: { [slot]: { kind: 'variable', name: slot, flags: 0 } },
 	} as const satisfies ResolvedType;
+}
+
+export function isStringRead(fn: SymbolMap['function']) {
+	return !!(fn.flags & Flags.Intrinsic) && fn.name === 'get' && fn.parameters?.[0]?.type === BaseTypes.String;
 }
 
 export function isOpaqueSlot(key: string): boolean {
