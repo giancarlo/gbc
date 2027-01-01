@@ -9416,20 +9416,50 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 			for (const [same, other] of [
 				['replace(b)', 'replace(other)'],
 				['b -> replace()', 'other -> replace()'],
+				['0 >> { next replace(b) }', '0 >> { next replace(other) }'],
+				['b >> { next replace($) }', 'other >> { next replace($) }'],
 			] as const) {
 				for (const body of [allocate, 's >> out; n >> out']) {
 					const result = Program().compile(source(`show(get(b, 0), ${same})`, body));
 					a.equal(result.bytes, undefined);
-					a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 1')));
+					a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 1 of the outer call']);
 				}
 				checkBorrowedCall(a, source(`other = Buffer<String>(1); set(other, 0, 'old'); show(get(b, 0), ${other})`), ['original1', 'changed!1']);
 				checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
-show = (s: Int32, n: Int32) { s >> out; n >> out };
-main { b = Buffer<Int32>(1); set(b, 0, 7); show(get(b, 0), ${same}); get(b, 0) >> out }`, ['7', '1', '9']);
+show = (s: Int32, n: Int32) { t = 'changed!\${n}'; s >> out; t >> out };
+main { b = Buffer<Int32>(1); set(b, 0, 7); show(get(b, 0), ${same}); get(b, 0) >> out }`, ['7', 'changed!1', '9']);
 			}
 			const expanded = Program().compile(source('show([s = get(b, 0), n = replace(b)])'));
 			a.equalValues(expanded.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 1 of the outer call']);
 			checkBorrowedCall(a, source('show(n = replace(b), s = get(b, 0))'), ['new', 'changed!1']);
+		});
+		p('Inline stages mutate only during evaluation of their containing expression.', a => {
+			const source = (definition: string, expression: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+${definition};
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	other = Buffer<String>(1); set(other, 0, 'old');
+	${expression}
+}`;
+			const show = "show = (s: String, n: Int32): String { t = 'changed!${n}'; s >> out; next t }";
+			const argument = 'argument 1 of the outer call';
+			for (const [definition, expression, earlier, output] of [
+				[show, 'get(b, 0) -> show(X) >> out', argument, ['original1', 'changed!1']],
+				['show = <T>(s: T, n: Int32) { s >> out; n >> out }', 'show(get(b, 0), X)', argument, ['original1', '1']],
+				['show = (r: [s: String, n: Int32]) { r.s >> out; r.n >> out }', 'show([s = get(b, 0), n = (X)])', 'record field 1', ['original1', '1']],
+				["value = (n: Int32): String { n >> out; next 'original1' }", '(get(b, 0) == value(X)) >> out', 'the left operand of ==', ['1', 'true']],
+			] as const) {
+				const program = (owner: string) => source(definition, expression.replace('X', `${owner} >> { next replace($) }`));
+				const result = Program().compile(program('b'));
+				a.equal(result.bytes, undefined);
+				a.equalValues(result.errors.map(e => e.message), [`mutable borrow of "b" overlaps ${earlier}`]);
+				checkBorrowedCall(a, program('other'), [...output]);
+			}
+			checkBorrowedCall(a, source(show, 'show(n = (b >> { next replace($) }), s = get(b, 0)) >> out'), ['new', 'changed!1']);
+			const parsed = Program().parse(source('ignore = (s: String, f: (): Int32) { s >> out }',
+				'ignore(get(b, 0), (): Int32 { replace(b) })'));
+			checker(parsed).run();
+			a.equalValues(parsed.errors, []);
 		});
 		p('A later argument cannot invalidate a borrowed thread-first carrier.', a => {
 			const source = (owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };

@@ -1036,12 +1036,16 @@ export function checker({
 	function checkNestedMutations(node: Node, bound: Evaluation, context: typeof semantic) {
 		const resolve = context.resolver;
 		const later = new Map<Symbol, Node>();
-		function collect(node: Node) {
-			if (node.kind === 'fn') return;
+		function collect(node: Node, input?: Symbol) {
+			if (node.kind === 'fn') {
+				if (stages.has(node))
+					for (const statement of node.statements ?? []) collect(statement, stageInputs.get(node));
+				return;
+			}
 			const roots = mutableCallRoots.get(node);
 			for (const root of (roots?.get(resolve) ?? roots?.get(resolver))?.keys() ?? [])
-				later.set(root, node);
-			for (const child of childNodes(node)) if (child) collect(child);
+				later.set(root === input ? stageSources.get(root) ?? root : root, node);
+			for (const child of childNodes(node)) if (child) collect(child, input);
 		}
 
 		for (let i = bound.evaluationOrder.length - 1; i >= 0; i--) {
