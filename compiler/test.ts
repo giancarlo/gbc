@@ -6875,6 +6875,27 @@ main { ${record} >> f >> out; v = ${record}; v >> f >> out; make() >> f >> out }
 		a.equalValues(output, ['3']);
 	});
 
+	s.test('mixed record pipes use source order for positional fallback', (a: TestApi) => {
+		const program = Program();
+		const source = (params: string) =>
+			`show = (${params}) { a >> out; b >> out }; main { r = [s = 'ok', 41]; r >> show }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const bad = program.compile(source('a: Int32, b: String'), { target });
+			a.equal(bad.errors.filter(error => error.message.includes('is not assignable')).length, 2);
+			a.equal(bad.bytes, undefined);
+			a.equal(bad.ir, undefined);
+
+			const result = program.compile(source('a: String, b: Int32'), { target });
+			a.equalValues(result.errors, []);
+			if (target === 'wasm') {
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+				a.equalValues(output, ['ok', '41']);
+			} else a.assert(result.ir);
+		}
+	});
+
 	s.test('equal-arity record pipes never bind the same field twice', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = (x: Int32, y: Int32): Int32 { x - y };';

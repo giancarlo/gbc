@@ -423,7 +423,7 @@ function pipeArgumentTypes(
 	if (params.length <= 1) return params.length === 0 ? [] : [input];
 	if (input.kind !== 'type' || input.family !== 'data')
 		return [input];
-	const keys = Object.keys(input.members);
+	const keys = dataMemberKeys(input.members);
 	if (namedPipeFields(keys, params))
 		return params.map(param => (param.name && Object.hasOwn(input.members, param.name)
 			? input.members[param.name]?.type : param.type) ?? BT.Unknown);
