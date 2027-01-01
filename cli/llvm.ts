@@ -63,7 +63,7 @@ export function buildLlvmWasm(ir: string, output: string): void {
 	const options = ['-mattr=+simd128,+tail-call,+bulk-memory'];
 	buildWithLlvm(ir, output, target, '.gbc-llvm-wasm-', options, (object, artifact) => {
 		const objects = [object];
-		if (/@(?:calloc|free|fflush)\b/.test(ir)) {
+		if (/@(?:calloc|free|fflush|memcmp)\b/.test(ir)) {
 			const runtime = join(dirname(object), 'runtime.o');
 			run('llc', [`-mtriple=${target}`, '-O2', '-filetype=obj', ...options, '-o', runtime, '-'], wasmRuntime);
 			objects.push(runtime);

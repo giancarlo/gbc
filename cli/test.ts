@@ -3297,6 +3297,55 @@ define void @main() {
 			}
 		});
 
+		s.test('LLVM Wasm compares string bytes across a direct call', async a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-compare-'));
+			try {
+				for (const [op, suffix, expected] of [['==', '1', 'true'], ['==', '2', 'false'], ['!=', '2', 'true']]) {
+					writeFileSync(join(cwd, 'compare.gb'), `change = (b: var Buffer<String>): String {
+	set(b, 0, 'new'); next 'original${suffix}'
+};
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	c = Buffer<String>(1); set(c, 0, 'old');
+	(get(b, 0) ${op} change(c)) >> out
+}`);
+					await execute(process.execPath, [executable, 'build', '--llvm-wasm', 'compare.gb'], { cwd });
+					const result = await execute(process.execPath, [executable, 'run', 'compare.wasm'], { cwd });
+					a.equal(result.stdout, expected);
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
+
+		s.test('LLVM Wasm links memcmp alone and compares unsigned bytes', a => {
+			const directory = mkdtempSync(join(process.cwd(), '.gbc-memcmp-'));
+			try {
+				const linked = join(directory, 'compare.wasm');
+				buildLlvmWasm(`
+@left = global i8 255
+@right = global i8 1
+declare i32 @memcmp(ptr, ptr, i64) nobuiltin
+declare void @llvm.trap()
+define void @main() {
+  %empty = call i32 @memcmp(ptr @left, ptr @right, i64 0)
+  %equal = icmp eq i32 %empty, 0
+  %diff = call i32 @memcmp(ptr @left, ptr @right, i64 1)
+  %greater = icmp sgt i32 %diff, 0
+  %ok = and i1 %equal, %greater
+  br i1 %ok, label %end, label %fail
+fail:
+  call void @llvm.trap()
+  unreachable
+end:
+  ret void
+}`, linked);
+				a.ok(runWasm(readFileSync(linked)).completed);
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
+			}
+		});
+
 		s.test('LLVM Wasm heap grows, reuses cleared storage and recovers from overflow', a => {
 			const directory = mkdtempSync(join(process.cwd(), '.gbc-heap-'));
 			try {

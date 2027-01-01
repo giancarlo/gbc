@@ -79,6 +79,30 @@ end:
   ret void
 }
 
+define i32 @memcmp(ptr %left, ptr %right, i64 %size) {
+entry:
+  br label %check
+check:
+  %index = phi i64 [ 0, %entry ], [ %next, %compare ]
+  %done = icmp eq i64 %index, %size
+  br i1 %done, label %equal, label %compare
+compare:
+  %lhs = getelementptr i8, ptr %left, i64 %index
+  %rhs = getelementptr i8, ptr %right, i64 %index
+  %a = load i8, ptr %lhs
+  %b = load i8, ptr %rhs
+  %match = icmp eq i8 %a, %b
+  %next = add i64 %index, 1
+  br i1 %match, label %check, label %different
+different:
+  %x = zext i8 %a to i32
+  %y = zext i8 %b to i32
+  %diff = sub i32 %x, %y
+  ret i32 %diff
+equal:
+  ret i32 0
+}
+
 define i32 @fflush(ptr %stream) {
   ret i32 0
 }
