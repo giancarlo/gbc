@@ -730,6 +730,40 @@ main {
 	});
 });
 
+const inlinePipeEquality = spec('Inline pipe equality', s => {
+	for (const debug of [false, true]) {
+		const compare = (op: string, value: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+main {
+	b = Buffer<String>(1); set(b, 0, 'original1');
+	other = Buffer<String>(1); set(other, 0, 'old');
+	(get(b, 0) ${op} (0 >> { replace(other) >> out; next '${value}' })) >> out
+}`;
+		for (const [name, src, expected] of [
+			['String ==', compare('==', 'original1'), ['1', 'true']],
+			['String !=', compare('!=', 'different'), ['1', 'true']],
+			['String left', `main {
+	((0 >> { 'abc' }) == 'abc') >> out;
+	('a' == 'b') >> out
+}`, ['true', 'false']],
+			['Int32 both', `main {
+	((0 >> { 1 >> out; next 3 }) == (0 >> { 2 >> out; next 3 })) >> out;
+	(4 == 5) >> out
+}`, ['1', '2', 'true', 'false']],
+		] as const) {
+			s.test(`${name}, debug=${debug}`, (a: TestApi) => {
+				const result = Program({ debug }).compile(src);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, [...expected]);
+			});
+		}
+	}
+});
+
 const borrowingCalls = spec('Borrowing calls', s => {
 	const point = `type Point = [x: Int32];
 make = (n: Int32): own Point { [x = n] };`;
@@ -1374,6 +1408,7 @@ main { check(Buffer<Int32>(4)) }`);
 		checkBorrowedCall(a, `${f} main { ${hello};
 			b = Array<Int32>(2); set(b,0,7); set(b,1,9); f(b) >> out }`, ['hello', '7', '9']);
 	});
+	s.addSpec(inlinePipeEquality);
 	s.addSpec(borrowingUnionResults);
 	s.addSpec(borrowingBufferResults);
 	s.addSpec(borrowingRecordResults(''));
