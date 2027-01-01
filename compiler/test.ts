@@ -1903,15 +1903,36 @@ main {
 	});
 
 	s.test('conditional local initializers preserve structural field labels', (a: TestApi) => {
-		for (const debug of [false, true]) for (const annotation of [': Point', '']) {
-			for (const [arms, expected] of [
-				['[x=8,y=9] : r', ['8', '9', '42', '1']],
-				['r : [x=8,y=9]', ['42', '1', '8', '9']],
-			] as const) {
+		for (const debug of [false, true]) for (const [arms, expected] of [
+			['[x=8,y=9] : r', ['8', '9', '42', '1']],
+			['r : [x=8,y=9]', ['42', '1', '8', '9']],
+		] as const) {
+			const value = `flag ? ${arms}`;
+			for (const binding of [
+				`p=${value}`,
+				`p:Point=${value}`,
+				`p:[x:Int32,y:Int32]=${value}`,
+				`p:Point=[${value}]`,
+				`p=Point(${value})`,
+			]) {
 				const src = 'type Point=[x:Int32,y:Int32]; show=(flag:Bool) { r=[y=1,x=42]; ' +
-					`p${annotation}=flag ? ${arms}; p.x >> out; p.y >> out }; main { show(true); show(false) }`;
+					`${binding}; p.x >> out; p.y >> out }; main { show(true); show(false) }`;
 				a.equalValues(runBorrowedCall(a, src, { debug }), [...expected]);
 			}
+		}
+	});
+
+	s.test('conditional constructors project composed records to the requested fields', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const src = `
+				type Tag=[id:Int32]; type Point=[x:Int32,y:Int32]; type Wide=Tag & Point;
+				show=(flag:Bool) {
+					a=Wide([id=3,x=8,y=9]); b=Wide([id=4,x=42,y=1]);
+					p=Point(flag ? a : b); p.x >> out; p.y >> out
+				};
+				main { show(true); show(false) }
+			`;
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['8', '9', '42', '1']);
 		}
 	});
 

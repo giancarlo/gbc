@@ -2209,7 +2209,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			? compileInlineView(branch, target, fn, drops)
 			: compileComparisonValue(branch, fn, drops);
 		const before = fn.owned;
-		const type = initializer ? compileRecordInitializer(branch, initializer, fn) : compileExpr(branch, fn, target, stored);
+		const type = initializer ? compileRecordInitializer(branch, initializer, fn, true) : compileExpr(branch, fn, target, stored);
 		const move = stored || target && hasHandle(target);
 		if (move) releaseOwned(fn, branch);
 		if (before && fn.owned !== before) restoreConditionalOwners(before, fn);
@@ -3955,6 +3955,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	 * block re-brands (zero-op for matching layouts, trace-injected for errors),
 	 * and a field-less error's structure is `[]` = Void, so `T()` constructs
 	 * it (the hidden trace is what gives the value runtime existence). */
+	function compileStructuralInput(args: Node, target: RecordType, fn: FuncBuilder, node: NodeMap['call']) {
+		if (!isTraceComposed(target) && !hasHandle(target) && compileConditionalRecord(args, target, fn))
+			return true;
+		if (args.kind !== 'data') return false;
+		stampErrorData(args, target, originOf(node));
+		compileData(args, fn, undefined, target, true);
+		return true;
+	}
+
 	function compileDataCtor(
 		target: Extract<ResolvedType, { family: 'data' }>,
 		args: Node | undefined,
@@ -3976,11 +3985,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return compileErrorCtor(target, fn, node);
 		}
 		const moveLocal = ownership.movedRecordSource(node, expressionContext(fn));
-		if (args.kind === 'data' && !moveLocal) {
-			stampErrorData(args, target, originOf(node));
-			compileData(args, fn, undefined, target, true);
-			return target;
-		}
+		if (!moveLocal && compileStructuralInput(args, target, fn, node)) return target;
 		if (isTraceComposed(target))
 			throw new Error(
 				`${target.name}(…) constructs from a literal block — an existing value has no trace slot`,
@@ -5675,23 +5680,35 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileInitializer(node: Node, declared: Type | undefined, fn: FuncBuilder) {
 		const target = declared ?? (node.kind === '?' ? inferType(node, fn) : undefined);
 		if (target && hasHandle(target) && ownableExpr(node, fn)) return compileStored(node, target, fn);
-		if (target?.kind === 'type' && target.family === 'data' && !hasHandle(target) &&
-			(namedData(target) || node.kind === '?' && !declared))
+		if (target?.kind === 'type' && target.family === 'data' && !hasHandle(target) && namedData(target))
 			return compileRecordInitializer(node, target, fn);
+		if (!declared || declared === BaseTypes.Unknown) {
+			const conditional = compileConditionalRecord(node, undefined, fn);
+			if (conditional) return conditional;
+		}
 		return projectBorrowedValue(node, compileExpr(node, fn), declared, fn);
 	}
 
-	function compileRecordInitializer(node: Node, record: RecordType, fn: FuncBuilder): Type {
+	function compileConditionalRecord(node: Node, record: RecordType | undefined, fn: FuncBuilder): Type | undefined {
+		if (node.kind === 'data' && !isTraceComposed(nominalOf(node))) {
+			const value = singletonValue(dataItems(node));
+			if (value) return compileConditionalRecord(value, record, fn);
+		}
 		if (node.kind === '?' && node.children[2]) {
 			const inferred = inferType(node, fn);
 			if (inferred.kind === 'type' && inferred.family === 'data' && !hasHandle(inferred))
-				return compileTernary(node, fn, undefined, undefined, false, record);
+				return compileTernary(node, fn, undefined, undefined, false, record ?? inferred);
 		}
+	}
+
+	function compileRecordInitializer(node: Node, record: RecordType, fn: FuncBuilder, conditionalArm = false): Type {
+		const conditional = compileConditionalRecord(node, record, fn);
+		if (conditional) return conditional;
 		const actual = node.kind === 'data' && reorderedArgument(inferType(node, fn), record)
 			? compileData(node, fn, undefined, record, true)
 			: compileExpr(node, fn);
 		if (actual.kind === 'type' && actual.family === 'data' &&
-			!hasHandle(actual) && reorderedArgument(actual, record)) {
+			!hasHandle(actual) && (conditionalArm ? actual !== record : reorderedArgument(actual, record))) {
 			projectRecordArgument(node, actual, record, fn, ownableExpr(node, fn), undefined, undefined, fn.bindingSym);
 			return record;
 		}
