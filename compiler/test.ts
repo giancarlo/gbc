@@ -771,6 +771,8 @@ main {
 	(${lhs} ${op} (1 >> { 7 >> out; next $ > 0 })) >> out
 }`;
 		for (const [name, src, expected] of [
+			['Bool !', 'main { (!(1 >> { $ > 0 })) >> out; 9 >> out }', ['false', '9']],
+			['Bool ! with output', 'main { (!(0 >> { 7 >> out; next $ > 0 })) >> out; 9 >> out }', ['7', 'true', '9']],
 			['Bool left', 'main { ((1 >> { $ > 0 }) && true) >> out; 9 >> out }', ['true', '9']],
 			['Bool right', 'main { (false || (1 >> { $ > 0 })) >> out; 9 >> out }', ['true', '9']],
 			['false &&', logical('false', '&&'), ['false']],

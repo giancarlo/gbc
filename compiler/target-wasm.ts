@@ -2513,7 +2513,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			case 'negate':
 				return compileNegate(node, fn);
 			case '!': {
-				compileExpr(node.children[0], fn);
+				compileValueExpr(node.children[0], fn);
 				fn.body.push(OP_I32_EQZ);
 				return BaseTypes.Bool;
 			}
