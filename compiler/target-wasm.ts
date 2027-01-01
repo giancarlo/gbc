@@ -3965,7 +3965,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		if (args.kind === 'data') {
 			stampErrorData(args, target, originOf(node));
-			compileExpr(args, fn, target);
+			compileData(args, fn, undefined, target, true);
 			return target;
 		}
 		if (isTraceComposed(target))
@@ -5244,13 +5244,27 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			!Object.hasOwn(target.members, item.kind === 'propdef' && item.symbol.name || String(i)));
 	}
 
-	function compileData(node: NodeMap['data'], fn: FuncBuilder, comparison?: ComparisonDrops, target?: ResolvedType): Type {
+	function literalLayoutType(items: Node[], target: ResolvedType | undefined, constructorLiteral: boolean) {
+		if (target?.family !== 'data') return;
+		if (hasHandle(target)) return target;
+		if (constructorLiteral && items.length === Object.keys(target.members).length &&
+			items.every(item => item.kind === 'propdef' && item.label && Object.hasOwn(target.members, item.symbol.name)))
+			return target;
+	}
+
+	function compileData(
+		node: NodeMap['data'],
+		fn: FuncBuilder,
+		comparison?: ComparisonDrops,
+		target?: ResolvedType,
+		constructorLiteral = false,
+	): Type {
 		const items = dataItems(node).flatMap(flattenDataItem);
 		if (target && widerLiteral(items, target))
 			return projectOwnedValue(node, compileData(node, fn), target, fn);
 		const preparedNominal = nominalOf(node);
 		const nominal = isTraceComposed(preparedNominal) ? preparedNominal :
-			target?.family === 'data' && hasHandle(target) ? target : undefined;
+			literalLayoutType(items, target, constructorLiteral);
 		if (items.length === 0) {
 			fn.body.push(OP_I32_CONST);
 			sleb128(0, fn.body);

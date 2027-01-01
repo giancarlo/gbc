@@ -1501,6 +1501,21 @@ main {
 		a.equalValues(output, ['original1', 'changed!1']);
 	});
 
+	s.test('record constructors store by declared label and evaluate in source order', (a: TestApi) => {
+		for (const debug of [false, true]) for (const [body, expected] of [
+			['main { p=Point([y=0,x=1]); p.x >> out; p.y >> out }', '10'],
+			['main { Point([y=0,x=1]) >> (x,j) { x >> out; j >> out } }', '10'],
+			['mark = (i:Int32):Int32 { i >> out; next i }; main { p=Point([y=mark(0),x=mark(1)]); p.x >> out; p.y >> out }', '0110'],
+		] as const) {
+			const result = Program({ debug }).compile('type Point = [x:Int32,y:Int32]; ' + body);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			let output = '';
+			a.equal(runWasm(result.bytes, text => output += text).exitCode, 0);
+			a.equal(output, expected);
+		}
+	});
+
 	s.test('a positional field can precede a trailing label', (a: TestApi) => {
 		checkBorrowedCall(a, trailingMixedRecord, ['41']);
 		const invalid = Program().compile(trailingMixedRecord.replace('last =', 'name ='));
