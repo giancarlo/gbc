@@ -593,7 +593,14 @@ export function checker({
 			for (const child of childNodes(node))
 				if (child) visit(child, isThreadStage(node, child), child.kind === 'fn' ? undefined : dollar);
 			checkCtorOperands(node, resolve, stage);
-			if (!stage) checkSpecializedCalls(node, concrete);
+			if (!stage) {
+				checkSpecializedCalls(node, concrete);
+				if (node.kind === 'call' && ordinaryArguments.has(node)) {
+					const contexts = specializedArguments.get(node) ?? [];
+					contexts.push(concrete);
+					specializedArguments.set(node, contexts);
+				}
+			}
 			checkOperatorOperands(node, resolve);
 			if (node.kind === '?') return requireBoolCond(node.children[0], resolve);
 			checkNumericBinary(node, resolve);
@@ -756,6 +763,8 @@ export function checker({
 		const bound = bindCallArguments(chosen.parameters ?? [], argumentNodes(args));
 		for (const diagnostic of bound.errors) error(diagnostic.message, diagnostic.position ?? node);
 		if (bound.errors.length) return;
+		if (!threadArgCount && bound.evaluationOrder.length > 1)
+			ordinaryArguments.set(node, bound);
 		contextualizeCallBlocks(chosen, bound.arguments);
 		for (const arg of bound.arguments.slice(threadArgCount))
 			if (arg) checkArgumentOperands(arg);
@@ -981,6 +990,42 @@ export function checker({
 		});
 	}
 
+	const ordinaryArguments = new Map<NodeMap['call'], ReturnType<typeof bindCallArguments>>();
+	const specializedArguments = new Map<NodeMap['call'], (typeof semantic)[]>();
+	const mutableCallRoots = new Map<Node, Map<typeof resolver, Map<Symbol, number>>>();
+
+	function recordMutableRoots(node: Node, resolve: typeof resolver, roots: Map<Symbol, number>) {
+		if (!roots.size) return;
+		const calls = mutableCallRoots.get(node) ?? new Map<typeof resolver, Map<Symbol, number>>();
+		calls.set(resolve, roots);
+		mutableCallRoots.set(node, calls);
+	}
+
+	function checkNestedMutations(bound: ReturnType<typeof bindCallArguments>, context: typeof semantic) {
+		const resolve = context.resolver;
+		const later = new Map<Symbol, Node>();
+		function collect(node: Node) {
+			if (node.kind === 'fn') return;
+			const roots = mutableCallRoots.get(node);
+			for (const root of (roots?.get(resolve) ?? roots?.get(resolver))?.keys() ?? [])
+				later.set(root, node);
+			for (const child of childNodes(node)) if (child) collect(child);
+		}
+
+		for (let i = bound.evaluationOrder.length - 1; i >= 0; i--) {
+			const index = bound.evaluationOrder[i];
+			if (index === undefined) continue;
+			const arg = bound.arguments[index];
+			if (!arg) continue;
+			if (later.size && !isTypeParam(resolve(arg)) && !isCopyArgument(arg, resolve)) {
+				for (const [root, access] of later)
+					if (borrowsFrom(arg, root, resolve, context.borrowOrigins))
+						error(`mutable borrow of "${root.name ?? ''}" overlaps argument ${index + 1} of the outer call`, access);
+			}
+			if (i) collect(arg);
+		}
+	}
+
 	const pendingMutableBorrows: (() => void)[] = [];
 
 	function checkMutableCallArgs(
@@ -1023,6 +1068,7 @@ export function checker({
 				else roots.set(root, i);
 			}
 		}
+		if (!threadArgCount) recordMutableRoots(node, resolve, roots);
 		for (const [symbol, mutableIndex] of roots) {
 			const specializedCarrier = resolve !== resolver && mutableIndex < threadArgCount && args[mutableIndex]?.kind === 'call';
 			if (deferOverlap && !specializedCarrier) continue;
@@ -1036,14 +1082,14 @@ export function checker({
 		return isCopyType(resolve(arg));
 	}
 
-	function borrowsFrom(arg: Node, symbol: Symbol, resolve: typeof resolver): boolean {
+	function borrowsFrom(arg: Node, symbol: Symbol, resolve: typeof resolver, origins = borrowOrigins): boolean {
 		if (arg.kind === 'data')
 			return dataItems(arg).some(item => {
 				const value = itemValue(item);
-				return !isCopyArgument(value, resolve) && borrowsFrom(value, symbol, resolve);
+				return !isCopyArgument(value, resolve) && borrowsFrom(value, symbol, resolve, origins);
 			});
 		return (arg.kind === 'ident' || arg.kind === '.' || arg.kind === '?' || isCallSite(arg)) &&
-			borrowOrigins(arg).includes(symbol);
+			origins(arg).includes(symbol);
 	}
 
 	function checkArgumentOverlap(args: readonly (Node | undefined)[], symbol: Symbol, mutableIndex: number, resolve: typeof resolver) {
@@ -3454,6 +3500,10 @@ export function checker({
 				for (const site of callSites) checkSpecializedCalls(site, semantic);
 			inferBorrowReturns();
 			for (const checkBorrows of pendingMutableBorrows) checkBorrows();
+			if (mutableCallRoots.size)
+				for (const [node, bound] of ordinaryArguments)
+					for (const context of specializedArguments.get(node) ?? [semantic])
+						checkNestedMutations(bound, context);
 			for (const block of ownershipBlocks) checkMoves(block);
 			if (handles) checkHandleOwnership();
 		},
