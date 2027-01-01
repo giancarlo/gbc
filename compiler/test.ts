@@ -9809,8 +9809,8 @@ main { b = Buffer<Int32>(1); set(b, 0, 7); (get(b, 0) ${op} replace(b)) >> out; 
 			}
 		});
 		p('Later record fields cannot mutate the owner of an earlier borrowed field.', a => {
-			const strings = (owner: string, nominal: boolean) => {
-				const fields = `[s = get(b, 0), n = replace(${owner})]`;
+			const strings = (mutation: string, nominal: boolean) => {
+				const fields = `[s = get(b, 0), n = ${mutation}]`;
 				const row = '[s: String, n: Int32]';
 				return `${nominal ? `type Row = ${row};` : ''}
 replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
@@ -9818,18 +9818,24 @@ show = (r: ${nominal ? 'Row' : row}) { t = 'changed!\${r.n}'; r.s >> out; t >> o
 main {
 	b = Buffer<String>(1); set(b, 0, 'original\${1}');
 	other = Buffer<String>(1); set(other, 0, 'old');
-	${nominal ? `Row(${fields}) >> show` : `show(${fields})`}
+	${nominal ? `Row(${fields}) >> show` : `show(${fields})`};
+	get(b, 0) >> out
 }`;
 			};
-			for (const nominal of [false, true]) {
-				const result = Program().compile(strings('b', nominal));
+			for (const [same, other, nominal] of [
+				['replace(b)', 'replace(other)', false],
+				['replace(b)', 'replace(other)', true],
+				['(b >> replace)', '(other >> replace)', false],
+			] as const) {
+				const result = Program().compile(strings(same, nominal));
 				a.equal(result.bytes, undefined);
 				a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps record field 1']);
-				checkBorrowedCall(a, strings('other', nominal), ['original1', 'changed!1']);
+				checkBorrowedCall(a, strings(other, nominal), ['original1', 'changed!1', 'original1']);
 			}
-			checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
+			for (const mutation of ['replace(b)', '(b >> replace)'])
+				checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
 show = (r: [s: Int32, n: Int32]) { r.s >> out };
-main { b = Buffer<Int32>(1); set(b, 0, 7); show([s = get(b, 0), n = replace(b)]); get(b, 0) >> out }`, ['7', '9']);
+main { b = Buffer<Int32>(1); set(b, 0, 7); show([s = get(b, 0), n = ${mutation}]); get(b, 0) >> out }`, ['7', '9']);
 		});
 		p('Threading a carrier keeps a separate record argument intact.', a => {
 			const source = (owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
