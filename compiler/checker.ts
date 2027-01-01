@@ -1003,7 +1003,7 @@ export function checker({
 	const mutableCallRoots = new Map<Node, Map<typeof resolver, Map<Symbol, number>>>();
 
 	function recordSpecialization(node: Node, context: typeof semantic) {
-		if (node.kind !== 'call' && node.kind !== 'data') return;
+		if (node.kind !== 'call' && node.kind !== 'data' && node.kind !== '==' && node.kind !== '!=') return;
 		const key = node.kind === 'call' ? node.children[0] : node;
 		if (!orderedValues.has(key)) return;
 		const contexts = specializedValues.get(key) ?? [];
@@ -1011,8 +1011,10 @@ export function checker({
 		specializedValues.set(key, contexts);
 	}
 
-	function registerRecordFields(node: Node) {
-		if (node.kind === 'data') {
+	function registerOrderedValues(node: Node) {
+		if (node.kind === '==' || node.kind === '!=')
+			orderedValues.set(node, { arguments: node.children, evaluationOrder: [0, 1] });
+		else if (node.kind === 'data') {
 			const fields = dataItems(node);
 			if (fields.length > 1)
 				orderedValues.set(node, { arguments: fields.map(itemValue), evaluationOrder: fields.map((_, i) => i) });
@@ -1048,7 +1050,9 @@ export function checker({
 			const arg = bound.arguments[index];
 			if (!arg) continue;
 			if (later.size && !isTypeParam(resolve(arg)) && !isCopyArgument(arg, resolve)) {
-				const earlier = node.kind === 'data' ? `record field ${index + 1}` : `argument ${index + 1} of the outer call`;
+				const earlier = node.kind === '==' || node.kind === '!='
+					? `the left operand of ${node.kind}`
+					: node.kind === 'data' ? `record field ${index + 1}` : `argument ${index + 1} of the outer call`;
 				for (const [root, access] of later)
 					if (borrowsFrom(arg, root, resolve, context.borrowOrigins))
 						error(`mutable borrow of "${root.name ?? ''}" overlaps ${earlier}`, access);
@@ -3082,7 +3086,7 @@ export function checker({
 		const args = bindCallArguments(fn.parameters, argumentNodes(actual));
 		if (!args.errors.length && args.evaluationOrder.length > 1) {
 			orderedValues.set(callee, args);
-			registerRecordFields(node);
+			registerOrderedValues(node);
 		}
 		if (!fn.parameters.some(p => p.ownership === 'var')) return;
 		if ((stage || target.overloads) && callArgumentTypes(fn, actual).some(isTypeParam)) {
@@ -3519,7 +3523,7 @@ export function checker({
 			callSites.push(node);
 		for (const child of childNodes(node))
 			if (child) finalizeSemantics(child, seen, template, isThreadStage(node, child));
-		registerRecordFields(node);
+		registerOrderedValues(node);
 		if (node.kind === '~' || node.kind === 'negate')
 			checkArgumentOperands(node.children[0]);
 		checkOperatorOperands(node);

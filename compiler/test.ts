@@ -9490,6 +9490,27 @@ main {
 show = (s: Int32, n: Int32) { s >> out; n >> out };
 main { b = Buffer<Int32>(1); set(b, 0, 7); show([s = get(b, 0), n = 1].s, replace(b)) }`, ['7', '1']);
 		});
+		p('Equality keeps the left operand borrowed until the right operand is evaluated.', a => {
+			for (const op of ['==', '!=']) {
+				const expected = op === '==' ? 'true' : 'false';
+				const strings = (owner: string, temporary: boolean) => `replace = (b: var Buffer<String>): String {
+	set(b, 0, 'new'); ${temporary ? "t = 'changed!${1}'; t >> out;" : ''} next 'original1'
+};
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	c = Buffer<String>(1); set(c, 0, 'old');
+	(get(b, 0) ${op} replace(${owner})) >> out
+}`;
+				for (const temporary of [false, true]) {
+					const result = Program().compile(strings('b', temporary));
+					a.equal(result.bytes, undefined);
+					a.equalValues(result.errors.map(e => e.message), [`mutable borrow of "b" overlaps the left operand of ${op}`]);
+				}
+				checkBorrowedCall(a, strings('c', true), ['changed!1', expected]);
+				checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 7 };
+main { b = Buffer<Int32>(1); set(b, 0, 7); (get(b, 0) ${op} replace(b)) >> out; get(b, 0) >> out }`, [expected, '9']);
+			}
+		});
 		p('Later record fields cannot mutate the owner of an earlier borrowed field.', a => {
 			const strings = (owner: string, nominal: boolean) => {
 				const fields = `[s = get(b, 0), n = replace(${owner})]`;
