@@ -2,7 +2,7 @@ import { throws } from 'node:assert/strict';
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, readlinkSync, statSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, readlinkSync, realpathSync, statSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1819,6 +1819,7 @@ require('node:module').syncBuiltinESMExports();
 			for (const flags of [['--outdir', out], [`--outdir=${out}`]]) {
 				const build = run('build', source, ...flags);
 				a.equal(build.status, 0, build.stderr);
+				a.equal(build.stdout.trim(), join(realpathSync(cwd), artifact));
 				a.equal(readdirSync(cwd).sort().join(), 'my project,release,release files');
 				a.equal(readdirSync(join(cwd, out)).join(), 'main.wasm');
 				a.equal(readdirSync(join(cwd, 'my project')).join(), 'main.gb');
@@ -2171,12 +2172,14 @@ require('node:module').syncBuiltinESMExports();
 
 	resourceSlotTests(s, hasLinker);
 
-	s.test('stored locks survive moves and release on replacement, close, error and break', async (a: TestApi) => {
-		const directory = mkdtempSync(join(process.cwd(), '.gbc-owned-'));
-		const options = { cwd: directory, encoding: 'utf8', timeout: 5000 } as const;
-		const disabled = 'disabled33|x3|x3|x3|xbadbad|badbadbadbad';
-		try {
-			writeFileSync(join(directory, 'owned.gb'), `
+	for (const mode of ['source', 'llvm-wasm', 'native', 'debug']) {
+		if (mode === 'llvm-wasm' && !hasLinker) continue;
+		s.test(`stored locks survive moves and release on replacement, close, error and break: ${mode}`, async (a: TestApi) => {
+			const directory = mkdtempSync(join(process.cwd(), '.gbc-owned-'));
+			const options = { cwd: directory, encoding: 'utf8', timeout: 5000 } as const;
+			const disabled = 'disabled33|x3|x3|x3|xbadbad|badbadbadbad';
+			try {
+				writeFileSync(join(directory, 'owned.gb'), `
 			type Row = [handle: NativeHandle, key: Int32, mask: Int32];
 			probe = (path: String): Int32 {
 				@fs.tryLock(path) >> NativeHandle { 1 } | Busy { 2 } | Unsupported { 3 } | InvalidRange { 3 } | IoError { 3 } | OutOfMemory { 3 }
@@ -2297,21 +2300,22 @@ require('node:module').syncBuiltinESMExports();
 				selectMixed(true);
 				selectMixed(false)
 			}`);
-			const run = (file: string) => execute(process.execPath, [executable, 'run', file], options);
-			a.equal((await run('owned.gb')).stdout, disabled);
-			if (hasLinker) {
-				await execute(process.execPath, [executable, 'build', '--llvm-wasm', 'owned.gb'], options);
-				a.equal((await run('owned.wasm')).stdout, disabled);
+				if (mode === 'source' || mode === 'llvm-wasm') {
+					if (mode === 'llvm-wasm')
+						await execute(process.execPath, [executable, 'build', '--llvm-wasm', 'owned.gb'], options);
+					const file = mode === 'source' ? 'owned.gb' : 'owned.wasm';
+					a.equal((await execute(process.execPath, [executable, 'run', file], options)).stdout, disabled);
+				} else {
+					const flags = mode === 'debug' ? ['--debug'] : [];
+					await execute(process.execPath, [executable, 'build', '--native', ...flags, 'owned.gb'], options);
+					a.equal(execFileSync(join(directory, 'owned'), [], options),
+						process.platform === 'linux' ? '24120closed2011|261|251|231|21120210|1027' : disabled);
+				}
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
 			}
-			for (const flags of [[], ['--debug']]) {
-				await execute(process.execPath, [executable, 'build', '--native', ...flags, 'owned.gb'], options);
-				a.equal(execFileSync(join(directory, 'owned'), [], options),
-					process.platform === 'linux' ? '24120closed2011|261|251|231|21120210|1027' : disabled);
-			}
-		} finally {
-			rmSync(directory, { recursive: true, force: true });
-		}
-	});
+		});
+	}
 
 	s.test('GB writers acquire a stable file lock after close and process exit', async (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-lock-'));
@@ -2589,69 +2593,94 @@ function nativeExecutionTests(s: TestApi) {
 		}
 	});
 
-	s.test('builds native executables with LLVM and preserves Wasm output', async (a: TestApi) => {
-		const directory = mkdtempSync(join(process.cwd(), '.gbc-native-test-'));
-		try {
-			const lanes = [1, 2, 3, 4];
-			const round = Math.fround;
-			const sum = ([a = 0, b = 0, c = 0, d = 0]: number[]) => round(round(a + b) + round(c + d));
-			const fixtures = [
-				{ name: 'answer', source: 'main { 42 >> out }', output: '42' },
-				{
-					name: 'scalar',
-					source: `mark = (n: Int32): Bool { n >> out; next n > 0 };
+	function batch(label: string, fixtures: { name: string; source: string; output: string }[], afterBuild?: (a: TestApi, directory: string) => Promise<void>) {
+		s.test(`builds native executables with LLVM and preserves Wasm output: ${label}`, async (a: TestApi) => {
+			const directory = mkdtempSync(join(process.cwd(), '.gbc-native-test-'));
+			try {
+				const paths = fixtures.map(fixture => {
+					const path = join(directory, `${fixture.name}.gb`);
+					writeFileSync(path, fixture.source);
+					return path;
+				});
+				await execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, ...paths]);
+				for (const fixture of fixtures) {
+					const native = await execute(join(directory, fixture.name));
+					a.equal(native.stdout, fixture.output);
+					const wasm = Program().compile(fixture.source);
+					a.assert(wasm.bytes);
+					let expected = '';
+					runWasm(wasm.bytes, chunk => { expected += chunk; });
+					a.equal(native.stdout, expected);
+				}
+				await afterBuild?.(a, directory);
+				a.ok(!readdirSync(directory).some(name => name.startsWith('.gbc-native-')));
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
+			}
+		});
+	}
+
+	const lanes = [1, 2, 3, 4];
+	const round = Math.fround;
+	const sum = ([a = 0, b = 0, c = 0, d = 0]: number[]) => round(round(a + b) + round(c + d));
+	batch('scalars and pipelines', [
+		{
+			name: 'scalar',
+			source: `mark = (n: Int32): Bool { n >> out; next n > 0 };
 choose = (n: Int32, enabled: Bool): Int32 { enabled && mark(n) ? (n == 2 ? n * 20 : -n) : 7 };
 main { x = choose(2, true) + choose(3, false); x >> out; (2147483647 + 1) >> out; (1 <: 33) >> out; (-8 :> -31) >> out }`,
-					output: '247-21474836482-4',
-				},
-				{
-					name: 'int64',
-					source: `add = (value: Int64): Int64 { value + 2 };
+			output: '247-21474836482-4',
+		},
+		{
+			name: 'int64',
+			source: `add = (value: Int64): Int64 { value + 2 };
 choose = (value: Int64, bound: Int32): Int64 { value < bound ? ~value : value - 1 };
 main {
 	x: Int64 = -1; add(x) >> out; add(2147483648) >> out;
 	choose(-2147483649, -1) >> out;
 	(9223372036854775807 + 1) >> out; (-9223372036854775808 :> 65) >> out
 }`,
-					output: '121474836502147483648-9223372036854775808-4611686018427387904',
-				},
-				{
-					name: 'pipeline',
-					source: `mark = (x: Int32): Int32 { x >> out; next x + 1 };
+			output: '121474836502147483648-9223372036854775808-4611686018427387904',
+		},
+		{
+			name: 'pipeline',
+			source: `mark = (x: Int32): Int32 { x >> out; next x + 1 };
 twice = (x: Int32): Int32 { x * 2 };
 log = (x: Int32): Void { x >> out };
 main { value = 20 >> mark >> twice; log(value); 2 >> mark >> twice >> log; 3 >> twice >> out }`,
-					output: '2042266',
-				},
-				{
-					name: 'boolean',
-					source: `positive = (n: Int32): Bool { n > 0 };
+			output: '2042266',
+		},
+		{
+			name: 'boolean',
+			source: `positive = (n: Int32): Bool { n > 0 };
 main { true >> out; -1 >> positive >> out; !positive(0) >> out }`,
-					output: 'truefalsetrue',
-				},
-				{
-					name: 'numeric-widths',
-					source: `main {
+			output: 'truefalsetrue',
+		},
+	]);
+	batch('numeric operations', [
+		{
+			name: 'numeric-widths',
+			source: `main {
 	Uint32(-1) >> out; 18446744073709551615 >> out;
 	(Int64(20) + Uint32(-1)) >> out; (Uint32(-1) > 1) >> out;
 	Int8(255) >> out; Uint16(-1) >> out; Int32(4294967297) >> out
 }`,
-					output: '4294967295184467440737095516154294967315true-1655351',
-				},
-				{
-					name: 'floating-point',
-					source: `ratio = (a: Float64, b: Float64): Float64 { a / b };
+			output: '4294967295184467440737095516154294967315true-1655351',
+		},
+		{
+			name: 'floating-point',
+			source: `ratio = (a: Float64, b: Float64): Float64 { a / b };
 main {
 	(Float32(0.1) + Float32(0.2)) >> out; (0.1 + 0.2) >> out;
 	Float64(Uint32(-1)) >> out; (-0.0) >> out; ratio(1.0, -0.0) >> out;
 	ratio(0.0, 0.0) >> out; (nan != nan) >> out; (nan < 1.0) >> out;
 	0.000001 >> out; 0.0000001 >> out; 1000000000000000000000.0 >> out; 1000000000000000100.0 >> out
 }`,
-					output: '0.300000011920928960.3000000000000000442949672950-InfinityNaNtruefalse0.0000011e-71e+211000000000000000100',
-				},
-				{
-					name: 'numeric-intrinsics',
-					source: `ratio = (a: Float64, b: Float64): Float64 { a / b };
+			output: '0.300000011920928960.3000000000000000442949672950-InfinityNaNtruefalse0.0000011e-71e+211000000000000000100',
+		},
+		{
+			name: 'numeric-intrinsics',
+			source: `ratio = (a: Float64, b: Float64): Float64 { a / b };
 main {
 	sqrt(Float32(9.0)) >> out; abs(-2.5) >> out; floor(2.75) >> out;
 	ceil(2.25) >> out; trunc(-2.75) >> out; nearest(2.5) >> out; nearest(3.5) >> out;
@@ -2660,11 +2689,11 @@ main {
 	max(Uint32(-1), Uint32(1)) >> out; min(-9, 3) >> out;
 	bits(Float32(-0.0)) >> out; bits(-0.0) >> out
 }`,
-					output: '32.523-224-InfinityInfinity-InfinityNaN4294967295-921474836489223372036854775808',
-				},
-				{
-					name: 'checked-numerics',
-					source: `divide = (a: Int32, b: Int32): Int32 | DivByZero | NumericOverflow { a / b };
+			output: '32.523-224-InfinityInfinity-InfinityNaN4294967295-921474836489223372036854775808',
+		},
+		{
+			name: 'checked-numerics',
+			source: `divide = (a: Int32, b: Int32): Int32 | DivByZero | NumericOverflow { a / b };
 wide = (a: Int64, b: Int64): Int64 | DivByZero | NumericOverflow { a / b };
 rem = (a: Int32, b: Int32): Int32 | DivByZero { a % b };
 convert = (n: Float64): Int8 | NumericOverflow | OutOfMemory { Int8(n) };
@@ -2678,11 +2707,13 @@ main {
 	convert(nan) >> Int8 { Int32($) } | Error { 91 } >> out;
 	convert(128.0) >> Int8 { Int32($) } | Error { 92 } >> out
 }`,
-					output: '310202101279192',
-				},
-				{
-					name: 'call-binding',
-					source: `mark = (n: Int32): Int32 { n >> out; next n };
+			output: '310202101279192',
+		},
+	]);
+	batch('calls and dispatch', [
+		{
+			name: 'call-binding',
+			source: `mark = (n: Int32): Int32 { n >> out; next n };
 sub = (a: Int32, b: Int32 = a + 1): Int32 { a - b };
 packed = (a: Int32, b: Int32): Int32 { [a, b] >> sub };
 main {
@@ -2691,11 +2722,11 @@ main {
 	[mark(4), mark(5)] >> sub >> out;
 	max(y = mark(6), x = mark(7)) >> out; packed(10, 1) >> out
 }`,
-					output: '21-13-145-16779',
-				},
-				{
-					name: 'specialized-recursion',
-					source: `twice = <T>(n: T): T { n + n };
+			output: '21-13-145-16779',
+		},
+		{
+			name: 'specialized-recursion',
+			source: `twice = <T>(n: T): T { n + n };
 repeat = <T>(n: Int32, value: T): T { n == 0 ? value : repeat(n - 1, twice(value)) };
 apply = <T>(f: (T): T, n: T): T { f(n) };
 sum = (n: Int32): Int32 { n == 0 ? 0 : n + sum(n - 1) };
@@ -2706,11 +2737,11 @@ main {
 	apply((x: Int32): Int32 { x + 2 }, 4) >> out;
 	6 >> twice >> out; tail(100000, 0) >> out
 }`,
-					output: '121.5158612100000',
-				},
-				{
-					name: 'streams-and-threads',
-					source: `mark = (n: Int32): Int32 { n >> out; next n };
+			output: '121.5158612100000',
+		},
+		{
+			name: 'streams-and-threads',
+			source: `mark = (n: Int32): Int32 { n >> out; next n };
 touch = (n: Int32, extra: Int32): Void { (n + extra) >> out };
 maybe = (flag: Bool): Int32 | Void { flag ? 23 : 22 };
 echo = { $ };
@@ -2721,11 +2752,11 @@ main {
 	pair(8) >> mark >> out; (1, 2) >> { $, $ + 10 } >> out;
 	loop >> { $ >= 3 ? break : $ } >> out; count(3) >> out; 2 >> echo >> out
 }`,
-					output: '34732288991112120127365132',
-				},
-				{
-					name: 'overloaded-dispatch',
-					source: `choose = (n: Int32): Int32 { n * 2 } | (b: Bool): Int32 { b ? 7 : 8 };
+			output: '34732288991112120127365132',
+		},
+		{
+			name: 'overloaded-dispatch',
+			source: `choose = (n: Int32): Int32 { n * 2 } | (b: Bool): Int32 { b ? 7 : 8 };
 pair = (n: Int32): { Int32, Bool } { next n; next true };
 branch = (b: Bool): Int32 | Bool { b ? 5 : false };
 main {
@@ -2734,11 +2765,13 @@ main {
 	branch(false) >> Int32 { $ + 1 } | Bool { $ ? 7 : 8 } >> out;
 	3 >> :3 { 6 } | Int32 { $ } >> out
 }`,
-					output: '68676863',
-				},
-				{
-					name: 'heap-values',
-					source: `type Item = [text: String, values: Buffer<Int32>];
+			output: '68676863',
+		},
+	]);
+	batch('heap and output', [
+		{
+			name: 'heap-values',
+			source: `type Item = [text: String, values: Buffer<Int32>];
 make = (n: Int32): own String { 'value\${n}' };
 identity = <T>(value: T): T { value };
 field = (item: Item): String { item.text };
@@ -2754,11 +2787,11 @@ main {
 	('a\\00b' == 'a\\00b') >> out;
 	'é\\00z' >> out
 }`,
-					output: '07value1266trueé\0z',
-				},
-				{
-					name: 'heap-lifetimes',
-					source: `type Item = [n: Int32];
+			output: '07value1266trueé\0z',
+		},
+		{
+			name: 'heap-lifetimes',
+			source: `type Item = [n: Int32];
 extend String (item: Item): own String { 'item:\${item.n}' };
 make = (n: Int32): own String { 'value\${n}' };
 pick = (a: String, b: String, k: Int32): String { k > 0 ? a : b };
@@ -2781,11 +2814,23 @@ main {
 	length([mark(1), mark(2)]) >> out; length(void) >> out; [mark(3), mark(4)].1 >> out;
 	loop >> (i: Int32) { i >= 20000 ? break; step(i) > 100 ? break }; 'done' >> out
 }`,
-					output: 'leftright28value1error204:record4:recorditem:43 0.125 🙂122044done',
-				},
-				{
-					name: 'vectors',
-					source: `identity = <T>(x: T): T { x };
+			output: 'leftright28value1error204:record4:recorditem:43 0.125 🙂122044done',
+		},
+		{
+			name: 'forwarded-error',
+			source: `main {
+	randomBytes(-1) >> Buffer<Uint8> { 1 } | Error { $ } >> Int32 { $ >> out } | Error { 3 >> out };
+	randomBytes(0) >> Buffer<Uint8> { 1 } | Error { $ } >> Int32 { $ >> out } | Error { 3 >> out }
+}`,
+			output: '31',
+		},
+		{ name: 'empty', source: 'main {}', output: '' },
+		{ name: 'limits', source: 'main { -2147483648 >> out; 0 >> out; 2147483647 >> out }', output: '-214748364802147483647' },
+	]);
+	batch('vector replacement', [
+		{
+			name: 'vectors',
+			source: `identity = <T>(x: T): T { x };
 divide = <T>(a: T, b: T): T { a / b };
 choose = (n: Int32): Vector<Float32> | own String { n > 0 ? Vector<Float32>(n) : '\${n}text' };
 main {
@@ -2809,70 +2854,24 @@ main {
 	choose(2) >> Vector<Float32> { simd.sum($) >> out } | String { $ >> out };
 	choose(0) >> Vector<Float32> { simd.sum($) >> out } | String { $ >> out }
 }`,
-					output: [...lanes, sum(lanes.map(x => x + 1)), sum(lanes.map(x => x - 1)),
-						sum(lanes.map(x => x * 0.5)), sum(lanes.map(x => x / 0.5)), sum(lanes.map(x => x / 0.5)),
-						4 * round(4294967295), 8, 8, sum(lanes), sum([round(1e20), 1, round(-1e20), 1]), '8', '0text'].join(''),
-				},
-				{
-					name: 'forwarded-error',
-					source: `main {
-	randomBytes(-1) >> Buffer<Uint8> { 1 } | Error { $ } >> Int32 { $ >> out } | Error { 3 >> out };
-	randomBytes(0) >> Buffer<Uint8> { 1 } | Error { $ } >> Int32 { $ >> out } | Error { 3 >> out }
-}`,
-					output: '31',
-				},
-				{ name: 'empty', source: 'main {}', output: '' },
-				{ name: 'limits', source: 'main { -2147483648 >> out; 0 >> out; 2147483647 >> out }', output: '-214748364802147483647' },
-			];
-			const paths = fixtures.map(fixture => {
-				const path = join(directory, `${fixture.name}.gb`);
-				writeFileSync(path, fixture.source);
-				return path;
-			});
-			const batchSize = Math.ceil(paths.length / 4);
-			const builds = [];
-			for (let i = 0; i < paths.length; i += batchSize) {
-				const batch = paths.slice(i, i + batchSize);
-				builds.push(execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, ...batch]));
-			}
-			for (const result of await Promise.allSettled(builds))
-				if (result.status === 'rejected') a.assert(false, String(result.reason));
-
-			for (const fixture of fixtures) {
-				const native = await execute(join(directory, fixture.name));
-				a.equal(native.stdout, fixture.output);
-				const wasm = Program().compile(fixture.source);
-				a.assert(wasm.bytes);
-				let expected = '';
-				runWasm(wasm.bytes, chunk => { expected += chunk; });
-				a.equal(native.stdout, expected);
-			}
-			const heapPath = join(directory, 'heap-values.gb');
-			const nativeArgs = [executable, 'build', '--native', '--outdir', directory, heapPath];
-			await Promise.all([execute(process.execPath, nativeArgs), execute(process.execPath, nativeArgs)]);
-			a.equal((await execute(join(directory, 'heap-values'))).stdout, '07value1266trueé\0z');
-			const vectorPath = join(directory, 'vectors.gb');
-			const vectorArgs = [executable, 'build', '--native', '--outdir', directory, vectorPath];
-			const vectorSource = readFileSync(vectorPath, 'utf8');
-			const vectorOutput = join(directory, 'vectors');
-			const previous = readFileSync(vectorOutput);
-			writeFileSync(vectorPath, 'main { Vector<Int32>(1) }');
-			const rejected = spawnSync(process.execPath, vectorArgs, { encoding: 'utf8' });
-			a.equal(rejected.status, 1);
-			a.ok(rejected.stderr.includes('does not satisfy Vector element constraint'));
-			a.ok(readFileSync(vectorOutput).equals(previous));
-			writeFileSync(vectorPath, vectorSource);
-			await Promise.all([execute(process.execPath, vectorArgs), execute(process.execPath, vectorArgs)]);
-			a.ok(readFileSync(vectorOutput).equals(previous));
-			const path = join(directory, 'answer.gb');
-			const wasm = await execute(process.execPath, [executable, 'build', '--outdir', directory, path]);
-			a.equal(wasm.stdout.trim(), join(directory, 'answer.wasm'));
-			const run = await execute(process.execPath, [executable, 'run', join(directory, 'answer.wasm')]);
-			a.equal(run.stdout, '42');
-			a.ok(!readdirSync(directory).some(name => name.startsWith('.gbc-native-')));
-		} finally {
-			rmSync(directory, { recursive: true, force: true });
-		}
+			output: [...lanes, sum(lanes.map(x => x + 1)), sum(lanes.map(x => x - 1)),
+				sum(lanes.map(x => x * 0.5)), sum(lanes.map(x => x / 0.5)), sum(lanes.map(x => x / 0.5)),
+				4 * round(4294967295), 8, 8, sum(lanes), sum([round(1e20), 1, round(-1e20), 1]), '8', '0text'].join(''),
+		},
+	], async (a, directory) => {
+		const vectorPath = join(directory, 'vectors.gb');
+		const vectorArgs = [executable, 'build', '--native', '--outdir', directory, vectorPath];
+		const vectorSource = readFileSync(vectorPath, 'utf8');
+		const vectorOutput = join(directory, 'vectors');
+		const previous = readFileSync(vectorOutput);
+		writeFileSync(vectorPath, 'main { Vector<Int32>(1) }');
+		const rejected = spawnSync(process.execPath, vectorArgs, { encoding: 'utf8' });
+		a.equal(rejected.status, 1);
+		a.ok(rejected.stderr.includes('does not satisfy Vector element constraint'));
+		a.ok(readFileSync(vectorOutput).equals(previous));
+		writeFileSync(vectorPath, vectorSource);
+		await Promise.all([execute(process.execPath, vectorArgs), execute(process.execPath, vectorArgs)]);
+		a.ok(readFileSync(vectorOutput).equals(previous));
 	});
 }
 
