@@ -3441,11 +3441,17 @@ export function checker({
 			: undefined;
 	}
 
-	function inferPipeStage(stage: Node, input: Node) {
+	function pipeStageInputType(input: Node, stageIndex: number) {
+		return stageIndex > 1 && input.kind === 'fn'
+			? stageEmitType(input, undefined)
+			: resolver(input);
+	}
+
+	function inferPipeStage(stage: Node, input: Node, stageIndex = 1) {
 		checkStageReachable(stage, input);
 		const fnSym = pipeStageFn(stage);
 		if (!fnSym) return;
-		const inputType = resolver(input);
+		const inputType = pipeStageInputType(input, stageIndex);
 		const params = pipeStageParams(stage, fnSym);
 		if (
 			stage.kind === 'fn' &&
@@ -3483,12 +3489,12 @@ export function checker({
 					if (n.kind === '|') {
 						collect(n.children[0]);
 						collect(n.children[1]);
-					} else inferPipeStage(n, input);
+					} else inferPipeStage(n, input, i);
 				};
 				collect(stage);
 			} else if (stage.kind === 'fn' && input.kind === '$' && !stage.parameters?.length && resolver(input) === BT.Unknown)
 				nestedStageInputs.set(stage, input);
-			else inferPipeStage(stage, input);
+			else inferPipeStage(stage, input, i);
 		}
 	}
 

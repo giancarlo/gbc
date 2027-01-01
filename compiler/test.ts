@@ -9635,6 +9635,22 @@ main {
 			checkBorrowedCall(a, source('b >> { next get($, 0) }', 'b', true), ['7', 'changed!1']);
 			checkBorrowedCall(a, source('other >> { next get(b, 0) }', 'other'), ['original1', 'changed!1']);
 		});
+		p('Chained inline stages preserve String arguments to generic calls.', a => {
+			const source = (first: string, owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+show = <T>(s: T, n: Int32) { s >> out; n >> out };
+main {
+	buf = Buffer<String>(1); set(buf, 0, 'original\${1}');
+	other = Buffer<String>(1); set(other, 0, 'old');
+	show(${first}, replace(${owner}))
+}`;
+			const single = 'buf >> { next get($, 0) }';
+			const chained = `${single} >> { next $ }`;
+			for (const first of ['get(buf, 0)', single, chained])
+				checkBorrowedCall(a, source(first, 'other'), ['original1', '1']);
+			const result = Program().compile(source(chained, 'buf'));
+			a.equal(result.bytes, undefined);
+			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "buf" overlaps argument 1 of the outer call']);
+		});
 		p('Inline stages mutate only during evaluation of their containing expression.', a => {
 			const source = (definition: string, expression: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
 ${definition};
