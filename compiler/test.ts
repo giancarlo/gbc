@@ -6080,6 +6080,26 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		}
 	});
 
+	s.test('buffer slots consume inline pipe indices once', (a: TestApi) => {
+		const unset = (body: string) =>
+			`main { b=Buffer<NativeHandle>(1); unset(b,(0 >> { ${body} })) }`;
+		checkBorrowedCall(a, unset('next $'), []);
+		checkBorrowedCall(a, unset('$'), []);
+		checkBorrowedCall(a, unset('7 >> out; next $'), ['7']);
+		checkBorrowedCall(a, 'main { b=Buffer<Int32>(2); set(b,1,42); get(b,(1 >> { $ })) >> out }', ['42']);
+	});
+
+	s.test('unset checks the emitted index against the buffer length', (a: TestApi) => {
+		const { bytes, errors } = Program().compile(`
+			clear = (i:Int32) { b=Buffer<NativeHandle>(1); unset(b,(0 >> { next i })) };
+			main { clear(1) }
+		`);
+		a.equalValues(errors, []);
+		a.assert(bytes);
+		a.ok(WebAssembly.validate(bytes));
+		a.throws(() => runWasm(bytes), { message: 'unreachable' });
+	});
+
 	s.test('unset resource slots do not produce handles', (a: TestApi) => {
 		const program = Program();
 		for (const [element, read] of [
