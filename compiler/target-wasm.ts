@@ -5513,7 +5513,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const selectedDrops = isCopyType(inferType(node, fn)) ? cleanup : drops;
 		const project = (index: number): Type => {
 			const step = path[index];
-			if (!step) return compileComparisonValue(target, fn, selectedDrops);
+			if (!step) return compileValueExpr(target, fn, selectedDrops);
 			let result: Type = BaseTypes.Unknown;
 			const evaluate = (item: Node) => {
 				const value = itemValue(item);

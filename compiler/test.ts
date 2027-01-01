@@ -2025,6 +2025,17 @@ main {
 		}
 	});
 
+	s.test('labeled projections retain implicit and explicit inline pipe results', (a: TestApi) => {
+		const mark = 'mark = (i: Int32): Int32 { i >> out; next i };';
+		for (const emission of ['mark(1)', 'next mark(1)']) {
+			const selected = `a = (0 >> { ${emission} })`;
+			checkBorrowedCall(a, `${mark} main { [${selected}, b = mark(2)].a >> out; 9 >> out }`,
+				['1', '2', '1', '9']);
+			checkBorrowedCall(a, `${mark} main { [b = mark(2), ${selected}].a >> out; 9 >> out }`,
+				['2', '1', '1', '9']);
+		}
+	});
+
 	s.test('labeled projections evaluate siblings in order while tuples select lazily', (a: TestApi) => {
 		checkBorrowedCall(a, `mark = (i: Int32): Int32 { i >> out; next i };
 main {
