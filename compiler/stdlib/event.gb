@@ -1,6 +1,8 @@
 (monotonicMilliseconds) = @.time;
 (poll, PollRead, PollWrite) = @.index;
 
+external updateInterestHost: (entries: var Buffer<PollEntry>, i: Int32, mask: Int32): Int32;
+
 export Timeout = -1;
 export Cancelled = -2;
 
@@ -79,12 +81,14 @@ insert = (q: var Loop, h: own PollHandle, mask: Int32, deadline: Float64, size: 
 	next assign(q,i,deadline)
 };
 
-valid = (d: Float64): Bool { d >= 0.0 && d <= 9007199254740991.0 };
+valid = (mask: Int32, d: Float64): Bool {
+	mask > 0 && (mask & (PollRead | PollWrite)) == mask && d >= 0.0 && d <= 9007199254740991.0
+};
 full = (q: Loop): Bool { get(q.ids,capacity(q.entries)) == 9223372036854775807 };
 
 export submit = (q: var Loop, h: own PollHandle, mask: Int32, deadline: Float64, size: Int32): own Int64 | Closed | InvalidRange | Busy {
 	get(q.state,Stopped) != 0 ? Closed()
-		: size < 0 || !valid(deadline) || mask <= 0 || (mask & (PollRead | PollWrite)) != mask ? InvalidRange()
+		: size < 0 || !valid(mask,deadline) ? InvalidRange()
 		: size > 2147483647 - bytes(q) ? InvalidRange()
 		: size > q.limit - bytes(q) || count(q) == capacity(q.entries) || full(q) ? Busy()
 		: insert(q,h,mask,deadline,size)
@@ -121,9 +125,10 @@ renew = (q: var Loop, deadline: Float64): Int64 {
 	assign(q,slot(q),deadline) >> Int64 { ack(q); next $ }
 };
 
-export rearm = (q: var Loop, deadline: Float64): own Int64 | InvalidRange | Busy | Closed {
-	get(q.state,Stopped) != 0 ? Closed() : flags(q) <= 0 || !valid(deadline) ? InvalidRange()
-		: full(q) ? Busy() : renew(q,deadline)
+export rearm = (q: var Loop, mask: Int32, deadline: Float64): own Int64 | InvalidRange | Busy | Closed {
+	get(q.state,Stopped) != 0 ? Closed() : flags(q) <= 0 || !valid(mask,deadline) ? InvalidRange()
+		: full(q) ? Busy()
+		: updateInterestHost(q.entries,slot(q),mask) == 0 ? renew(q,deadline) : InvalidRange()
 };
 
 cancelled = (q: Loop, i: Int32): Bool { get(q.state,Stopped) != 0 || get(q.ids,i) < Int64(0) };

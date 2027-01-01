@@ -11,7 +11,7 @@ step = (q: var @event.Loop, ms: Int32): Int64 {
 		| Closed { Int64(-6) } | OutOfMemory { Int64(-7) }
 };
 again = (q: var @event.Loop): Int64 {
-	@event.rearm(q,0.0) >> Int64 { $ } | Error { Int64(-1) }
+	@event.rearm(q,PollRead,0.0) >> Int64 { $ } | Error { Int64(-1) }
 };
 empty = (q: @event.Loop) {
 	expect(@event.count(q) == 0 && @event.bytes(q) == 0 && @event.slot(q) == -1)
@@ -59,12 +59,34 @@ fair = (q: var @event.Loop, cancel: Bool) {
 	@event.release(q);
 	empty(q)
 };
+invalid = (q: var @event.Loop, mask: Int32, deadline: Float64): Bool {
+	@event.rearm(q,mask,deadline) >> InvalidRange { true } | Int64 { false } | Busy { false } | Closed { false }
+};
+retry = (q: var @event.Loop) {
+	expect(invalid(q,PollRead,0.0));
+	id = add(q,'ready',1,1001.0,PollRead);
+	expect(step(q,0) == id);
+	expect(invalid(q,0,0.0) && invalid(q,-1,0.0) && invalid(q,PollRead | PollError,0.0));
+	expect(invalid(q,PollWrite,-1.0));
+	expect(step(q,0) == Int64(-1) && @event.slot(q) == 0 && @event.flags(q) == (PollRead | PollHangup));
+	expect(get(q.entries,0).events == PollRead);
+	renewed = again(q);
+	expect(renewed == id + Int64(1) && @event.count(q) == 1 && @event.bytes(q) == 1);
+	expect(add(q,'ready',0,0.0,PollRead) == Int64(-1));
+	expect(step(q,2) == Int64(-4));
+	expect(step(q,0) == renewed);
+	@event.shutdown(q);
+	expect(@event.rearm(q,PollWrite,0.0) >> Closed { true } | Int64 { false } | InvalidRange { false } | Busy { false });
+	@event.release(q);
+	empty(q)
+};
 timers = (q: var @event.Loop) {
 	id = add(q,'ready',1,0.0,PollRead);
 	expect(step(q,0) == id);
-	nextId = @event.rearm(q,1000.0) >> Int64 { $ } | Error { Int64(-1) };
+	nextId = @event.rearm(q,PollWrite,1000.0) >> Int64 { $ } | Error { Int64(-1) };
 	expect(nextId > id);
 	expect(step(q,99) == nextId && @event.flags(q) == @event.Timeout);
+	expect(invalid(q,PollRead,0.0));
 	@event.release(q);
 	empty(q)
 };
@@ -153,6 +175,7 @@ main {
 	@event.create(2,0) >> (q: own @event.Loop) { closed(q,false); done } | Error { 'create' >> out };
 	@event.create(2,0) >> (q: own @event.Loop) { fair(q,true); done } | Error { 'create' >> out };
 	@event.create(2,0) >> (q: own @event.Loop) { fair(q,false); done } | Error { 'create' >> out };
+	@event.create(1,1) >> (q: own @event.Loop) { retry(q); done } | Error { 'create' >> out };
 	@event.create(1,1) >> (q: own @event.Loop) { timers(q); done } | Error { 'create' >> out };
 	@event.create(3,10) >> (q: own @event.Loop) { rotate(q); done } | Error { 'create' >> out };
 	@event.create(3,10) >> (q: own @event.Loop) { run(q); done } | Error { 'create' >> out }

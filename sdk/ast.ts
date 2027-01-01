@@ -192,6 +192,7 @@ export const resourceResults = Object.freeze({
 	readIntoHost: 'scalar',
 	writeFromHost: 'scalar',
 	pollHost: 'scalar',
+	updateInterestHost: 'scalar',
 } as const satisfies Record<string, 'scalar' | 'union'>);
 
 export function isResourceHost(name: string | undefined): name is keyof typeof resourceResults {

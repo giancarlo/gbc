@@ -26,7 +26,7 @@ receive = (peer: NativeHandle): Bool {
 };
 
 again = (q: var @event.Loop) {
-	@event.rearm(q,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
+	@event.rearm(q,PollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
 };
 
 admit = (q: var @event.Loop, peer: own NativeHandle) {

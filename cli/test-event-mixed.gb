@@ -17,6 +17,28 @@ consume = (h: PollHandle, id: Int64, server: Int64, client: Int64, input: Int64)
 			| IoError { 'io' >> out } | InvalidRange { 'range' >> out }
 	}
 };
+renew = (q: var @event.Loop, mask: Int32): Int64 {
+	@event.rearm(q,mask,0.0) >> Int64 { $ } | Error { Int64(-1) }
+};
+ready = (q: var @event.Loop): Int64 {
+	@event.step(q,0) >> Int64 { $ } | Error { Int64(-1) }
+};
+duplex = (q: var @event.Loop, input: Int64) {
+	i = @event.slot(q);
+	w = renew(q,PollWrite);
+	expect(w > input && !@event.cancel(q,input));
+	expect(@event.slot(q) == -1 && @event.flags(q) == 0);
+	expect(ready(q) == w && @event.slot(q) == i && @event.flags(q) == PollWrite);
+	r = renew(q,PollRead);
+	expect(r > w && !@event.cancel(q,w));
+	expect(ready(q) == Int64(0));
+	get(q.entries,i).handle >> NativeHandle {
+		expect(writeFrom($,Buffer<Uint8>(1),0,1) >> Int32 { $ == 1 } | Error { false }); done
+	} | Listener { 'listener' >> out } | Pending { 'pending' >> out };
+	expect(ready(q) == r && @event.slot(q) == i && @event.flags(q) == PollRead);
+	both = renew(q,PollRead | PollWrite);
+	expect(both > r && ready(q) == both && @event.flags(q) == (PollRead | PollWrite))
+};
 run = (q: var @event.Loop, l: own Listener, p: Int32) {
 	server = submit(q,l,PollRead);
 	client = @tcp.connect('127.0.0.1',p) >> (h: own Pending) { submit(q,h,PollWrite) } | Error { Int64(-1) };
@@ -25,6 +47,7 @@ run = (q: var @event.Loop, l: own Listener, p: Int32) {
 		i >= 3 ? break;
 		@event.step(q,2000) >> Int64 {
 			consume(get(q.entries,@event.slot(q)).handle,$,server,client,input);
+			$ == input ? duplex(q,input);
 			@event.release(q); done
 		} | Error { 'step' >> out }
 	};

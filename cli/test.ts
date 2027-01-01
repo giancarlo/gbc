@@ -1105,6 +1105,8 @@ export ok = (n: Int32): Int32 { n };`);
 		const source = `
 			main {
 				@event.create(1,0) >> (q: own @event.Loop) {
+					@event.rearm(q,PollWrite,0.0) >> InvalidRange { done } | Int64 { 'bad' >> out }
+						| Busy { 'bad' >> out } | Closed { 'bad' >> out };
 					@event.step(q,0) >> Int64 { $ >> out } | Unsupported { 'unsupported' >> out }
 						| Busy { 'bad' >> out } | InvalidRange { 'bad' >> out } | IoError { 'bad' >> out }
 						| Closed { 'bad' >> out } | Interrupted { 'bad' >> out } | OutOfMemory { 'bad' >> out }

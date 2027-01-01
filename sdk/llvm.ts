@@ -1714,12 +1714,34 @@ ${members.join('\n')}
 			return endpoint(handle, [], reader => endpoint(handle, [reader], writer => createPair(reader, writer)));
 		}
 
-		function emitPoll(node: Node, handle: Value, timeout: Value | undefined): Value {
+		function pollLayout(node: Node, handle: Value): string {
 			const elem = handle.heap?.elem;
-			if (handle.heap?.family !== 'buffer' || !elem || !timeout) return unsupported(node);
+			if (handle.heap?.family !== 'buffer' || !elem) return unsupported(node);
 			const { fields, layout } = recordLayout(elem, node);
 			if (layout !== pollEntryLayout || fields.map(([key]) => key).join() !== 'handle,events,ready' ||
 				!fields[0]?.[1].variants?.every(v => recordFields(v.heap).__handle)) return unsupported(node);
+			return layout;
+		}
+
+		function updateInterest(node: Node, entries: Value, args: readonly Value[]): Value {
+			const layout = pollLayout(node, entries);
+			const [, offset, events] = args;
+			if (!offset || !events) return unsupported(node);
+			const index = scalarArgument(offset, 'i32', node);
+			checkBufferIndex(entries, index, length(entries), 'get');
+			const slot = register(`getelementptr ptr, ptr ${payload(entries.operand)}, i32 ${index}`);
+			const row = register(`load ptr, ptr ${slot}`);
+			trapIf(register(`icmp eq ptr ${row}, null`));
+			const data = payload(row);
+			const field = (i: number) => register(`getelementptr ${layout}, ptr ${data}, i32 0, i32 ${i}`);
+			instruction(`store i32 ${scalarArgument(events, 'i32', node)}, ptr ${field(1)}`);
+			instruction(`store i32 0, ptr ${field(2)}`);
+			return { type: 'i32', operand: '0' };
+		}
+
+		function emitPoll(node: Node, handle: Value, timeout: Value | undefined): Value {
+			pollLayout(node, handle);
+			if (!timeout) return unsupported(node);
 			runtime.add('declare ptr @malloc(i64)');
 			runtime.add('declare ptr @__errno_location()');
 			runtime.add(nativePoll);
@@ -1737,6 +1759,7 @@ ${members.join('\n')}
 			if (!enabled) return { type: 'i32', operand: '-1' };
 			if (!handle) return unsupported(node);
 			runtime.add(referenceRuntime);
+			if (name === 'updateInterestHost') return updateInterest(node, handle, args);
 			if (name === 'pollHost') return emitPoll(node, handle, args[1]);
 			if (name === 'closeHost') {
 				runtime.add(nativeHandle);
