@@ -10333,6 +10333,35 @@ export f = (b: var Buffer<String>, other: var Buffer<String>) {
 		a.equalValues(shared.errors.map(e => e.message), ['a `var` parameter requires a mutable binding']);
 	});
 
+	s.test('inline input and captured source share a borrow root', a => {
+		const source = (read: string, write: string, record: boolean, copy = false) => {
+			const type = copy ? 'Int32' : 'String';
+			const value = `get(${read},0)`;
+			const mutation = `replace(${write})`;
+			const body = record ? `pair([s = ${value}, n = ${mutation}])` : `show(${value},${mutation})`;
+			return `replace = (b: var Buffer<${type}>): Int32 { set(b,0,${copy ? '9' : "'new'"}); next 1 };
+show = (s: ${type}, n: Int32) { t = 'changed!\${n}'; s >> out; t >> out };
+export pair = (r: [s: ${type}, n: Int32]) { show(r.s,r.n) };
+f = (b: var Buffer<${type}>, c: var Buffer<${type}>) { b >> { ${body}; done } };
+main {
+	b = Buffer<${type}>(1); set(b,0,${copy ? '7' : "'original${1}'"});
+	c = Buffer<${type}>(1); set(c,0,${copy ? '8' : "'other'"});
+	f(b,c)
+}`;
+		};
+		for (const record of [false, true]) {
+			const earlier = record ? 'record field 1' : 'argument 1 of the outer call';
+			for (const [read, write] of [['$', 'b'], ['b', '$']] as const) {
+				const result = Program().compile(source(read, write, record));
+				a.equal(result.bytes, undefined);
+				a.equalValues(result.errors.map(e => e.message), [`mutable borrow of "${write}" overlaps ${earlier}`]);
+				checkBorrowedCall(a, source(read, write, record, true), ['7', 'changed!1']);
+			}
+			checkBorrowedCall(a, source('$', 'c', record), ['original1', 'changed!1']);
+			checkBorrowedCall(a, source('c', '$', record), ['other', 'changed!1']);
+		}
+	});
+
 	s.test('generic inline input overlap depends on the concrete element type', a => {
 		const source = (type: string, old: string, value: string) => `replace = <T>(b: var Buffer<T>, v: T): Int32 { set(b,0,v); next 1 };
 show = <T>(s: T, n: Int32) { n >> out; next s };

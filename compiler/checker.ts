@@ -56,6 +56,7 @@ export function checker({
 	root: Node;
 	errors: CompilerError[];
 }) {
+	const stageSources = new WeakMap<Symbol, Symbol>();
 	const stageInputs = new WeakMap<Node, SymbolMap['variable']>();
 	const semantic = createSemanticContext(false, undefined, stageInputs);
 	const {
@@ -1122,7 +1123,8 @@ export function checker({
 				return !isCopyArgument(value, resolve) && borrowsFrom(value, symbol, resolve, origins);
 			});
 		return (arg.kind === '$' || arg.kind === 'ident' || arg.kind === '.' || arg.kind === '?' || isCallSite(arg)) &&
-			origins(arg).includes(symbol);
+			origins(arg).some(origin => origin === symbol || (origin.kind === 'variable' &&
+				(stageSources.get(origin) === symbol || stageSources.get(symbol) === origin)));
 	}
 
 	function checkArgumentOverlap(args: readonly (Node | undefined)[], symbol: Symbol, mutableIndex: number, resolve: typeof resolver) {
@@ -3004,7 +3006,7 @@ export function checker({
 			const stage = children[i];
 			const input = children[i - 1];
 			if (!stage || !input) continue;
-			checkStageInput(stage, pipeOutputOwnership(input), () => {
+			checkStageInput(stage, pipeOutputOwnership(input), i === 1 ? fieldRoot(source) : undefined, () => {
 				type ??= pipeSourceType(source, resolver(source));
 				while (next < i) {
 					const prior = children[next++];
@@ -3015,10 +3017,10 @@ export function checker({
 		}
 	}
 
-	function checkStageInput(stage: Node, mode: OwnershipMode | undefined, input: () => Type): void {
+	function checkStageInput(stage: Node, mode: OwnershipMode | undefined, source: Node | undefined, input: () => Type): void {
 		if (stage.kind === '|') {
-			checkStageInput(stage.children[0], mode, input);
-			checkStageInput(stage.children[1], mode, input);
+			checkStageInput(stage.children[0], mode, source, input);
+			checkStageInput(stage.children[1], mode, source, input);
 			return;
 		}
 		const fn = pipeStageFn(stage);
@@ -3030,8 +3032,11 @@ export function checker({
 				if (match) checkStageParameter(stage, mode, match);
 			}
 		} else if (fn) checkStageParameter(stage, mode, fn);
-		if (stage.kind === 'fn')
+		if (stage.kind === 'fn') {
 			for (const statement of stage.statements ?? []) checkStageBodyOwnership(statement, stage, mode === 'borrow');
+			const root = stageInputs.get(stage);
+			if (root && source?.kind === 'ident') stageSources.set(root, source.symbol);
+		}
 	}
 
 	function checkStageParameter(stage: Node, mode: OwnershipMode | undefined, fn: SymbolMap['function']) {
