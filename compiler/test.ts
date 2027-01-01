@@ -1718,6 +1718,18 @@ main {
 		}
 	});
 
+	s.test('named locals project wider nested fields before reading later fields', (a: TestApi) => {
+		const types = 'type Inner=[x:Int32,y:Int32]; type Outer=[i:Inner,z:Int32];';
+		const value = '[i=[x=42,y=7,w=4],z=3]';
+		const read = 'p.i.x >> out; p.i.y >> out; p.z >> out';
+		for (const debug of [false, true]) {
+			const literal = `${types} main { p:Outer=${value}; ${read} }`;
+			const alias = `${types} main { r=${value}; p:Outer=r; ${read}; r.i.w >> out; r.z >> out }`;
+			a.equalValues(runBorrowedCall(a, literal, { debug }), ['42', '7', '3']);
+			a.equalValues(runBorrowedCall(a, alias, { debug }), ['42', '7', '3', '4', '3']);
+		}
+	});
+
 	s.test('module records project wider nested fields before reading later fields', (a: TestApi) => {
 		for (const debug of [false, true]) for (const binding of ['p:Outer=[i=[x=1,z=2],y=42]', 'r=[i=[x=1,z=2],y=42]; p:Outer=r']) {
 			const src = `type Inner=[x:Int32]; type Outer=[i:Inner,y:Int32]; ${binding}; main { p.i.x >> out; p.y >> out }`;

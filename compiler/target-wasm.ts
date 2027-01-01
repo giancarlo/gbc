@@ -5654,14 +5654,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Fn;
 	}
 
-	function reorderedArgument(actual: Type, target: Type | undefined): boolean {
+	function reorderedArgument(actual: Type, target: Type | undefined, layout?: 'local' | 'inline'): boolean {
 		if (actual === target || target?.kind !== 'type' || target.family !== 'data' ||
 			actual.kind !== 'type' || actual.family !== 'data' || (namedData(actual) && namedData(target))) return false;
 		const keys = dataMemberKeys(actual.members);
-		return dataMemberKeys(target.members).some((key, i) => {
+		const expected = dataMemberKeys(target.members);
+		if (layout === 'local' && hasHandle(actual)) layout = undefined;
+		if (layout === 'inline' && keys.length > expected.length) return true;
+		return expected.some((key, i) => {
 			if (keys[i] !== key) return true;
 			const field = actual.members[key]?.type;
-			return !!field && reorderedArgument(field, target.members[key]?.type);
+			return !!field && reorderedArgument(field, target.members[key]?.type, layout && 'inline');
 		});
 	}
 
@@ -5704,11 +5707,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileRecordInitializer(node: Node, record: RecordType, fn: FuncBuilder, conditionalArm = false): Type {
 		const conditional = compileConditionalRecord(node, record, fn);
 		if (conditional) return conditional;
-		const actual = node.kind === 'data' && reorderedArgument(inferType(node, fn), record)
+		const layout = conditionalArm ? undefined : 'local';
+		const actual = node.kind === 'data' && reorderedArgument(inferType(node, fn), record, layout)
 			? compileData(node, fn, undefined, record, true)
 			: compileExpr(node, fn);
 		if (actual.kind === 'type' && actual.family === 'data' &&
-			!hasHandle(actual) && (conditionalArm ? actual !== record : reorderedArgument(actual, record))) {
+			!hasHandle(actual) && (conditionalArm ? actual !== record : reorderedArgument(actual, record, layout))) {
 			projectRecordArgument(node, actual, record, fn, ownableExpr(node, fn), undefined, undefined, fn.bindingSym);
 			return record;
 		}
