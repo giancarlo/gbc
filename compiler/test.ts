@@ -1502,21 +1502,24 @@ main {
 	});
 
 	s.test('implicit record returns preserve labels like explicit construction', (a: TestApi) => {
-		for (const debug of [false, true]) for (const body of [
-			'r=[y=7,x=42]; next r',
-			'r=[x=42,y=7]; next r',
-			'r=[y=7,x=42]; next Point(r)',
-			'r=[x=42,y=7]; next Point(r)',
-			'[y=7,x=42]',
-			'[x=42,y=7]',
+		for (const debug of [false, true]) for (const [resultType, body] of [
+			['Point', 'r=[y=7,x=42]; next r'],
+			['Point', 'r=[x=42,y=7]; next r'],
+			['Point', 'r=[y=7,x=42]; next Point(r)'],
+			['Point', 'r=[x=42,y=7]; next Point(r)'],
+			['Point', '[y=7,x=42]'],
+			['Point', '[x=42,y=7]'],
+			['[x:Int32,y:Int32]', 'r=[y=7,x=42]; next r'],
+			['[x:Int32,y:Int32]', 'r=[x=42,y=7]; next r'],
 		] as const) {
 			const result = Program({ debug }).compile(`
 				type Point = [x:Int32,y:Int32];
-				make = ():Point { ${body} };
+				make = ():${resultType} { ${body} };
 				main { p=make(); p.x >> out; p.y >> out }
 			`);
 			a.equalValues(result.errors, []);
 			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
 			const output: string[] = [];
 			a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
 			a.equalValues(output, ['42', '7']);

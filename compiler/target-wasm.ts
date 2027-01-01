@@ -7634,6 +7634,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				const a = have.members[key]?.type ?? BaseTypes.Int32;
 				const b = want.members[key]?.type ?? BaseTypes.Int32;
 				if (from === undefined) throw new Error(`Missing record field: ${key}`);
+				if (isVoidType(a) && isVoidType(b)) return;
 				if (a.kind === 'type' && a.family === 'data' && b.kind === 'type' && b.family === 'data')
 					collect(a, b, from, to);
 				else fields.push({ from, to, have: a, want: b });
@@ -8351,7 +8352,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileTailValue(node: Node, rt: Type, fn: FuncBuilder) {
 		const t = hasRuntimeValue(rt)
-			? projectOwnedValue(node, compileValueExpr(node, fn), rt, fn, namedData(rt))
+			? projectOwnedValue(node, compileValueExpr(node, fn), rt, fn, isInlineData(rt))
 			: compileExpr(node, fn);
 		if (hasRuntimeValue(rt) && node.kind === 'call' && node.children[0].kind === 'typeident' && fn.owned)
 			fn.owned = fn.owned.filter(owner => !owner.temp || !owner.borrowedOrigins?.includes(node));
