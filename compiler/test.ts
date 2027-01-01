@@ -4437,6 +4437,21 @@ main {
 		const entry = { ...checked.entry, sourcePaths: new Map([[source, 'main.gb']]) };
 		a.equal(file.ir, compileLlvm({ ...compile.ast, checked: { ...checked, entry } }));
 	});
+	s.test('LLVM direct calls specialize untyped parameters by argument type', (a: TestApi) => {
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			for (const calls of ["show(42); show('hello')", "show('hello'); show(42); show(43)"]) {
+				const result = Program().compile('show=(s) { s >> out }; main { ' + calls + ' }', { target });
+				a.equalValues(result.errors, []);
+				a.assert(result.ir);
+				const integer = /define internal void (@gb\.fn\.\d+)\(i32 /.exec(result.ir)?.[1];
+				const string = /define internal void (@gb\.fn\.\d+)\(ptr /.exec(result.ir)?.[1];
+				a.assert(integer && string && integer !== string);
+				a.ok(result.ir.includes('call void ' + integer + '(i32 42)'));
+				a.ok(result.ir.includes('call void ' + string + '(ptr '));
+				if (calls.includes('43')) a.ok(result.ir.includes('call void ' + integer + '(i32 43)'));
+			}
+		}
+	});
 	s.test('LLVM specialization retries are deterministic after a source-spanned failure', (a: TestApi) => {
 		const definitions = 'twice = <T>(n: T): T { n + n }; wrap = <T>(n: T): T { result = twice(n); twice(result) };';
 		const valid = `${definitions} main { wrap(7) >> out; wrap(0.5) >> out }`;

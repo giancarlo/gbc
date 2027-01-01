@@ -804,7 +804,9 @@ export function prepareCheckedProgram(
 			input?: Type,
 		) {
 			const parameters = target.parameters ?? [];
-			const key = specializationKey(node, input ? [input] : typeArguments.size ? argTypes : [], fnArguments);
+			const keyTypes = input ? [input] : typeArguments.size ? argTypes
+				: argTypes.filter((_, index) => (node.parameters?.[index]?.symbol.type ?? BaseTypes.Unknown) === BaseTypes.Unknown);
+			const key = specializationKey(node, keyTypes, fnArguments);
 			const instanceScope: InstanceScope = instanceScopes.get(key) ?? { requested: new Set<Node>() };
 			instanceScopes.set(key, instanceScope);
 			const id = specializations.instantiate(key, () => {
