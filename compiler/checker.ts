@@ -1667,6 +1667,25 @@ export function checker({
 		checkDispatch(dt?.kind === 'function' ? dt : undefined, node);
 	}
 
+	function checkInitializer(position: Node, declared: Type, actual: Type | undefined) {
+		const value = position.kind === 'def' ? position.value : position;
+		if (
+			value.kind === '?' && value.children[2] &&
+			declared.kind === 'type' && declared.family === 'data' &&
+			!(position.kind === 'def' && root.kind === 'root' && root.children.includes(position))
+		) {
+			for (const arm of [value.children[1], value.children[2]])
+				if (arm.kind !== 'done' && arm.kind !== 'break')
+					checkInitializer(arm, declared, valueType(arm));
+			return;
+		}
+		if (actual && !canAssign(declared, actual) && !literalFits(value, declared))
+			error(
+				`Type "${typeToStr(actual)}" is not assignable to declared type "${typeToStr(declared)}"`,
+				position,
+			);
+	}
+
 	function checkDef(node: NodeMap['def']) {
 		const sym = node.symbol;
 		resolver(node);
@@ -1684,16 +1703,7 @@ export function checker({
 					`Redundant type annotation \`${typeToStr(declared)}\`; the initializer is already \`${typeToStr(vt)}\`.`,
 					node.type,
 				);
-			if (
-				declared &&
-				vt &&
-				!canAssign(declared, vt) &&
-				!literalFits(node.value, declared)
-			)
-				error(
-					`Type "${typeToStr(vt)}" is not assignable to declared type "${typeToStr(declared)}"`,
-					node,
-				);
+			if (declared) checkInitializer(node, declared, vt);
 		}
 		const usedExternally = sym.references?.some(
 			r => r.start < node.start || r.start >= node.end,

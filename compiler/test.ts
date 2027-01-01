@@ -1912,6 +1912,21 @@ main {
 		}
 	});
 
+	s.test('typed local record initializers check both conditional arms', (a: TestApi) => {
+		for (const debug of [false, true]) for (const [arms, expected] of [
+			['[x=8,y=9] : r', ['9', '1']],
+			['r : [x=8,y=9]', ['1', '9']],
+		] as const) {
+			const source = (y: string) => `type Point=[x:Int32,y:Int32];
+test=(flag:Bool){ r=[y=${y},x=42]; p:Point=flag ? ${arms}; p.y >> out };
+main {test(true); test(false)}`;
+			const result = Program({ debug }).compile(source("'bad'"));
+			a.ok(result.errors.some(e => e.message.includes('not assignable to declared type "Point"')));
+			a.equal(result.bytes, undefined);
+			a.equalValues(runBorrowedCall(a, source('1'), { debug }), [...expected]);
+		}
+	});
+
 	s.test('conditional local initializers preserve structural field labels', (a: TestApi) => {
 		for (const debug of [false, true]) for (const [arms, expected] of [
 			['[x=8,y=9] : r', ['8', '9', '42', '1']],
