@@ -1365,6 +1365,8 @@ export function checker({
 			if (!visitStage) return;
 			switch (node.kind) {
 				case '>>':
+				case '&&':
+				case '||':
 				case '+':
 				case '-':
 				case '*':
