@@ -1501,6 +1501,27 @@ main {
 		a.equalValues(output, ['original1', 'changed!1']);
 	});
 
+	s.test('implicit record returns preserve labels like explicit construction', (a: TestApi) => {
+		for (const debug of [false, true]) for (const body of [
+			'r=[y=7,x=42]; next r',
+			'r=[x=42,y=7]; next r',
+			'r=[y=7,x=42]; next Point(r)',
+			'[y=7,x=42]',
+			'[x=42,y=7]',
+		] as const) {
+			const result = Program({ debug }).compile(`
+				type Point = [x:Int32,y:Int32];
+				make = ():Point { ${body} };
+				main { p=make(); p.x >> out; p.y >> out }
+			`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+			a.equalValues(output, ['42', '7']);
+		}
+	});
+
 	s.test('record constructors store by declared label and evaluate in source order', (a: TestApi) => {
 		for (const debug of [false, true]) for (const [body, expected] of [
 			['main { r=[y=0,x=1]; p=Point(r); p.x >> out; p.y >> out }', '10'],

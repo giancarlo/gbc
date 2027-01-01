@@ -5327,7 +5327,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const members: Record<string, GbcSymbol> = {};
 		items.forEach((it, idx) => {
 			const t = inferType(itemValue(it));
-			const key = it.kind === 'propdef' && it.label ? text(it.label) : String(idx);
+			const key = it.kind === 'propdef' && it.symbol.name || String(idx);
 			members[key] = { kind: 'variable', name: key, flags: 0, type: t };
 		});
 		return {
@@ -8348,7 +8348,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	function compileTailValue(node: Node, rt: Type, fn: FuncBuilder) {
-		const t = hasRuntimeValue(rt) ? projectOwnedValue(node, compileValueExpr(node, fn), rt, fn) : compileExpr(node, fn);
+		const t = hasRuntimeValue(rt)
+			? projectOwnedValue(node, compileValueExpr(node, fn), rt, fn, namedData(rt))
+			: compileExpr(node, fn);
 		if (hasRuntimeValue(rt) && node.kind === 'call' && node.children[0].kind === 'typeident' && fn.owned)
 			fn.owned = fn.owned.filter(owner => !owner.temp || !owner.borrowedOrigins?.includes(node));
 		if (!hasRuntimeValue(rt)) {
