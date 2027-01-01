@@ -2757,7 +2757,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (checked) return checked;
 		}
 
-		const compileOperand = intType === BaseTypes.Int32 && !divisor
+		const compileOperand = floatType === BaseTypes.Float64 || (intType === BaseTypes.Int32 && !divisor)
 			? compileValueExpr
 			: compileExpr;
 		const actualLt = compileOperand(lhs, fn);

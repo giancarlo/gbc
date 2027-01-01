@@ -2098,6 +2098,16 @@ main {
 		check('(1 >> { 7 >> out; next $ + 1 }) + (3 >> { 8 >> out; next $ })', '7', '8', '5');
 	});
 
+	s.test('Float64 arithmetic consumes inline pipe values once in operand order', (a: TestApi) => {
+		const check = (expr: string, ...expected: string[]) =>
+			checkBorrowedCall(a, `main { (${expr}) >> out; 9 >> out }`, [...expected, '9']);
+		check('(1.5 >> { $ + 1.0 }) + 3.0', '5.5');
+		check('3.0 - (1.5 >> { $ + 1.0 })', '0.5');
+		check('(1.5 >> { $ + 1.0 }) * 3.0', '7.5');
+		check('(1.5 >> { $ + 1.0 }) / 2.0', '1.25');
+		check('(1.5 >> { 7 >> out; next $ + 1.0 }) + (3.0 >> { 8 >> out; next $ })', '7', '8', '5.5');
+	});
+
 	s.test('Int32 bitwise operators consume inline pipe values once in operand order', (a: TestApi) => {
 		const check = (expr: string, ...expected: string[]) =>
 			checkBorrowedCall(a, `main { (${expr}) >> out; 9 >> out }`, [...expected, '9']);
