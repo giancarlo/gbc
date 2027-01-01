@@ -10282,6 +10282,59 @@ main { b = Buffer<${type}>(1); set(b,0,${value}); wrap(b) }`);
 		}
 	});
 
+	s.test('inline input borrows overlap later mutations of the same stage input', (a: TestApi) => {
+		const prefix = `replace = (b: var Buffer<String>): Int32 { set(b,0,'new'); next 1 };
+export show = (s: String, n: Int32) { s >> out; n >> out };`;
+		for (const [type, input] of [['Buffer<String>', '$'], ['[buf: Buffer<String>]', '$.buf']] as const) {
+			for (const [body, earlier] of [
+				[`show(get(${input},0),replace(${input}))`, 'argument 1 of the outer call'],
+				[`show([s = get(${input},0), n = replace(${input})])`, 'argument 1 of the outer call'],
+				[`([s = get(${input},0), n = replace(${input})].s == 'old') >> out`, 'record field 1'],
+			] as const) {
+				const result = Program().compile(`${prefix}
+export f = (b: var ${type}) { b >> { ${body}; done } }; main { }`);
+				a.equalValues(result.errors.map(e => e.message), [`mutable borrow of "$" overlaps ${earlier}`]);
+				a.equal(result.bytes, undefined);
+			}
+		}
+		const independent = Program().compile(`${prefix}
+export f = (b: var Buffer<String>, other: var Buffer<String>) {
+	b >> { show(get($,0),replace(other)); done };
+	other >> { replace($) >> out; done }
+}; main { }`);
+		a.equalValues(independent.errors, []);
+		a.assert(independent.bytes);
+		const shared = Program().compile('export f = (b: Buffer<Int32>) { b >> { set($,0,1); done } }; main { }');
+		a.equalValues(shared.errors.map(e => e.message), ['a `var` parameter requires a mutable binding']);
+	});
+
+	s.test('generic inline input overlap depends on the concrete element type', a => {
+		const source = (type: string, old: string, value: string) => `replace = <T>(b: var Buffer<T>, v: T): Int32 { set(b,0,v); next 1 };
+show = <T>(s: T, n: Int32) { n >> out; next s };
+f = <T>(b: var Buffer<T>, v: T) { b >> { show(get($,0),replace($,v)) >> out; done } };
+main { b = Buffer<${type}>(1); set(b,0,${old}); f(b,${value}) }`;
+		const result = Program().compile(source('String', "'old'", "'new'"));
+		a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "$" overlaps argument 1 of the outer call']);
+		a.equal(result.bytes, undefined);
+		checkBorrowedCall(a, source('Int32', '7', '9'), ['1', '7']);
+	});
+
+	s.test('Copy arguments and fields snapshot mutable inline inputs before mutation', a => {
+		for (const mode of ['var', 'own'])
+			checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b,0,9); next 1 };
+show = (s: Int32, n: Int32) { s >> out; n >> out };
+pair = (r: [s: Int32, n: Int32]) { show(r.s,r.n) };
+f = (b: ${mode} Buffer<Int32>) {
+	b >> {
+		show(get($,0),replace($)); get($,0) >> out;
+		set($,0,7);
+		pair([s = get($,0), n = replace($)]); get($,0) >> out;
+		done
+	}
+};
+main { b = Buffer<Int32>(1); set(b,0,7); f(b) }`, ['7', '1', '9', '7', '1', '9']);
+	});
+
 	s.test('inline pipe calls check captured buffers independently of the input', (a: TestApi) => {
 		const read = Program().compile('export f = (b: Buffer<Int32>) { 0 >> { length(b) >> out; done } }; main { }');
 		a.equalValues(read.errors, []);

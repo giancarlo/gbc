@@ -56,7 +56,8 @@ export function checker({
 	root: Node;
 	errors: CompilerError[];
 }) {
-	const semantic = createSemanticContext();
+	const stageInputs = new WeakMap<Node, SymbolMap['variable']>();
+	const semantic = createSemanticContext(false, undefined, stageInputs);
 	const {
 		borrowOrigins,
 		setNodeType,
@@ -578,7 +579,7 @@ export function checker({
 		if (checkedSpecializations.has(id)) return;
 		checkedSpecializations.add(id);
 		const bindings = callTypeBindings(fn, args);
-		const concrete = createSemanticContext(true, bindings);
+		const concrete = createSemanticContext(true, bindings, stageInputs);
 		const { resolver: resolve, setNodeType: setConcreteType } = concrete;
 
 		function visit(node: Node, stage = false, dollar?: Type, inline = false) {
@@ -949,6 +950,7 @@ export function checker({
 	): Symbol | undefined {
 		const position = arg;
 		arg = fieldRoot(arg);
+		if (arg?.kind === '$' && stageInputs.has(arg)) return stageInputs.get(arg);
 		if (!arg || arg.kind !== 'ident' || arg.symbol.kind !== 'variable') {
 			if (threaded) return;
 			error('a `var` parameter requires a mutable binding', position ?? node);
@@ -1070,6 +1072,12 @@ export function checker({
 		} else checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve, stage);
 	}
 
+	function isStageMutableRoot(arg: Node | undefined, stage: NodeMap['fn']) {
+		const root = fieldRoot(arg);
+		if (root?.kind === '$') return stageInputs.has(root);
+		return root?.kind === 'ident' && !stage.parameters?.some(p => p.symbol === root.symbol);
+	}
+
 	function checkMutableRoots(
 		fn: SymbolMap['function'],
 		node: NodeMap['call'],
@@ -1083,10 +1091,7 @@ export function checker({
 		for (let i = 0; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const arg = args[i];
-			if (stage) {
-				const root = fieldRoot(arg);
-				if (root?.kind !== 'ident' || stage.parameters?.some(p => p.symbol === root.symbol)) continue;
-			}
+			if (stage && !isStageMutableRoot(arg, stage)) continue;
 			for (const root of mutableArgRoots(arg, node, i < threadArgCount, resolve)) {
 				if (roots.has(root))
 					error(
@@ -1116,7 +1121,7 @@ export function checker({
 				const value = itemValue(item);
 				return !isCopyArgument(value, resolve) && borrowsFrom(value, symbol, resolve, origins);
 			});
-		return (arg.kind === 'ident' || arg.kind === '.' || arg.kind === '?' || isCallSite(arg)) &&
+		return (arg.kind === '$' || arg.kind === 'ident' || arg.kind === '.' || arg.kind === '?' || isCallSite(arg)) &&
 			origins(arg).includes(symbol);
 	}
 
@@ -3053,7 +3058,17 @@ export function checker({
 
 	function checkStageBodyOwnership(node: Node, stage: NodeMap['fn'], borrowed: boolean, threadStage = false): void {
 		if (node.kind === 'fn') return;
-		if (borrowed && node.kind === '$') borrowedInputs.add(node);
+		if (node.kind === '$') {
+			if (borrowed) borrowedInputs.add(node);
+			else {
+				let input = stageInputs.get(stage);
+				if (!input) {
+					input = { kind: 'variable', name: '$', flags: 0, type: resolver(node) };
+					stageInputs.set(stage, input);
+				}
+				stageInputs.set(node, input);
+			}
+		}
 		if (borrowed && node.kind === 'ident' && node.symbol.definition?.kind === 'def' && resolver(node) === BT.Unknown)
 			setNodeType(node, resolver(collapsedValue(node.symbol.definition.value)));
 		for (const child of childNodes(node)) if (child) checkStageBodyOwnership(child, stage, borrowed, isThreadStage(node, child));
@@ -3072,8 +3087,13 @@ export function checker({
 		const target = semantic.resolveFunctionType(callee);
 		if (!target) return;
 		const fn = selectCallFunction(target, actual);
-		if (!fn?.parameters?.some(p => p.ownership === 'var')) return;
+		if (!fn?.parameters) return;
 		const args = bindCallArguments(fn.parameters, argumentNodes(actual));
+		if (!args.errors.length && args.evaluationOrder.length > 1) {
+			orderedValues.set(callee, args);
+			registerRecordFields(node);
+		}
+		if (!fn.parameters.some(p => p.ownership === 'var')) return;
 		if ((stage || target.overloads) && callArgumentTypes(fn, actual).some(isTypeParam)) {
 			if (stage) deferredStageCalls.set(node, stage);
 			if (!target.overloads) checkMutableRoots(fn, node, args.arguments, 0, true, resolver, stage);

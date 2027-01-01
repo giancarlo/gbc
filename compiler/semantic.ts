@@ -1183,7 +1183,11 @@ function someType(t: Type, matches: (type: Type) => boolean, seen = new Set<Type
 	return false;
 }
 
-export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BINDINGS) {
+export function createSemanticContext(
+	readOnly = false,
+	typeArguments = EMPTY_BINDINGS,
+	stageInputs?: WeakMap<Node, SymbolMap['variable']>,
+) {
 	const nodeTypes = new WeakMap<Node, Type>();
 
 	function setNodeType(node: Node, type: Type): void {
@@ -1309,6 +1313,7 @@ export function createSemanticContext(readOnly = false, typeArguments = EMPTY_BI
 			return items.length === 1 && items[0]?.kind !== 'propdef' && !node.nominal
 				? merge(items) : [node];
 		}
+		if (node.kind === '$') return [stageInputs?.get(node) ?? staticBorrowOrigin];
 		if (node.kind === 'ident') return borrowBindingOrigins(node.symbol, resolveCall, seen);
 		if (node.kind === 'call') return borrowCallOrigins(node, resolveCall, seen);
 		if (node.kind === '>>' || node.kind === '->') return borrowThreadOrigins(node, resolveCall, seen);
