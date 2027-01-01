@@ -8931,9 +8931,20 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileRuntimeInits(mainBuilder: FuncBuilder) {
 		for (const init of runtimeInits) {
-			const t = compileExpr(init.value, mainBuilder);
 			const target = init.expectedType;
-			if (target.kind === 'type' && target.family === 'data' && namedData(target) &&
+			const named = target.kind === 'type' && target.family === 'data' && namedData(target);
+			let conditional: Type | undefined;
+			if (named && !hasHandle(target)) {
+				const savedBinding = mainBuilder.bindingSym;
+				mainBuilder.bindingSym = init.sym;
+				try {
+					conditional = compileConditionalRecord(init.value, target, mainBuilder);
+				} finally {
+					mainBuilder.bindingSym = savedBinding;
+				}
+			}
+			const t = conditional ?? compileExpr(init.value, mainBuilder);
+			if (named &&
 				t.kind === 'type' && t.family === 'data' && !namedData(t))
 				projectRecordArgument(init.value, t, target, mainBuilder, ownableExpr(init.value, mainBuilder), undefined, undefined, init.sym);
 			if (

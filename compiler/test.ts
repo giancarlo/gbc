@@ -2042,6 +2042,25 @@ main { spin(0, 0) >> out }`;
 			a.equalValues(runBorrowedCall(a, src, { debug }), ['128500']);
 	});
 
+	s.test('conditional named module initializers select fields by label once', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			for (const flag of [false, true]) {
+				for (const reversed of [false, true]) {
+					const arms = reversed ? 'r : [x=8,y=9]' : '[x=8,y=9] : r';
+					const src = `
+						type Point=[x:Int32,y:Int32];
+						flag=():Bool{77 >> out; next ${flag}};
+						r=[y=1,x=42];
+						p:Point=flag() ? ${arms};
+						main {p.x >> out; p.y >> out}
+					`;
+					const fields = flag === reversed ? ['42', '1'] : ['8', '9'];
+					a.equalValues(runBorrowedCall(a, src, { debug }), ['77', ...fields]);
+				}
+			}
+		}
+	});
+
 	s.test('named local initializers preserve structural field labels', (a: TestApi) => {
 		const point = 'type Point = [x:Int32,y:Int32]; ';
 		for (const debug of [false, true]) {
