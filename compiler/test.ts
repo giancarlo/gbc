@@ -43,6 +43,8 @@ const packagedStdlib = new Uint8Array(
 	await (await fetch(new URL('./stdlib.gbm', import.meta.url))).arrayBuffer(),
 );
 
+const trailingMixedRecord = 'show = (r: [name: Int32, Int32, last: Int32]) { r.1 >> out }; main { show([name = 3, 41, last = 5]) }';
+
 const probeOffset = 65536 - 4 * Uint32Array.BYTES_PER_ELEMENT;
 
 function withAllocationProbe(bytes: Uint8Array): Uint8Array {
@@ -1411,6 +1413,13 @@ main {
 		const runtime = runWasm(result.bytes, text => output.push(text.slice(0, 10)));
 		a.equal(runtime.exitCode, 0);
 		a.equalValues(output, ['original1', 'changed!1']);
+	});
+
+	s.test('a positional field can precede a trailing label', (a: TestApi) => {
+		checkBorrowedCall(a, trailingMixedRecord, ['41']);
+		const invalid = Program().compile(trailingMixedRecord.replace('last =', 'name ='));
+		a.ok(invalid.errors.some(e => e.message.includes('Duplicate label "name"')));
+		a.equal(invalid.bytes, undefined);
 	});
 
 	s.test('numeric access to a mixed record follows source order', (a: TestApi) => {
@@ -3748,7 +3757,7 @@ main { spin(0, 0) >> out }`), ['200000']);
 		const interleaved = 'show = (r: [Int32, name: Int32, Int32]) { r.0 >> out; r.1 >> out; r.name >> out; r.2 >> out }; main { show([3, name = 5, 41]) }';
 		const labeled = 'show = (r: [x: Int32, Infinity: Int32, y: Int32]) { r.1 >> out }; main { show([x = 3, Infinity = 41, y = 5]) }';
 		for (const target of ['llvm', 'llvm-wasm'] as const) {
-			for (const [program, expected] of [[source, [41]], [interleaved, [3, 5, 5, 41]], [labeled, [41]]] as const) {
+			for (const [program, expected] of [[source, [41]], [trailingMixedRecord, [41]], [interleaved, [3, 5, 5, 41]], [labeled, [41]]] as const) {
 				const { errors, ir } = Program().compile(program, { target });
 				a.equalValues(errors, []);
 				a.assert(ir);
@@ -8221,6 +8230,14 @@ b = Buffer<Int32>(1)`,
 		expr({
 			src: `[ label = 'string', 2 ]`,
 			ast: `(data (, (propdef :label ? 'string') 2))`,
+		});
+		expr({
+			src: `[name = 3, 41, last = 5]`,
+			ast: `(data (, (propdef :name ? 3) 41 (propdef :last ? 5)))`,
+		});
+		expr({
+			src: `[name = 3, [40, 41], last = 5]`,
+			ast: `(data (, (propdef :name ? 3) (data (, 40 41)) (propdef :last ? 5)))`,
 		});
 		expr({
 			src: `[ first = 'a', second = 'b' ].first`,

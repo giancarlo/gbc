@@ -687,7 +687,7 @@ export function parseExpression(
 			}
 			api.backtrack(tk);
 		}
-		return expectNode(exprParser(), 'Expected expression');
+		return expectNode(exprParser(commaPrecedence), 'Expected expression');
 	}
 
 	function callArguments(): Node | undefined {
