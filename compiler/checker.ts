@@ -1311,20 +1311,29 @@ export function checker({
 
 	const stagePaths = new WeakMap<Symbol, string>();
 
+	type UsedLater = (alias: Symbol) => boolean;
+
 	function walkMutations(
 		value: Node,
 		context: typeof semantic,
-		visit: (access: BufferLocation, node: Node) => void,
-		visitStage?: (statements: Node[], usedLater?: (alias: Symbol) => boolean) => void,
+		visit: (access: BufferLocation, node: Node, usedLater?: UsedLater) => void,
+		visitStage?: (statements: Node[], usedLater?: UsedLater) => void,
 	) {
-		function stageAccess(root: Symbol, path: string, node: Node) {
-			visit(stageLocation({ root, path }), node);
+		function stageAccess(root: Symbol, path: string, node: Node, usedLater?: UsedLater) {
+			visit(stageLocation({ root, path }), node, usedLater);
 		}
-		function collect(node: Node, input?: Symbol, usedLater?: (alias: Symbol) => boolean) {
+		function mutationSequence(node: Node) {
+			if (!visitStage) return;
+			if (node.kind === '>>') return node.children;
+			if (node.kind !== 'call') return;
+			const bound = orderedValues.get(node.children[0]);
+			return bound?.evaluationOrder.map(i => bound.arguments[i]).filter((arg): arg is Node => !!arg);
+		}
+		function collect(node: Node, input?: Symbol, usedLater?: UsedLater) {
 			const source = borrows.mutableStageInputs.get(node);
 			if (source)
 				for (const origin of context.borrowOrigins(source))
-					if (origin.kind === 'variable') stageAccess(origin, fieldPath(source), node);
+					if (origin.kind === 'variable') stageAccess(origin, fieldPath(source), node, usedLater);
 			if (node.kind === 'fn') {
 				if (stages.has(node) && node.statements) {
 					if (visitStage) visitStage(node.statements, usedLater);
@@ -1334,13 +1343,15 @@ export function checker({
 			}
 			const roots = mutableCallRoots.get(node);
 			for (const access of roots?.get(context.resolver) ?? roots?.get(resolver) ?? [])
-				if (access.root === input) stageAccess(input, access.path, node);
-				else visit(access, node);
-			if (visitStage && node.kind === '>>') {
+				if (access.root === input) stageAccess(input, access.path, node, usedLater);
+				else visit(access, node, usedLater);
+			const sequence = mutationSequence(node);
+			if (sequence) {
+				if (node.kind === 'call') collect(node.children[0], input, usedLater);
 				let uses: ReadonlyMap<BorrowOrigin, number> | undefined;
-				for (const [index, stage] of node.children.entries()) {
-					collect(stage, input, alias => {
-						uses ??= context.borrowLastUses(node.children);
+				for (const [index, item] of sequence.entries()) {
+					collect(item, input, alias => {
+						uses ??= context.borrowLastUses(sequence);
 						return (uses.get(alias) ?? -1) > index || !!usedLater?.(alias);
 					});
 				}
@@ -2643,9 +2654,10 @@ export function checker({
 		let uses: ReadonlyMap<BorrowOrigin, number> | undefined;
 		function checkMutation(value: Node, index: number, active: typeof loans): void {
 			if (!active.length) return;
-			walkMutations(value, context, (mutation, position) => {
+			walkMutations(value, context, (mutation, position, usedLater) => {
 				const access = stageLocation(mutation);
-				const loan = active.find(l => l.last > index && overlapsBuffer(access, l.location));
+				const loan = active.find(l => (l.last > index || l.last === index && usedLater?.(l.alias)) &&
+					overlapsBuffer(access, l.location));
 				if (loan)
 					error(`mutable borrow of "${access.root.name}${access.path}" overlaps live element borrow "${loan.alias.name}"`, position);
 			}, (body, usedLater) => {

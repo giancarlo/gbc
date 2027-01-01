@@ -10582,6 +10582,18 @@ main { ${setup}; replace(b); alias >> out }`,
 			checkBorrowedCall(a, `main { ${setup}; c = Buffer<String>(1); set(c, 0, 'new'); alias >> out }`, ['original1']);
 			checkBorrowedCall(a, 'main { b = Buffer<Int32>(1); set(b, 0, 7); snapshot = get(b, 0); set(b, 0, 8); snapshot >> out }', ['7']);
 		});
+		p('A live element alias in a later argument excludes earlier mutation.', a => {
+			const source = (body: string) => `replace = (x: var Buffer<String>) { set(x,0,'new'); next 1 };
+show = (n: Int32, s: String) { t = 'changed!\${n}'; s >> out; t >> out };
+main { b = Buffer<String>(1); set(b,0,'original\${1}'); ${body} }`;
+			for (const call of ['show(replace(b),alias)', 'n = replace(b); show(n,alias)']) {
+				const result = Program().compile(source(`alias = get(b,0); ${call}`));
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')), call);
+			}
+			checkBorrowedCall(a, source('alias = get(b,0); c = Buffer<String>(1); show(replace(c),alias)'), ['original1', 'changed!1']);
+			checkBorrowedCall(a, source('show(replace(b),get(b,0))'), ['new', 'changed!1']);
+		});
 		p('Element loans track the buffer field and concrete specialization.', a => {
 			const fields = (field: string, read = 'state') => `type State = [buffer: Buffer<String>, other: Buffer<String>];
 main { state: State = [buffer = Buffer<String>(1), other = Buffer<String>(1)];
