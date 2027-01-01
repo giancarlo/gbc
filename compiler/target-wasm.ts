@@ -2400,15 +2400,20 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	const evaluatedArguments = new Map<FuncBuilder, Map<Node, { type: Type; locals: number[] }>>();
 
+	function needsConditionalProjection(arg: Node, target: Type | undefined, fn: FuncBuilder): target is RecordType {
+		return arg.kind === '?' && target?.kind === 'type' && target.family === 'data' &&
+			!hasHandle(target) && !evaluatedArguments.get(fn)?.has(arg) &&
+			!hasHandle(inferType(arg, fn)) && argumentNeedsProjection(arg, target, fn);
+	}
+
 	function compileArgument(arg: Node, fn: FuncBuilder, drops: ComparisonDrops | undefined, param?: GbcSymbol, projection?: RecordType): Type {
 		const target = projection ?? param?.type;
-		if (param?.ownership !== 'own') {
-			if (drops && !projection && arg.kind === '?' && target?.kind === 'type' &&
-				target.family === 'data' && !hasHandle(target) && !evaluatedArguments.get(fn)?.has(arg) &&
-				!hasHandle(inferType(arg, fn)) && argumentNeedsProjection(arg, target, fn))
-				return withPipeValue(fn, () => compileInlineView(arg, target, fn, drops));
-			return compileValueExpr(arg, fn, drops);
+		const own = param?.ownership === 'own';
+		if ((own || drops) && !projection && needsConditionalProjection(arg, target, fn)) {
+			if (own) return compileExpr(arg, fn, target, true);
+			if (drops) return withPipeValue(fn, () => compileInlineView(arg, target, fn, drops));
 		}
+		if (!own) return compileValueExpr(arg, fn, drops);
 		const inferred = inferType(arg, fn);
 		if (target?.kind !== 'type' || !hasHandle(target)) return compileStored(arg, inferred, fn, drops);
 		const expected = target.family === 'union' && !isUnionType(inferred)

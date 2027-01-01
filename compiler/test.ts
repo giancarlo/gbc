@@ -676,14 +676,16 @@ main { s = [z = 1, y = 7, x = 42]; forward(s) >> out; s.y >> out }`;
 				a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '42', '7', '7']);
 			}
 		});
-		s.test(`conditional borrowed arguments preserve field labels (debug=${debug})`, (a: TestApi) => {
+		s.test(`conditional arguments preserve field labels across ownership modes (debug=${debug})`, (a: TestApi) => {
 			for (const [arms, expected] of [
 				['[x=8,y=9] : r', ['8', '9', '42', '1']],
 				['r : [x=8,y=9]', ['42', '1', '8', '9']],
 			] as const) {
-				const src = (after: string) => `show=(p:[x:Int32,y:Int32]) { p.x >> out; p.y >> out };
+				const src = (after: string, param = '[x:Int32,y:Int32]') => `show=(p:${param}) { p.x >> out; p.y >> out };
 test=(flag:Bool) { r=[y=1,x=42]; show(flag ? ${arms})${after} };
 main { test(true); test(false) }`;
+				const owned = `type Point=[x:Int32,y:Int32]; ${src('', 'own Point')}`;
+				a.equalValues(runBorrowedCall(a, owned, { debug }), [...expected]);
 				a.equalValues(runBorrowedCall(a, src(''), { debug }), [...expected]);
 				a.equalValues(runBorrowedCall(a, src('; r.x >> out; r.y >> out'), { debug }),
 					[...expected.slice(0, 2), '42', '1', ...expected.slice(2), '42', '1']);
