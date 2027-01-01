@@ -639,6 +639,26 @@ main { check(4) }`, [String(3 + size), 'ab4', String(size)]);
 		});
 	}
 	for (const debug of [false, true]) {
+		for (const call of ['read(r)', 'r >> read']) {
+			s.test(`scalar pipeline preserves borrowed labels for ${call} (debug=${debug})`, (a: TestApi) => {
+				const source = `read = (p: [x: Int32, y: Int32, z: Int32]): Int32 { p.x };
+forward = (r: [z: Int32, y: Int32, x: Int32]): Int32 { ${call} };`;
+				const main = 'main { forward([z = 1, y = 7, x = 42]) >> out }';
+				for (const src of [source, source.replace('x: Int32, y: Int32, z', 'z: Int32, y: Int32, x')])
+					a.equalValues(runBorrowedCall(a, src + main, { debug }), ['42']);
+				const bad = Program({ debug }).compile(source.replace('x: Int32', 'x: String').replace('p.x', 'length(p.x)') + main);
+				a.ok(bad.errors.length > 0);
+				a.equal(bad.bytes, undefined);
+				a.equalValues(runBorrowedCall(a, source + `main {
+	s = [z = 1, y = 7, x = 42];
+	loop >> (i: Int32) {
+		i >= 100000 ? break;
+		forward(s) >> (v: Int32) { v != 42 ? v >> out }
+	};
+	s.z >> out; s.x >> out
+}`, { debug }), ['1', '42']);
+			});
+		}
 		s.test(`tail transfers keep reordered borrowed arguments live (debug=${debug})`, (a: TestApi) => {
 			for (const call of ['read(r)', 'r >> read']) {
 				const src = `read = (p: [x: Int32, y: Int32, z: Int32]): Int32 { p.x >> out; next p.y };

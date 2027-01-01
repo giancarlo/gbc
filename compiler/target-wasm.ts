@@ -5888,10 +5888,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return original;
 	}
 
-	function resourceStage(source: Node, first: Node | undefined, fn: FuncBuilder) {
+	function directArgumentStage(source: Node, first: Node | undefined, fn: FuncBuilder) {
 		if (first?.kind !== 'ident') return;
-		const params = directFnTarget(first.symbol)?.fnSym.parameters;
-		if (params?.length === 1 && hasHandle(inferType(source, fn))) return first.symbol;
+		const target = directFnTarget(first.symbol)?.fnSym;
+		if (!target || target.parameters?.length !== 1) return;
+		if (hasHandle(inferType(source, fn)) || needsRecordProjection(target, [source], fn))
+			return first.symbol;
 	}
 
 	function drivePipeValue(
@@ -5901,7 +5903,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		originalSource: Node,
 		fn: FuncBuilder,
 	): Type {
-		const first = resourceStage(source, stages[0], fn);
+		const first = directArgumentStage(source, stages[0], fn);
 		if (first) {
 			const result = compileDirectCall(first, source, fn);
 			return driveStages(stages.slice(1), result, fn);
@@ -6336,6 +6338,30 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Unknown;
 	}
 
+	function needsRecordProjection(signature: SymbolMap['function'], args: Node[], fn: FuncBuilder) {
+		const params = signature.parameters;
+		if (!params?.some(p => p.type?.kind === 'type' && p.type.family === 'data') || !scalarOrVoidReturn(abiReturnType(signature)))
+			return false;
+		const bound = bindCallArguments(params, args);
+		return params.some((p, i) => {
+			const arg = bound.arguments[i];
+			return p.type?.kind === 'type' && p.type.family === 'data' && p.ownership !== 'own' && !!arg &&
+				reorderedArgument(inferType(arg, fn), p.type) &&
+				!ownership.ownedParameters(signature, environment)?.[i];
+		});
+	}
+
+	function requiresCallCleanup(signature: SymbolMap['function'], args: Node[], fn: FuncBuilder) {
+		const ret = abiReturnType(signature);
+		if (ret && isUnionType(ret) && calleeCannotRetain(signature)) {
+			const owned = ownership.ownedParameters(signature, environment);
+			if (signature.parameters?.some((p, i) =>
+				p.ownership !== 'own' && !owned?.[i] && supportsArgumentDrops(p.type)
+			)) return true;
+		}
+		return needsRecordProjection(signature, args, fn);
+	}
+
 	function tryInlineStreamCall(
 		callNode: NodeMap['call'],
 		fn: FuncBuilder,
@@ -6358,14 +6384,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 		const params = fnNode.parameters ?? [];
 		const signature = fnNode.symbol;
-		const ret = abiReturnType(signature);
-		if (ret && isUnionType(ret) && calleeCannotRetain(signature)) {
-			const owned = ownership.ownedParameters(signature, environment);
-			if (signature.parameters?.some((p, i) =>
-				p.ownership !== 'own' && !owned?.[i] && supportsArgumentDrops(p.type)
-			)) return;
-		}
 		const argList = argListFromCall(callNode.children[1]);
+		if (requiresCallCleanup(signature, argList, fn)) return;
 		if (!bindInlineParams(params, argList, fn)) return;
 		const inlineName = recordInlineOrigin(fnNode);
 		for (let i = 0; i < stmts.length - 1; i++) {
