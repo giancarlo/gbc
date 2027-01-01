@@ -177,6 +177,8 @@ export const resourceResults = Object.freeze({
 	tryLockHost: 'union',
 	signalsHost: 'union',
 	readSignalHost: 'scalar',
+	spawnHost: 'union',
+	waitHost: 'scalar',
 	bindHost: 'union',
 	unixBindHost: 'union',
 	unixConnectHost: 'union',

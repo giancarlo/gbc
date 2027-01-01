@@ -1,0 +1,91 @@
+check = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out };
+
+finished = (child: Child, expected: Int32) {
+	check(@process.wait(child) >> (r: @process.Exited) { r.code == expected }
+		| (r: @process.Signaled) { 0 - r.signal == expected } | Error { false });
+	check(@process.status(child) >> (r: @process.Exited) { r.code == expected }
+		| (r: @process.Signaled) { 0 - r.signal == expected } | (r: @process.Running) { false } | Error { false }); done
+};
+
+run = (options: @process.Options, expected: Int32) {
+	@process.spawn(options) >> (child: own Child) {
+		finished(child,expected);
+		finished(child,expected)
+	} | Error { 'launch' >> out }
+};
+
+failure = (options: @process.Options, invalid: Bool) {
+	@process.spawn(options) >> Child { 'unexpected' >> out } | IoError { check(!invalid); done }
+		| InvalidRange { check(invalid); done }
+		| Unsupported { 'unsupported' >> out } | OutOfMemory { 'oom' >> out }
+};
+
+abandon = (options: @process.Options) {
+	@process.spawn(options) >> (child: own Child) {
+		check(@process.status(child) >> (r: @process.Running) { r.running } | (r: @process.Exited) { false }
+			| (r: @process.Signaled) { false } | Error { false }); done
+	} | Error { 'failed' >> out }
+};
+
+doubleKey = (n: Int32, key: own String): own String {
+	n == 0 ? key : doubleKey(n - 1,'${key}${key}')
+};
+
+largeInput = () {
+	env = Buffer<String>(100001);
+	loop >> (i: Int32) {
+		i >= 100000 ? break;
+		set(env,i,'A=B')
+	};
+	set(env,100000,doubleKey(18,'K'));
+	failure([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=env],true)
+};
+
+allocationFailure = (options: @process.Options) {
+	@fs.tryLock('fail-next-allocation') >> (lock: own NativeHandle) {
+		@process.spawn(options) >> Child { 'unexpected' >> out } | IoError { 'io' >> out }
+			| InvalidRange { 'invalid' >> out } | Unsupported { 'unsupported' >> out }
+			| OutOfMemory { check(true); done };
+		check(close(lock) >> Int32 { true } | Error { false }); done
+	} | Error { 'lock' >> out }
+};
+
+main {
+	fault = Buffer<String>(1);
+	set(fault,0,'KEY=value');
+	allocationFailure([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=fault]);
+	largeInput();
+	literalArgs = Buffer<String>(3);
+	set(literalArgs,0,'one two');
+	set(literalArgs,1,'*;$(exit 9)');
+	set(literalArgs,2,'');
+	replacement = Buffer<String>(1);
+	set(replacement,0,'VALUE=a=b');
+	run([path='../probe',args=literalArgs,cwd='sub',inheritEnvironment=false,environment=replacement],127);
+	run([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=Buffer<String>(0)],42);
+	@process.signals() >> (subscription: own NativeHandle) {
+		run([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)],-15);
+		check(close(subscription) >> Int32 { true } | Error { false }); done
+	} | Error { 'subscription' >> out };
+	bad = Buffer<String>(1);
+	set(bad,0,'no-separator');
+	failure([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=bad],true);
+	emptyKey = Buffer<String>(1);
+	set(emptyKey,0,'=value');
+	failure([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=emptyKey],true);
+	conflict = Buffer<String>(1);
+	set(conflict,0,'KEY=value');
+	failure([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=conflict],true);
+	nul = Buffer<String>(1);
+	set(nul,0,'a\00b');
+	failure([path='./probe',args=nul,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)],true);
+	loop >> (i: Int32) {
+		i == 20 ? break;
+		failure([path='missing',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)],false);
+		failure([path='./probe',args=Buffer<String>(0),cwd='missing',inheritEnvironment=true,environment=Buffer<String>(0)],false);
+		sleep = Buffer<String>(1);
+		set(sleep,0,'pause');
+		abandon([path='./probe',args=sleep,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+	};
+	'ok' >> out
+}

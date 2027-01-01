@@ -6637,17 +6637,19 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		a.equalValues(runEmissionProgram(a, 'main { 0.0 >> @math.cos >> out }'), ['1']);
 	});
 
-	s.test('TCP roles are opaque, distinct and preserved through ownership and dispatch', (a: TestApi) => {
+	s.test('Child and TCP roles are opaque, distinct and preserved through ownership and dispatch', (a: TestApi) => {
 		const program = Program();
 		const reject = (source: string, reason: string) =>
 			a.ok(program.compile(source).errors.some(e => e.message.includes(reason)), source);
-		for (const role of ['Listener', 'Pending']) {
+		for (const role of ['Listener', 'Pending', 'Child']) {
 			reject(`main { close(${role}()) >> out }`, 'opaque');
 			for (const op of ['writeFrom', 'readInto'])
 				reject(`export use = (h: ${role}, b: var Buffer<Uint8>) { ${op}(h,b,0,1) >> out }; main {}`,
 					`"${role}" is not assignable to parameter of type "NativeHandle"`);
 			reject(`main { b = Buffer<${role}>(1); c = Buffer<Buffer<${role}>>(1); set(c,0,b); length(b) >> out }`, 'used after move');
 		}
+		reject('take = (c: own Child) { done }; export bad = (c: own Child) { take(c); take(c) }; main {}', 'used after move');
+		reject('export copy = (c: Child): own Child { c }; main {}', 'borrowed');
 		for (const [op, target, source] of [
 			['accept', 'Listener', 'Pending'], ['accept', 'Listener', 'NativeHandle'],
 			['finishConnect', 'Pending', 'Listener'], ['finishConnect', 'Pending', 'NativeHandle'],

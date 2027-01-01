@@ -1,3 +1,4 @@
+import { childRuntime, launchRuntime } from './llvm-process.js';
 import { allocator, debugTrace, dropBuffer, printString, references as referenceRuntime, testOutput } from './llvm-heap.js';
 import { CompilerError, Flags } from './frontend.js';
 import {
@@ -5,6 +6,7 @@ import {
 	hasHandle,
 	inlinePipeOrder,
 	recordFields,
+	resourceResults,
 	type AstContext,
 	type AstNode,
 	type AstNodeMap,
@@ -37,6 +39,13 @@ interface LlvmAstContext extends AstContext {
 		readonly emissionType?: CheckedAstType;
 		readonly typeParams?: readonly unknown[];
 	};
+}
+
+type ResourceHost = keyof typeof resourceResults;
+type Acquisition = { [K in ResourceHost]: typeof resourceResults[K] extends 'union' ? K : never }[ResourceHost];
+
+function isAcquisition(name: ResourceHost): name is Acquisition {
+	return resourceResults[name] === 'union';
 }
 
 type CheckedNode = AstNode<LlvmAstContext>;
@@ -1603,7 +1612,7 @@ ${members.join('\n')}
 			return value('double', `call double @gb.clock(i32 ${id})`);
 		}
 
-		function emitAcquisition(node: Node, enabled: boolean, name: 'signalsHost' | 'pipeHost' | 'tryLockHost' | 'unixBindHost' | 'unixConnectHost' | 'bindHost' | 'connectHost' | 'acceptHost' | 'connectedHost', args: readonly Value[]): Value {
+		function emitAcquisition(node: Node, enabled: boolean, name: Acquisition, args: readonly Value[]): Value {
 			const result = shape(facts?.types.get(node), node);
 			const variant = (name: string) => result.variants?.find(item => item.heap?.name === name)?.heap ?? unsupported(node);
 			const oom = variant('OutOfMemory');
@@ -1624,6 +1633,33 @@ ${members.join('\n')}
 				return acquire(cell, previous, () => {
 					instruction(`store i32 -1, ptr ${payload(cell.operand)}`);
 					return next(cell);
+				});
+			}
+
+			if (name === 'spawnHost') {
+				const [path, argv, cwd, env, inherit] = args;
+				if (!path || !argv || !cwd || !env || !inherit) return unsupported(node);
+				useNativePath();
+				runtime.add('declare ptr @__errno_location()').add(childRuntime);
+				runtime.add('declare i32 @pipe2(ptr, i32)');
+				runtime.add('declare i64 @read(i32, ptr, i64)').add('declare i64 @write(i32, ptr, i64)');
+				runtime.add(nativeOpen).add(nativeFcntl).add(launchRuntime(nativePath, closeOnExec));
+				function launchError(pid: string) {
+					const error = (kind: string) => fallibleError(node, variant(kind), result);
+					const memory = () => staticOom(node, oom);
+					const io = () => error('IoError');
+					const failure = () => branch(register(`icmp eq i32 ${pid}, -4`), memory, io, node, result);
+					return branch(register(`icmp eq i32 ${pid}, -2`), () => error('InvalidRange'), failure, node, result);
+				}
+				const child = allocate(variant('Child'), 8, 0, 0, '@gb.drop.child', true);
+				return acquire(child, [], () => {
+					const slot = payload(child.operand);
+					const pid = register(`call i32 @gb.spawn(ptr ${path.operand}, ptr ${payload(argv.operand)}, i32 ${length(argv)}, ptr ${cwd.operand}, i32 ${length(cwd)}, ptr ${payload(env.operand)}, i32 ${length(env)}, i32 ${inherit.operand})`);
+					instruction(`store i32 ${pid}, ptr ${slot}`);
+					return branch(register(`icmp sgt i32 ${pid}, 0`), () => track(child), () => {
+						instruction(`call void @gb.release(ptr ${child.operand})`);
+						return launchError(pid);
+					}, node, result);
 				});
 			}
 
@@ -1650,7 +1686,7 @@ ${members.join('\n')}
 							break;
 						case 'tryLockHost':
 							useNativePath();
-							runtime.add(nativeLock(closeOnExec));
+							runtime.add(nativeOpen).add(nativeLock(closeOnExec));
 							fd = register(`call i32 @gb.tryLock(ptr ${source}, i32 ${length(input)})`);
 							break;
 						case 'unixBindHost': case 'unixConnectHost': {
@@ -1764,17 +1800,21 @@ ${members.join('\n')}
 			return value('i32', `call i32 @gb.poll(ptr ${payload(handle.operand)}, i32 ${length(handle)}, i32 ${scalarArgument(timeout, 'i32', node)})`);
 		}
 
+		function emitWait(node: Node, handle: Value, flags: Value | undefined): Value {
+			if (entry?.testMode) return { type: 'i32', operand: '-1' };
+			runtime.add('declare ptr @__errno_location()').add(childRuntime);
+			return value('i32', `call i32 @gb.wait(ptr ${payload(handle.operand)}, i32 ${flags?.operand ?? unsupported(node)})`);
+		}
+
 		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, args: readonly Value[]): Value {
 			const [handle] = args;
 			const enabled = target === 'native' && nativeOS === 'linux';
-			switch (name) {
-				case 'signalsHost': case 'pipeHost': case 'tryLockHost': case 'unixBindHost': case 'unixConnectHost': case 'bindHost': case 'connectHost': case 'acceptHost': case 'connectedHost':
-					return emitAcquisition(node, enabled && (name === 'pipeHost' || !entry?.testMode), name, args);
-				default: break;
-			}
+			if (isAcquisition(name))
+				return emitAcquisition(node, enabled && (name === 'pipeHost' || !entry?.testMode), name, args);
 			if (!enabled) return { type: 'i32', operand: '-1' };
 			if (!handle) return unsupported(node);
 			runtime.add(referenceRuntime);
+			if (name === 'waitHost') return emitWait(node, handle, args[1]);
 			if (name === 'updateInterestHost') return updateInterest(node, handle, args);
 			if (name === 'pollHost') return emitPoll(node, handle, args[1]);
 			if (name === 'closeHost') {
@@ -3184,11 +3224,12 @@ open:
   store i8 0, ptr %end
 `;
 
+const nativeOpen = 'declare i32 @open(ptr, i32, ...)';
+
 function nativeLock(closeOnExec: number) {
 	const createReadWrite = 0o100 | 2;
 	const exclusiveNonblocking = 2 | 4;
-	return `declare i32 @open(ptr, i32, ...)
-declare i32 @flock(i32, i32)
+	return `declare i32 @flock(i32, i32)
 define internal i32 @gb.tryLock(ptr %path, i32 %length) {
 ${nativePath}  %fd = call i32 (ptr, i32, ...) @open(ptr %name, i32 ${createReadWrite | closeOnExec}, i32 ${0o600})
   call void @free(ptr %name)

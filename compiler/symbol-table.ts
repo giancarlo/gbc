@@ -740,6 +740,7 @@ export const BaseTypes = {
 	NativeHandle: opaqueType('NativeHandle', '__handle'),
 	Listener: opaqueType('Listener', '__handle'),
 	Pending: opaqueType('Pending', '__handle'),
+	Child: opaqueType('Child', '__handle'),
 } as const satisfies Record<string, ResolvedType>;
 
 export function TypesSymbolTable() {

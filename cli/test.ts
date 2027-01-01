@@ -1322,6 +1322,69 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('process launch, child ownership and terminal status', (a: TestApi) => {
+		if (process.platform !== 'linux') a.ok(true);
+		else {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-process-'));
+			try {
+				const source = readFileSync(new URL('../../cli/test-process.gb', import.meta.url), 'utf8');
+				const helper = new URL('../../cli/test-process.c', import.meta.url).pathname;
+				const host = nativeToolchain('linux', process.arch);
+				const artifact = join(cwd, 'process');
+				mkdirSync(join(cwd, 'sub'));
+				execFileSync(host.command, [...host.args, '-DPROBE', helper, '-o', join(cwd, 'probe')]);
+				for (const debug of [false, true]) {
+					const result = Program({ debug }).compile(source, { target: 'llvm', nativeOS: 'linux' });
+					a.equalValues(result.errors, []);
+					a.assert(result.ir);
+					if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
+					compileObject(result.ir, '-mtriple=' + host.target, artifact + '.o');
+					for (const flags of [[], ['-DFALLBACK', '-Wl,--wrap=syscall']]) {
+						execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc', ...flags, '-o', artifact]);
+						const env = { ...process.env, VALUE: 'parent' };
+						a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 10000 }), 'ok');
+					}
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		}
+	});
+
+	s.test('process operations are disabled outside native Linux', (a: TestApi) => {
+		const source = `main {
+			@process.spawn([path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+				>> (c: own Child) { @process.status(c) >> (r: @process.Running) { 'running' >> out }
+					| (r: @process.Exited) { 'exit' >> out } | (r: @process.Signaled) { 'signal' >> out } | Error { 'error' >> out };
+					@process.wait(c) >> (r: @process.Exited) { 'exit' >> out }
+					| (r: @process.Signaled) { 'signal' >> out } | Error { 'error' >> out } }
+				| Unsupported { 'Unsupported' >> out } | InvalidRange { 'invalid' >> out }
+				| IoError { 'io' >> out } | OutOfMemory { 'oom' >> out }
+		}`;
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-process-disabled-'));
+		try {
+			for (const target of ['wasm', 'llvm-wasm', 'llvm'] as const) {
+				const result = Program().compile(source, { target, nativeOS: 'darwin' });
+				a.equalValues(result.errors, []);
+				if (target === 'llvm') {
+					a.assert(result.ir);
+					a.ok(!/@(fork|waitpid|execve)\b/.test(result.ir));
+					continue;
+				}
+				const linked = join(directory, 'disabled.wasm');
+				if (result.ir) {
+					if (!hasLinker) continue;
+					buildLlvmWasm(result.ir, linked);
+				}
+				const output: string[] = [];
+				runWasm(result.bytes ?? readFileSync(linked), text => output.push(text));
+				a.equalValues(output, ['Unsupported']);
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('event loop batches ready pipes, bounds admission and recovers from clock and wait errors', (a: TestApi) => {
 		if (process.platform !== 'linux') a.ok(true);
 		else {

@@ -24,4 +24,58 @@ export readSignal = (source: NativeHandle): own SignalResult {
 		n == SIGINT || n == SIGTERM ? n : n == -1 ? Unsupported() : n == -2 ? Closed()
 			: n == -4 ? InvalidRange() : n == -5 ? WouldBlock() : n == -6 ? Interrupted() : IoError()
 	}
-}
+};
+
+export type Options = [
+	path: String, args: Buffer<String>, cwd: String,
+	inheritEnvironment: Bool, environment: Buffer<String>
+];
+export type Running = [running: Bool];
+export type Exited = [code: Int32];
+export type Signaled = [signal: Int32];
+
+type SpawnResult = Child | Unsupported | InvalidRange | OutOfMemory | IoError;
+type Result = Exited | Signaled | Unsupported | IoError;
+
+external spawnHost: (path: String, args: Buffer<String>, cwd: String, env: Buffer<String>, inherit: Int32): own SpawnResult;
+external waitHost: (child: Child, flags: Int32): Int32;
+
+hasSeparator = (entry: String, start: Int32, end: Int32): Bool {
+	mid = start + (end - start) / 2;
+	next end - start == 1 ? Int32(get(entry,start)) == 61
+		: hasSeparator(entry,start,mid) ? true : hasSeparator(entry,mid,end)
+};
+
+entryValid = (entry: String): Bool {
+	length(entry) < 2 ? false : Int32(get(entry,0)) == 61 ? false : hasSeparator(entry,1,length(entry))
+};
+
+environmentValid = (env: Buffer<String>, start: Int32, end: Int32): Bool {
+	mid = start + (end - start) / 2;
+	next end - start == 1 ? entryValid(get(env,start))
+		: environmentValid(env,start,mid) ? environmentValid(env,mid,end) : false
+};
+
+environmentMode = (options: Options): Int32 {
+	length(options.environment) == 0 ? (options.inheritEnvironment ? 1 : 0)
+		: options.inheritEnvironment ? -1 : environmentValid(options.environment,0,length(options.environment)) ? 0 : -1
+};
+
+export spawn = (options: Options): own SpawnResult {
+	spawnHost(options.path, options.args, options.cwd, options.environment, environmentMode(options))
+};
+
+exited = (n: Int32): own Exited { [code = n / 256] };
+signaled = (n: Int32): own Signaled { [signal = n & 127] };
+running = (): own Running { [running = true] };
+
+result = (n: Int32): own Result {
+	n == -1 ? Unsupported() : n < 0 ? IoError()
+		: (n & 127) == 0 ? exited(n) : signaled(n)
+};
+
+export wait = (child: Child): own Result { result(waitHost(child,0)) };
+
+export status = (child: Child): own Running | Result {
+	waitHost(child,1) >> (n: Int32): own Running | Result { n == -2 ? running() : result(n) }
+};
