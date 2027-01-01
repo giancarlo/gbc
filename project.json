@@ -16,9 +16,14 @@
 		},
 		"tasks": {
 			"steps": {
+				"plan_approval": {
+					"agent": {
+						"additionalInstructions": "Reject plans violating docs/feature-laws.md."
+					}
+				},
 				"code_review": {
 					"agent": {
-						"additionalInstructions": "Identify features that can be reused by other packages that belong in sdk."
+						"additionalInstructions": "Reject violations of docs/feature-laws.md. Identify features that can be reused by other packages that belong in sdk."
 					}
 				}
 			}
