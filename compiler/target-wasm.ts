@@ -2024,7 +2024,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type {
 		const lhs = node.children[0];
 		const rhs = node.children[1];
-		const lt = compileExpr(lhs, fn);
+		const lt = compileValueExpr(lhs, fn);
 		const tmp = allocLocal(fn, gbcToWasm(lt));
 		fn.body.push(OP_LOCAL_TEE);
 		uleb128(tmp, fn.body);
@@ -2032,7 +2032,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.body.push(OP_IF);
 		fn.body.push(gbcToWasm(lt));
 		fn.blockDepth++;
-		compileExpr(rhs, fn);
+		compileValueExpr(rhs, fn);
 		fn.body.push(OP_ELSE);
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(tmp, fn.body);

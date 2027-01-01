@@ -756,7 +756,7 @@ const inlinePipeConditions = spec('Inline pipe ternary conditions', s => {
 		});
 });
 
-const inlinePipeComparisons = spec('Inline pipe comparisons', s => {
+const inlinePipeOperators = spec('Inline pipe operators', s => {
 	for (const debug of [false, true]) {
 		const compare = (op: string, value: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
 main {
@@ -767,7 +767,16 @@ main {
 		const order = (op: string) => `main {
 	((0 >> { 1 >> out; next 3 }) ${op} (0 >> { 2 >> out; next 3 })) >> out
 }`;
+		const logical = (lhs: string, op: string) => `main {
+	(${lhs} ${op} (1 >> { 7 >> out; next $ > 0 })) >> out
+}`;
 		for (const [name, src, expected] of [
+			['Bool left', 'main { ((1 >> { $ > 0 }) && true) >> out; 9 >> out }', ['true', '9']],
+			['Bool right', 'main { (false || (1 >> { $ > 0 })) >> out; 9 >> out }', ['true', '9']],
+			['false &&', logical('false', '&&'), ['false']],
+			['true ||', logical('true', '||'), ['true']],
+			['true &&', logical('true', '&&'), ['7', 'true']],
+			['false ||', logical('false', '||'), ['7', 'true']],
 			['Int32 left', 'main { ((1 >> { $ + 1 }) < 3) >> out; 9 >> out }', ['true', '9']],
 			['Int32 right', 'main { (2 > (1 >> { $ })) >> out; 9 >> out }', ['true', '9']],
 			['Int32 <', order('<'), ['1', '2', 'false']],
@@ -1443,7 +1452,7 @@ main { check(Buffer<Int32>(4)) }`);
 		checkBorrowedCall(a, `${f} main { ${hello};
 			b = Array<Int32>(2); set(b,0,7); set(b,1,9); f(b) >> out }`, ['hello', '7', '9']);
 	});
-	s.addSpec(inlinePipeComparisons);
+	s.addSpec(inlinePipeOperators);
 	s.addSpec(inlinePipeConditions);
 	s.addSpec(borrowingUnionResults);
 	s.addSpec(borrowingBufferResults);
