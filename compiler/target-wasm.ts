@@ -2002,10 +2002,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 						: OP_I32_SHR_S;
 	}
 
-	function needsIntegerValueOperand(type: Type) {
-		return type === BaseTypes.Int32 || type === BaseTypes.Int64;
-	}
-
 	function compileBitwise(
 		node: NodeMap['|' | '&' | '^' | '<:' | ':>'],
 		fn: FuncBuilder,
@@ -2014,10 +2010,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const rhs = node.children[1];
 		const type = inferType(node, fn);
 		const useWide = isInt64Type(type);
-		const compileOperand = needsIntegerValueOperand(type) ? compileValueExpr : compileExpr;
-		const actualLt = compileOperand(lhs, fn);
+		const actualLt = compileValueExpr(lhs, fn);
 		if (useWide) coerceToInt64(actualLt, fn);
-		const actualRt = compileOperand(rhs, fn);
+		const actualRt = compileValueExpr(rhs, fn);
 		if (useWide) coerceToInt64(actualRt, fn);
 		fn.body.push(bitwiseOpcode(node.kind, type));
 		return type;
@@ -2657,12 +2652,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const rhs = node.children[1];
 		if (!zeroError && !overflowError) return undefined;
 		const lhs = node.children[0];
-		const compileOperand = needsIntegerValueOperand(intType) ? compileValueExpr : compileExpr;
-		const at = compileOperand(lhs, fn);
+		const at = compileValueExpr(lhs, fn);
 		if (useWide) coerceToInt64(at, fn);
 		const dividendLocal = allocLocal(fn, payWasm);
 		emitStoreLocal(dividendLocal, fn);
-		const bt = compileOperand(rhs, fn);
+		const bt = compileValueExpr(rhs, fn);
 		if (useWide) coerceToInt64(bt, fn);
 		const divLocal = allocLocal(fn, payWasm);
 		emitStoreLocal(divLocal, fn);
@@ -2762,15 +2756,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (checked) return checked;
 		}
 
-		const compileOperand = floatType === BaseTypes.Float64 || (!divisor && needsIntegerValueOperand(intType))
-			? compileValueExpr
-			: compileExpr;
-		const actualLt = intType === BaseTypes.Int32 && (divisor?.value ?? 0) > 0
-			? compileValueExpr(lhs, fn)
-			: compileOperand(lhs, fn);
+		const actualLt = compileValueExpr(lhs, fn);
 		if (floatType) coerceToFloat(actualLt, fn, floatType);
 		else if (useWide) coerceToInt64(actualLt, fn);
-		const actualRt = compileOperand(rhs, fn);
+		const actualRt = compileValueExpr(rhs, fn);
 		if (floatType) coerceToFloat(actualRt, fn, floatType);
 		else if (useWide) coerceToInt64(actualRt, fn);
 

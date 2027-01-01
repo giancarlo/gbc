@@ -2129,6 +2129,37 @@ main {
 		}
 	});
 
+	s.test('scalar numeric operators consume inline pipe values once in order', (a: TestApi) => {
+		for (const [type, op, result] of [
+			['Float32', '+', '13'], ['Uint32', '-', '7'], ['Uint64', '*', '30'],
+			['Uint32', '&', '2'], ['Uint64', '&', '2'],
+			['Uint32', '/', '3'], ['Int64', '/', '3'],
+		] as const) {
+			const left = `${type}(10)`;
+			const right = `${type}(3)`;
+			const source = (lhs: string, rhs: string) =>
+				`main { (${lhs} ${op} ${rhs}) >> out; 9 >> out }`;
+			checkBorrowedCall(a, source(left, right), [result, '9']);
+			checkBorrowedCall(a, source(`(${left} >> { $ })`, right), [result, '9']);
+			checkBorrowedCall(a, source(left, `(${right} >> { $ })`), [result, '9']);
+			checkBorrowedCall(a, source(`(${left} >> { 7 >> out; next $ })`, `(${right} >> { 8 >> out; next $ })`),
+				['7', '8', result, '9']);
+		}
+	});
+
+	s.test('checked unsigned pipe operands preserve zero recovery and order', (a: TestApi) => {
+		for (const type of ['Uint32', 'Uint64']) {
+			for (const [op, value] of [['/', '3'], ['%', '1']] as const) {
+				checkBorrowedCall(a, `f = (a: ${type}, b: ${type}) {
+	((a >> { 7 >> out; next $ }) ${op} (b >> { 8 >> out; next $ })) >> ${type} { $ } | Error { ${type}(42) } >> out;
+	9 >> out
+};
+main { f(${type}(10), ${type}(3)); f(${type}(10), ${type}(0)) }`,
+					['7', '8', value, '9', '7', '8', '42', '9']);
+			}
+		}
+	});
+
 	s.test('Int32 bitwise operators consume inline pipe values once in operand order', (a: TestApi) => {
 		const check = (expr: string, ...expected: string[]) =>
 			checkBorrowedCall(a, `main { (${expr}) >> out; 9 >> out }`, [...expected, '9']);
