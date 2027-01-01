@@ -1614,6 +1614,11 @@ main {
 	s.test('returned record constructors preserve values through local aliases', (a: TestApi) => {
 		for (const debug of [false, true]) for (const body of [
 			'next Point(r)',
+			'next [Point(r)]',
+			't=Point(r); next [t]',
+			'next Point([r])',
+			'next [[Point([[r]])]]',
+			's=[r]; t=[Point(s)]; next [[t]]',
 			'p=Point(r); next p',
 			's=r; next Point(s)',
 			's=r; t=s; p=Point(t); next p',
@@ -1628,6 +1633,24 @@ main {
 			const values: string[] = [];
 			runWasm(direct.bytes, value => values.push(value));
 			a.equalValues(values, ['42', '7', '9']);
+		}
+	});
+
+	s.test('returned record projections keep reordered constructor sources live', (a: TestApi) => {
+		for (const debug of [false, true]) for (const arg of ['r', '[r]', '[[r]]']) {
+			const result = Program({ debug }).compile(`
+				type Point = [x:Int32,y:Int32];
+				make=():Point {
+					r=[y=7,x=42]; t=Point(${arg}); q=[x=9,y=8];
+					r.y >> out; q.x >> out; next t
+				};
+				main { p=make(); p.x >> out; p.y >> out }
+			`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			runWasm(result.bytes, value => output.push(value));
+			a.equalValues(output, ['7', '9', '42', '7']);
 		}
 	});
 
@@ -1655,6 +1678,9 @@ main {
 			['():Point { r=[x=42,y=7]; t=Point(r); next t }', 'p=make()', 'p.y'],
 			['():Point { r=[x=42,y=7]; s=r; next Point(s) }', 'p=make()', 'p.y'],
 			['():Point { r=[x=42,y=7]; s=r; t=Point(s); next t }', 'p=make()', 'p.y'],
+			['():Point { r=[x=42,y=7]; next [[Point([[r]])]] }', 'p=make()', 'p.y'],
+			['():Point { r=[x=42,y=7]; s=[r]; t=[Point(s)]; next [[t]] }', 'p=make()', 'p.y'],
+			['(r:[x:Int32,y:Int32]):Point { s=[r]; t=[Point([s])]; next [[t]] }', 'r=[x=42,y=7]; p=make(r)', 'r.y'],
 			['(r:[x:Int32,y:Int32]):Point { s=r; t=Point(s); next t }', 'r=[x=42,y=7]; p=make(r)', 'r.y'],
 		]) {
 			const result = Program({ debug }).compile(`
@@ -1666,21 +1692,21 @@ main {
 					(${last} == 7 ? 'y' : 'bad') >> out;
 					(q.y == 8 ? 'q' : 'bad') >> out
 				};
-				main { check() }
+				main { check(); check() }
 			`);
 			a.equalValues(result.errors, []);
 			a.assert(result.bytes);
 			const output: string[] = [];
 			const { exports: { main, memory } } = instantiateWasm(withAllocationProbe(result.bytes), value => {
-				a.equal(new Uint32Array(memory.buffer, probeOffset, 4)[2], 0);
+				a.equal(new Uint32Array(memory.buffer, probeOffset, 4)[2], output.length < 3 ? 0 : 2);
 				output.push(value);
 			});
 			a.assert(typeof main === 'function');
 			main();
-			a.equalValues(output, ['x', 'y', 'q']);
+			a.equalValues(output, ['x', 'y', 'q', 'x', 'y', 'q']);
 			const counters = new Uint32Array(memory.buffer, probeOffset, 4);
-			a.equal(counters[1], 2);
-			a.equal(counters[2], 2);
+			a.equal(counters[1], 4);
+			a.equal(counters[2], 4);
 		}
 	});
 

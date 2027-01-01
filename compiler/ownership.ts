@@ -407,19 +407,30 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		return def?.kind === 'def' ? callableOwnable(def, args, context) : false;
 	}
 
+	function singletonItem(node: NodeMap['data'], context: ExpressionContext) {
+		const items = dataItems(node);
+		const first = items[0];
+		if (items.length === 1 && first && !(first.kind === 'propdef' && first.label) &&
+			!nominalOf(node, context.environment))
+			return itemValue(first);
+	}
+
+	function unwrapSingleton(node: Node | undefined, context: ExpressionContext) {
+		while (node?.kind === 'data') {
+			const item = singletonItem(node, context);
+			if (!item) break;
+			node = item;
+		}
+		return node;
+	}
+
 	function ownableExpr(node: Node, context: ExpressionContext): boolean {
 		if (node.kind === 'interp') return true;
 		const vt = expressionType(node, context);
 		if (isScalarValue(vt)) return true;
 		if (node.kind === 'data') {
-			const items = dataItems(node);
-			const hasLabels = items.some(
-				it => it.kind === 'propdef' && it.label,
-			);
-			const first = items[0];
-			if (items.length === 1 && !hasLabels && first && !nominalOf(node, context.environment))
-				return ownableExpr(itemValue(first), context);
-			return true;
+			const item = singletonItem(node, context);
+			return !item || ownableExpr(item, context);
 		}
 		if (node.kind === '?')
 			return (
@@ -503,31 +514,33 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		return fn?.kind === 'fn' && conversionOrigin(returnedValue(fn), fn, context, seen);
 	}
 
-	function localBinding(node: NodeMap['ident'], owner: NodeMap['fn']) {
+	function localBinding(node: NodeMap['ident'], owner: NodeMap['fn'], context: ExpressionContext) {
 		const seen = new Set<Node>();
 		while (!seen.has(node)) {
 			seen.add(node);
 			const def = node.symbol.definition;
 			if (def?.kind !== 'def' || definitionOwners.get(def) !== owner) return;
-			if (def.value.kind !== 'ident') return { node, value: def.value };
-			node = def.value;
+			const value = unwrapSingleton(def.value, context);
+			if (value?.kind !== 'ident') return { node, value };
+			node = value;
 		}
 	}
 
 	function returnedRecordSource(owner: NodeMap['fn'], context: ExpressionContext, constructor?: NodeMap['call']) {
-		const last = returnedValue(owner);
-		const call = last?.kind === 'ident' ? localBinding(last, owner)?.value : last;
+		const last = unwrapSingleton(returnedValue(owner), context);
+		const call = last?.kind === 'ident' ? localBinding(last, owner, context)?.value : last;
 		if (call?.kind !== 'call' || (constructor && constructor !== call)) return;
-		const [callee, args] = call.children;
+		const [callee, argument] = call.children;
+		const args = unwrapSingleton(argument, context);
 		if (callee.kind !== 'typeident' || args?.kind !== 'ident') return;
 		const target = typeOf(callee.symbol, context.environment);
 		if (target.kind !== 'type' || target.family !== 'data' || hasHandle(target)) return;
-		const source = localBinding(args, owner);
-		if (source && ownableExpr(source.value, context)) return source.node;
+		const source = localBinding(args, owner, context);
+		if (source?.value && ownableExpr(source.value, context)) return source.node;
 	}
 
 	function movedRecordSource(call: NodeMap['call'], context: ExpressionContext) {
-		const args = call.children[1];
+		const args = unwrapSingleton(call.children[1], context);
 		const def = args?.kind === 'ident' && args.symbol.definition;
 		const owner = def && def.kind === 'def' && definitionOwners.get(def);
 		if (owner) return returnedRecordSource(owner, context, call);
