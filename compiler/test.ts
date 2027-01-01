@@ -10038,6 +10038,44 @@ main { wide(100000, 0) >> out }`,
 		});
 	});
 
+	s.test('mutable captures in inline pipe calls reject overlapping non-copy arguments', (a: TestApi) => {
+		const inspect = "inspect = (b: var Buffer<String>, value: String) { set(b,0,'new'); value >> out };";
+		const init = "b = Buffer<String>(1); set(b,0,'old');";
+		for (const [setup, value] of [['', 'get(b,$)'], ['alias = get(b,0);', 'alias']] as const) {
+			const call = `inspect(b,${value})`;
+			for (const body of [call.replace('$', '0'), `0 >> { ${call}; done }`]) {
+				const result = Program().compile(`${inspect} main { ${init} ${setup} ${body} }`);
+				a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 2']);
+				a.equal(result.bytes, undefined);
+			}
+		}
+		for (const source of [
+			`${inspect} main { ${init} c = Buffer<String>(1); set(c,0,'other'); 0 >> { inspect(b,get(c,$)); done } }`,
+			`inspect = (b: var Buffer<Int32>, value: Int32) { set(b,0,2); value >> out };
+main { b = Buffer<Int32>(1); set(b,0,1); 0 >> { inspect(b,get(b,$)); done } }`,
+		]) {
+			const result = Program().compile(source);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+		}
+	});
+
+	s.test('uninstantiated generic pipe blocks still reject shared captures', a => {
+		const result = Program().compile('export wrap = <T>(b: Buffer<T>, x: T) { 0 >> { set(b,0,x); done } }; main { }');
+		a.equalValues(result.errors.map(e => e.message), ['cannot mutably borrow shared binding "b"']);
+		a.equal(result.bytes, undefined);
+	});
+
+	s.test('inline capture overlap uses the specialized element type', a => {
+		for (const [type, value] of [['Int32', '1'], ['String', "'old'"]] as const) {
+			const result = Program().compile(`inspect = <T>(b: var Buffer<T>, value: T) { set(b,0,value) };
+wrap = <T>(b: var Buffer<T>) { 0 >> { inspect(b,get(b,$)); done } };
+main { b = Buffer<${type}>(1); set(b,0,${value}); wrap(b) }`);
+			a.equalValues(result.errors.map(e => e.message), type === 'Int32' ? [] : ['mutable borrow of "b" overlaps argument 2']);
+			a.equal(!!result.bytes, type === 'Int32');
+		}
+	});
+
 	s.test('inline pipe calls check captured buffers independently of the input', (a: TestApi) => {
 		const read = Program().compile('export f = (b: Buffer<Int32>) { 0 >> { length(b) >> out; done } }; main { }');
 		a.equalValues(read.errors, []);

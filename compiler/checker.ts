@@ -640,9 +640,7 @@ export function checker({
 			argTypes = bound.arguments.map(arg => arg ? resolveArg(arg) : BT.Unknown);
 			if (!argTypes.some(isTypeParam)) {
 				if (!intrinsic) checkCallArgs(chosen, argTypes, node, bound.arguments, true);
-				if (needsSpecializedBorrowCheck(fn, callee))
-					checkMutableCallArgs(chosen, node, bound.arguments, threadArgCount, true, resolve);
-				else checkDeferredMutableArgs(chosen, node, bound.arguments, threadArgCount, resolve);
+				checkDeferredMutableArgs(fn, chosen, node, bound.arguments, threadArgCount, resolve);
 			}
 			if (ordinaryCall) return;
 		} else argTypes = callArgumentTypes(chosen, actual, resolveArg);
@@ -894,12 +892,16 @@ export function checker({
 	}
 
 	function checkDeferredMutableArgs(
+		target: SymbolMap['function'],
 		fn: SymbolMap['function'],
 		node: NodeMap['call'],
 		args: readonly (Node | undefined)[],
 		threadArgCount: number,
 		resolve: typeof resolver,
 	) {
+		const stage = deferredStageCalls.get(node);
+		if (stage || needsSpecializedBorrowCheck(target, node.children[0]))
+			return checkMutableCallArgs(fn, node, args, threadArgCount, !stage, resolve, stage);
 		for (let i = threadArgCount; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const initializer = deferredInitializer(args[i]);
@@ -988,10 +990,11 @@ export function checker({
 		threadArgCount = 0,
 		deferOverlap = false,
 		resolve = resolver,
+		stage?: NodeMap['fn'],
 	): void {
 		if (fn.parameters?.some(param => param.ownership === 'var') && args.some(arg => arg && (arg.kind === '?' || isCallSite(arg)))) {
-			pendingMutableBorrows.push(() => checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve));
-		} else checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve);
+			pendingMutableBorrows.push(() => checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve, stage));
+		} else checkMutableRoots(fn, node, args, threadArgCount, deferOverlap, resolve, stage);
 	}
 
 	function checkMutableRoots(
@@ -1001,11 +1004,16 @@ export function checker({
 		threadArgCount: number,
 		deferOverlap: boolean,
 		resolve: typeof resolver,
+		stage?: NodeMap['fn'],
 	): void {
 		const roots = new Map<Symbol, number>();
 		for (let i = 0; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const arg = args[i];
+			if (stage) {
+				const root = fieldRoot(arg);
+				if (root?.kind !== 'ident' || stage.parameters?.some(p => p.symbol === root.symbol)) continue;
+			}
 			for (const root of mutableArgRoots(arg, node, i < threadArgCount, resolve)) {
 				if (roots.has(root))
 					error(
@@ -2956,6 +2964,7 @@ export function checker({
 			error('cannot embed borrowed result — record members own their values', member);
 	}
 
+	const deferredStageCalls = new Map<NodeMap['call'], NodeMap['fn']>();
 	const stageCalls = new Map<NodeMap['call'], NodeMap['fn'] | undefined>();
 
 	function checkStageBodyOwnership(node: Node, stage: NodeMap['fn'], borrowed: boolean, threadStage = false): void {
@@ -2979,15 +2988,13 @@ export function checker({
 		if (!target) return;
 		const fn = selectCallFunction(target, actual);
 		if (!fn?.parameters?.some(p => p.ownership === 'var')) return;
-		if (target.overloads && callArgumentTypes(fn, actual).some(isTypeParam)) return;
 		const args = bindCallArguments(fn.parameters, argumentNodes(actual));
-		if (!stage) return checkMutableCallArgs(fn, node, args.arguments);
-		for (const [i, parameter] of fn.parameters.entries()) {
-			if (parameter.ownership !== 'var') continue;
-			const root = fieldRoot(args.arguments[i]);
-			if (root?.kind === 'ident' && !stage.parameters?.some(p => p.symbol === root.symbol))
-				mutableArgRoot(args.arguments[i], node, false, resolver);
+		if ((stage || target.overloads) && callArgumentTypes(fn, actual).some(isTypeParam)) {
+			if (stage) deferredStageCalls.set(node, stage);
+			if (!target.overloads) checkMutableRoots(fn, node, args.arguments, 0, true, resolver, stage);
+			return;
 		}
+		checkMutableCallArgs(fn, node, args.arguments, 0, false, resolver, stage);
 	}
 
 	function requireBoolCond(cond: Node, resolve = resolver) {
