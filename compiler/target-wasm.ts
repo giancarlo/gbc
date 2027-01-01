@@ -1146,7 +1146,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	const fnNodeBySym = new Map<GbcSymbol, NodeMap['fn']>();
 	const builderSym = new Map<number, GbcSymbol>();
 	const spliceByBuilder = new Map<FuncBuilder, SerialObject>();
-	const ownership = preparation.createOwnership(root, !!hostExports);
+	const ownership = preparation.createOwnership(!!hostExports);
 	type EmissionType = Extract<ResolvedType, { family: 'emission' }>;
 
 	function resolvedEmissionType(sym: SymbolMap['function'], typeArgs = environment.typeArguments): EmissionType | undefined {
@@ -3949,6 +3949,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 		node: NodeMap['call'],
 	): Type {
+		const arm = ownership.findRecordArm(target, args, preparation.semantic, arg => inferType(arg, fn));
+		if (arm) return compileTemplateCall(arm, args, fn);
 		const visible = Object.keys(target.members).filter(
 			k => k !== '__trace',
 		);

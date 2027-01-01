@@ -56,14 +56,14 @@ export class LinkedBorrows {
 
 export function interpolationErrors(root: Node, { conflicts }: LinkedBorrows): CompilerError[] {
 	if (!conflicts.length) return [];
-	let findCtorArm: ReturnType<typeof createCtorLookup> | undefined;
+	let findCtorArm: ReturnType<typeof createCtorLookup>['findCtorArm'] | undefined;
 	const errors: CompilerError[] = [];
 	for (const { input, diagnostic } of conflicts) {
 		if (input.kind === 'type' && input.family === 'string') {
 			errors.push(diagnostic);
 			continue;
 		}
-		findCtorArm ??= createCtorLookup(root);
+		findCtorArm ??= createCtorLookup(root).findCtorArm;
 		const target = findCtorArm('String', input, symbol => symbol.type ?? BT.Unknown)?.symbol;
 		if (target && target.returnOwnership !== 'own' && (target.returnBorrowOrigins?.includes(0) ?? true))
 			errors.push(diagnostic);
@@ -78,17 +78,24 @@ export function checker({
 	linkedBorrows,
 	outputSymbol,
 	root,
+	linkedRoot = root,
 	errors,
 }: {
 	linkedBorrows?: LinkedBorrows;
 	outputSymbol?: Symbol;
 	root: Node;
+	linkedRoot?: Node;
 	errors: CompilerError[];
 }) {
+	const { findRecordArm } = createCtorLookup(linkedRoot);
 	const borrows = linkedBorrows ?? new LinkedBorrows();
 	const { conflicts, stages, stageSources, stageInputs } = borrows;
 	const nestedStageInputs = new Map<NodeMap['fn'], NodeMap['$']>();
-	const semantic = createSemanticContext(false, undefined, stageInputs);
+	function resolveConstructor(call: NodeMap['call'], resolve: (node: Node) => Type): SymbolMap['function'] | undefined {
+		const [callee, args] = call.children;
+		if (callee.kind === 'typeident') return findRecordArm(callee.symbol.type, args, semantic, resolve)?.symbol;
+	}
+	const semantic = createSemanticContext(false, undefined, stageInputs, resolveConstructor);
 	const {
 		borrowOrigins,
 		setNodeType,
@@ -655,6 +662,7 @@ export function checker({
 	function checkDataCtorArg(
 		target: ResolvedType & { family: 'data' },
 		node: NodeMap['call'],
+		resolve: typeof resolver,
 	) {
 		const visible = Object.keys(target.members).filter(
 			k => !isOpaqueSlot(k),
@@ -675,7 +683,7 @@ export function checker({
 			);
 			return;
 		}
-		const at = resolver(args);
+		const at = resolve(args);
 		if (
 			at.kind === 'type' &&
 			at.family !== 'unknown' &&
@@ -693,7 +701,9 @@ export function checker({
 		if (callee.kind !== 'typeident' || callee.symbol === BufferSymbol) return;
 		const type = callee.symbol.type;
 		if (type.kind !== 'type') return;
-		if (type.family === 'buffer') {
+		if (type.family === 'data' && !threadStage && !checkedConstructors.has(node)) {
+			if (args?.kind === ',' || resolveConstructor(node, resolve)) checkCall(node);
+		} else if (type.family === 'buffer') {
 			if (!args || args.kind === ',') {
 				error(`Buffer<T>(capacity) takes a single Int32 capacity`, node);
 				return;
@@ -799,11 +809,12 @@ export function checker({
 	function checkRedundantCtor(
 		target: ResolvedType,
 		node: NodeMap['call'],
+		resolve = resolver,
 	): void {
 		if (target.family === 'buffer') return;
 		const args = node.children[1];
 		if (!args || args.kind === ',') return;
-		const argument = resolver(args);
+		const argument = resolve(args);
 		if (argument !== target) return;
 		error(
 			`Redundant type constructor \`${target.name}\`; the argument is already \`${target.name}\`.`,
@@ -842,7 +853,7 @@ export function checker({
 		if (checkedSpecializations.has(id)) return;
 		checkedSpecializations.add(id);
 		const bindings = callTypeBindings(fn, args);
-		const concrete = createSemanticContext(true, bindings, stageInputs);
+		const concrete = createSemanticContext(true, bindings, stageInputs, resolveConstructor);
 		const { resolver: resolve, setNodeType: setConcreteType } = concrete;
 		const contexts = elementContexts.get(template) ?? [];
 		contexts.push(concrete);
@@ -894,6 +905,23 @@ export function checker({
 		return resolve === resolver || (intrinsic && !fn.parameters?.some(parameter => parameter.ownership === 'var'));
 	}
 
+	function checkRecordConstructor(node: NodeMap['call'], resolve: typeof resolver) {
+		const [callee, args] = node.children;
+		if (callee.kind !== 'typeident') return;
+		const type = callee.symbol.type;
+		if (type.kind !== 'type' || type.family !== 'data') return;
+		if (resolve === resolver) {
+			if (checkedConstructors.has(node)) return resolveConstructor(node, resolve);
+			checkedConstructors.add(node);
+		}
+		if (argumentNodes(args).some(arg => isTypeParam(resolve(itemValue(arg))))) return;
+		checkRedundantCtor(type, node, resolve);
+		const arm = resolveConstructor(node, resolve);
+		if (arm) return arm;
+		if (args?.kind === ',') error(`No matching overload for ${type.name}`, node);
+		else checkDataCtorArg(type, node, resolve);
+	}
+
 	function specializeCall(
 		node: NodeMap['call'],
 		resolve: typeof resolver,
@@ -901,9 +929,9 @@ export function checker({
 		threadArgCount = 0,
 	) {
 		const [callee, actual] = node.children;
-		const fn = resolveType(callee);
-		if (fn?.kind !== 'function') return;
 		const resolveArg = resolveThreadArg ?? resolve;
+		const fn = callee.kind === 'typeident' ? checkRecordConstructor(node, resolveArg) : resolveType(callee);
+		if (fn?.kind !== 'function') return;
 		const chosen = selectCallFunction(fn, actual, resolveArg);
 		if (!chosen) return;
 		if (resolveThreadArg && rejectZeroArityArguments(chosen, actual)) return 'rejected' as const;
@@ -964,6 +992,8 @@ export function checker({
 	}
 
 	const checkedRecords = new WeakSet<Node>();
+	const checkedConstructors = new WeakSet<Node>();
+	const constructorSpecializations = new Set<typeof resolver>();
 
 	function checkArgumentOperands(node: Node): void {
 		if (node.kind === 'data') {
@@ -971,7 +1001,7 @@ export function checker({
 			checkedRecords.add(node);
 		}
 		if (node.kind === '->') return checkThread(node);
-		if (node.kind === 'call' && node.children[0].kind !== 'typeident') {
+		if (node.kind === 'call' && (node.children[0].kind !== 'typeident' || resolveConstructor(node, resolver))) {
 			checkCall(node);
 			return;
 		}
@@ -998,6 +1028,10 @@ export function checker({
 					error('cannot construct an opaque value', node);
 					return;
 				}
+				if (fn.family === 'data') {
+					const arm = checkRecordConstructor(node, resolver);
+					return arm && checkFunctionCall(node, arm, threadArgCount);
+				}
 				checkRedundantCtor(fn, node);
 				if (calleeNode.symbol === BufferSymbol) {
 					error(
@@ -1006,7 +1040,6 @@ export function checker({
 					);
 				} else if (fn.family === 'buffer') return;
 				else if (fn.family === 'vector') checkEach(argumentNodes(node.children[1]));
-				else if (fn.family === 'data') checkDataCtorArg(fn, node);
 				else if (isNumericType(fn)) {
 					const args = node.children[1];
 					if (args && args.kind !== ',') checkArgumentOperands(args);
@@ -1080,6 +1113,7 @@ export function checker({
 		const resolve = specialized ?? resolver;
 		let deferred = specialized === resolver;
 		function resolveCall(call: NodeMap['call']) {
+			if (call.children[0].kind === 'typeident') return resolveConstructor(call, resolve);
 			const fn = semantic.resolveFunctionType(call.children[0]);
 			if (!fn) return;
 			const chosen = selectCallFunction(fn, call.children[1], resolve) ?? fn;
@@ -1185,6 +1219,10 @@ export function checker({
 		threadArgCount: number,
 		resolve: typeof resolver,
 	) {
+		if (node.children[0].kind === 'typeident') {
+			constructorSpecializations.add(resolve);
+			return checkMutableCallArgs(fn, node, args, threadArgCount, false, resolve);
+		}
 		const stage = deferredStageCalls.get(node);
 		const checkOverlap = stage || (!threadArgCount && !inlineCalls.has(node) && fn.parameters?.some(param => param.ownership === 'var') &&
 			args.some(arg => arg && isTypeParam(resolver(arg))));
@@ -1937,14 +1975,15 @@ export function checker({
 	function walkEmbeds(
 		value: Node,
 		owned: ReadonlySet<Symbol> | undefined,
+		context: typeof semantic,
 		onMove: (sym: Symbol, position: Position, paths: Set<string>) => void,
 	): void {
 		if (value.kind !== 'data' && value.kind !== '?' && value.kind !== '??' && value.kind !== 'call') return;
 		const moves = new Map<Symbol, { position: Position; paths: Set<string> }>();
 
 		function recordArgument(node: Node) {
-			if (node.kind !== 'call' || node.children[0].kind !== 'typeident') return;
-			const type = resolver(node);
+			if (node.kind !== 'call' || node.children[0].kind !== 'typeident' || context.effectiveCallFunction(node)) return;
+			const type = context.resolver(node);
 			if (type.kind === 'type' && type.family === 'data') return node.children[1];
 		}
 
@@ -1972,15 +2011,15 @@ export function checker({
 				return;
 			}
 			if (!field) return;
-			if (node.kind !== 'ident') return owned && checkEmbeddedBorrow(node);
+			if (node.kind !== 'ident') return owned && checkEmbeddedBorrow(node, context);
 			recordMember(node, seen, field);
 		}
 
 		function recordMember(node: NodeMap['ident'], seen: Set<Symbol>, field: string) {
-			const type = resolver(node);
+			const type = context.resolver(node);
 			if (!requiresOwner(type)) return;
 			const symbol = node.symbol;
-			const outerOwner = hasHandle(type) && bindingOwnership(symbol) === 'own';
+			const outerOwner = hasHandle(type) && bindingOwnership(symbol, context.effectiveCallFunction) === 'own';
 			const name = symbol.name ?? '';
 			if (owned && seen.has(symbol))
 				error(`"${name}" is embedded twice — a record member owns its value`, node);
@@ -2021,8 +2060,9 @@ export function checker({
 		node: NodeMap['call'],
 		owned: Set<Symbol>,
 		moved: Map<Symbol, Move>,
+		context: typeof semantic,
 	): void {
-		const fn = effectiveCallFunction(node);
+		const fn = context.effectiveCallFunction(node);
 		if (!fn) return;
 		const args = bindCallArguments(fn.parameters ?? [], argumentNodes(node.children[1])).arguments;
 		const seenExclusive = new Set<Symbol>();
@@ -2032,12 +2072,12 @@ export function checker({
 			const mode = fn.parameters?.[i]?.ownership;
 			if (!arg || (arg.kind !== 'ident' && mode !== 'own')) continue;
 			if (mode === 'own')
-				walkEmbeds(arg, owned, (symbol, position) => moved.set(symbol, consumingMove(node, fn, i, position)));
-			const type = resolver(arg);
+				walkEmbeds(arg, owned, context, (symbol, position) => moved.set(symbol, consumingMove(node, fn, i, position)));
+			const type = context.resolver(arg);
 			const heap = requiresOwner(type);
 			if (!heap || hasHandle(type)) continue;
 			if (arg.kind !== 'ident') {
-				const ownership = expressionOwnership(arg);
+				const ownership = expressionOwnership(arg, context.effectiveCallFunction);
 				if (ownership === 'borrow' || ownership === 'var')
 					error('cannot move borrowed result into an `own` parameter', arg);
 				continue;
@@ -2064,34 +2104,35 @@ export function checker({
 		n: Node,
 		owned: Set<Symbol>,
 		moved: Map<Symbol, Move>,
+		context: typeof semantic,
 	): void {
 		if (n.kind === 'fn' || n.kind === 'main' || n.kind === 'test') return;
 		if (n.kind === '->') {
 			let carrier: Node = n.children[0];
-			markConsumingMoves(carrier, owned, moved);
+			markConsumingMoves(carrier, owned, moved, context);
 			for (let i = 1; i < n.children.length; i++) {
 				const stage = n.children[i];
 				if (!stage || stage.kind !== 'call') continue;
 				const call = threadCall(stage, carrier, i === 1);
-				markCallMoves(call, owned, moved);
+				markCallMoves(call, owned, moved, context);
 				const args = stage.children[1];
-				if (args) markConsumingMoves(args, owned, moved);
-				const emission = callEmissionType(call);
+				if (args) markConsumingMoves(args, owned, moved, context);
+				const emission = context.callEmissionType(call);
 				if (!emission || classifyEmission(emission).cardinality !== 'zero')
 					carrier = call;
 			}
 			return;
 		}
-		if (n.kind === 'call') markCallMoves(n, owned, moved);
+		if (n.kind === 'call') markCallMoves(n, owned, moved, context);
 		for (const k of childNodes(n)) {
-				if (k) markConsumingMoves(k, owned, moved);
+				if (k) markConsumingMoves(k, owned, moved, context);
 		}
 	}
-	function escapingBorrow(value: Node, owned: ReadonlySet<Symbol>): boolean {
-		if (value.kind === '?') return value.children.slice(1).some(branch => !!branch && escapingBorrow(branch, owned));
-		if (isCopyType(resolver(value))) return false;
-		const mode = expressionOwnership(value);
-		return (mode === 'borrow' || mode === 'var') && borrowOrigins(value).some(root =>
+	function escapingBorrow(value: Node, owned: ReadonlySet<Symbol>, context: typeof semantic): boolean {
+		if (value.kind === '?') return value.children.slice(1).some(branch => !!branch && escapingBorrow(branch, owned, context));
+		if (isCopyType(context.resolver(value))) return false;
+		const mode = expressionOwnership(value, context.effectiveCallFunction);
+		return (mode === 'borrow' || mode === 'var') && context.borrowOrigins(value).some(root =>
 			root.kind === 'call' || root.kind === 'interp' || root.kind === 'data' || root.kind !== 'static' && owned.has(root));
 	}
 
@@ -2269,7 +2310,7 @@ export function checker({
 				const target = effectiveCallFunction(call);
 				const [callee, args] = call.children;
 				const raw = argumentNodes(args);
-				if (!target || callee.kind === 'typeident') return construct(call, state);
+				if (!target) return construct(call, state);
 				if (callee.kind === 'ident' && callee.symbol === outputSymbol &&
 					raw.some(arg => isNativeHandle(arg === carrier && initial ? initial.type : typeOf(arg))))
 					error('cannot inspect an opaque NativeHandle', call);
@@ -2516,7 +2557,7 @@ export function checker({
 							const value = visit(field, state);
 							if (!value) {
 								ordinaryUse(field, state);
-								if (hasHandle(type)) checkEmbeddedBorrow(field, typeOf(field));
+								if (hasHandle(type)) checkEmbeddedBorrow(field, semantic, typeOf(field));
 								continue;
 							}
 							if (!value.own) error('cannot store a borrowed NativeHandle value', field);
@@ -2751,7 +2792,7 @@ export function checker({
 				if (!block.statements) continue;
 				if (block.kind === 'test')
 					for (const s of block.statements)
-						if (s.kind === 'def') walkEmbeds(s.value, undefined, (m, _, paths) =>
+						if (s.kind === 'def') walkEmbeds(s.value, undefined, semantic, (m, _, paths) =>
 							embeddedLocations.set(m, { root: s.symbol, paths }));
 				for (const context of elementContexts.get(block) ?? [semantic])
 					checkElementBorrows(block.statements, context);
@@ -2759,7 +2800,7 @@ export function checker({
 		}
 	}
 
-	function checkMoves(node: Block): void {
+	function checkMoves(node: Block, context: typeof semantic): void {
 		if (!node.statements) return;
 		const owned = new Set<Symbol>(
 			(node.kind === 'fn' ? node.parameters : undefined)
@@ -2770,9 +2811,9 @@ export function checker({
 		const borrowed = new Map<BorrowOrigin, ReadonlySet<Symbol>>();
 		for (const s of node.statements) {
 			flagMovedUses(s, moved, borrowed);
-			markConsumingMoves(s, owned, moved);
+			markConsumingMoves(s, owned, moved, context);
 			if (s.kind === 'def') {
-				walkEmbeds(s.value, owned, (m, _, paths) => {
+				walkEmbeds(s.value, owned, context, (m, _, paths) => {
 					embeddedLocations.set(m, { root: s.symbol, paths });
 					owned.delete(m);
 					borrowed.set(m, new Set([s.symbol]));
@@ -2780,12 +2821,12 @@ export function checker({
 					members.push(m);
 					embeddedMembers.set(s.symbol, members);
 				});
-				const roots = borrowOrigins(s.value);
-				if (ownedHere(s)) {
+				const roots = context.borrowOrigins(s.value);
+				if (ownedHere(s, context.effectiveCallFunction)) {
 					owned.add(s.symbol);
 					for (const root of roots)
 						if (root.kind !== 'variable' && root.kind !== 'static') borrowed.set(root, new Set([s.symbol]));
-				} else if (!isCopyType(resolver(s.value))) {
+				} else if (!isCopyType(context.resolver(s.value))) {
 					borrowed.set(s.symbol, new Set(roots.flatMap(root => [...(borrowed.get(root) ?? (root.kind === 'variable' ? [root] : []))])));
 				}
 			} else if (s.kind === 'next') {
@@ -2801,10 +2842,10 @@ export function checker({
 						position: v,
 						context: 'with `next`',
 					});
-				else if (escapingBorrow(v, owned))
+				else if (escapingBorrow(v, owned, context))
 					error('cannot emit borrowed result — it borrows a value that dies with this block', v);
 				else
-					walkEmbeds(v, owned, (m, position) => {
+					walkEmbeds(v, owned, context, (m, position) => {
 						owned.delete(m);
 						moved.set(m, {
 							position,
@@ -2813,7 +2854,7 @@ export function checker({
 				});
 			}
 		}
-		checkDeclaredOwnedReturn(node, owned);
+		checkDeclaredOwnedReturn(node, owned, context);
 	}
 
 	function checkDeclaredOwnedReturn(
@@ -2822,6 +2863,7 @@ export function checker({
 			symbol?: SymbolMap['function'];
 		},
 		owned: Set<Symbol>,
+		context: typeof semantic,
 	): void {
 		const fn = node.symbol;
 		if (fn?.returnOwnerships) {
@@ -2833,14 +2875,14 @@ export function checker({
 			fn.returnOwnerships.forEach((ownership, index) => {
 				const value = values[index];
 				if (ownership === 'own' && value)
-					checkOwnedReturn(value, owned, fn);
+					checkOwnedReturn(value, owned, fn, context);
 			});
 			return;
 		}
 		if (fn?.returnOwnership !== 'own') return;
 		const statements = node.statements;
 		const tail = statements?.[statements.length - 1];
-		if (tail) checkOwnedReturn(tail, owned, fn);
+		if (tail) checkOwnedReturn(tail, owned, fn, context);
 	}
 
 	let handles = false;
@@ -2899,21 +2941,22 @@ export function checker({
 		node: NodeMap['->'],
 		owned: Set<Symbol>,
 		fn: SymbolMap['function'],
+		context: typeof semantic,
 	): void {
 		let carrier: Node = node.children[0];
 		for (let i = 1; i < node.children.length; i++) {
 			const stage = node.children[i];
 			if (!stage || stage.kind !== 'call') continue;
 			const call = threadCall(stage, carrier, i === 1);
-			const emission = callEmissionType(call);
+			const emission = context.callEmissionType(call);
 			if (!emission) continue;
 			const classification = classifyEmission(emission);
 			if (classification.cardinality === 'zero') continue;
 			if (classification.mayEmitVoid)
-				checkOwnedReturn(carrier, owned, fn);
+				checkOwnedReturn(carrier, owned, fn, context);
 			carrier = call;
 		}
-		checkOwnedReturn(carrier, owned, fn);
+		checkOwnedReturn(carrier, owned, fn, context);
 	}
 
 	function ownedUnionStage(stage: Node): boolean {
@@ -2927,24 +2970,25 @@ export function checker({
 		input: Node,
 		owned: Set<Symbol>,
 		fn: SymbolMap['function'],
+		context: typeof semantic,
 	): void {
 		const node = collapsedValue(input);
 		if (node.kind === 'next') {
 			const value = node.children?.[0];
-			if (value) checkOwnedReturn(value, owned, fn);
+			if (value) checkOwnedReturn(value, owned, fn, context);
 			return;
 		}
 		if (node.kind === '?') {
-			checkOwnedReturn(node.children[1], owned, fn);
+			checkOwnedReturn(node.children[1], owned, fn, context);
 			const alternate = node.children[2];
-			if (alternate) checkOwnedReturn(alternate, owned, fn);
+			if (alternate) checkOwnedReturn(alternate, owned, fn, context);
 			return;
 		}
 		if (node.kind === '->') {
-			checkOwnedThreadReturn(node, owned, fn);
+			checkOwnedThreadReturn(node, owned, fn, context);
 			return;
 		}
-		const type = resolver(node);
+		const type = context.resolver(node);
 		if (!requiresOwner(type) || hasHandle(type)) return;
 		if (type.kind === 'type' && type.family === 'union' && node.kind === '>>') {
 			const last = node.children.at(-1);
@@ -2954,8 +2998,8 @@ export function checker({
 		if (['string', 'interp', 'data', '/', '%'].includes(node.kind))
 			return;
 		if (node.kind === 'call') {
-			if (effectiveCallFunction(node)?.returnOwnership === 'own') return;
-			if (node.children[0].kind === 'typeident') return;
+			const target = context.effectiveCallFunction(node);
+			if (target ? target.returnOwnership === 'own' : node.children[0].kind === 'typeident') return;
 		}
 		error(
 			`function "${fn.name ?? ''}" declares an \`own\` result but emits a borrowed value`,
@@ -3572,11 +3616,11 @@ export function checker({
 			error('cannot move shared borrow into `own` stage', stage);
 	}
 
-	function checkEmbeddedBorrow(member: Node, type = resolver(member)) {
+	function checkEmbeddedBorrow(member: Node, context = semantic, type = context.resolver(member)) {
 		if (!requiresOwner(type)) return;
-		const mode = expressionOwnership(member);
+		const mode = expressionOwnership(member, context.effectiveCallFunction);
 		if (mode === 'borrow' && member.kind === 'call' && type.kind === 'type' && type.family === 'union' &&
-			argumentNodes(member.children[1]).every(arg => isCopyType(resolver(arg)))) return;
+			argumentNodes(member.children[1]).every(arg => isCopyType(context.resolver(arg)))) return;
 		if (mode === 'borrow' || mode === 'var')
 			error('cannot embed borrowed result — record members own their values', member);
 	}
@@ -4165,7 +4209,12 @@ export function checker({
 					for (const context of specializedValues.get(node) ?? [semantic])
 						checkNestedMutations(node, bound, context);
 			if (!linkedBorrows) errors.push(...interpolationErrors(root, borrows));
-			for (const block of ownershipBlocks) checkMoves(block);
+			for (const block of ownershipBlocks) {
+				const contexts = elementContexts.get(block);
+				if (contexts?.some(context => constructorSpecializations.has(context.resolver)))
+					for (const context of contexts) checkMoves(block, context);
+				else checkMoves(block, semantic);
+			}
 			checkBlockLoans();
 			if (handles) checkHandleOwnership();
 			for (const validate of pendingBounds) validate();

@@ -1229,6 +1229,7 @@ export function createSemanticContext(
 	readOnly = false,
 	typeArguments = EMPTY_BINDINGS,
 	stageInputs?: WeakMap<Node, SymbolMap['variable']>,
+	resolveConstructor?: (call: NodeMap['call'], resolve: (node: Node) => Type) => SymbolMap['function'] | undefined,
 ) {
 	const nodeTypes = new WeakMap<Node, Type>();
 	const pipeInputs = new WeakMap<Node | Symbol, Node>();
@@ -1342,6 +1343,10 @@ export function createSemanticContext(
 		return [...new Set(indices.flatMap(index => expand(index)))];
 	}
 
+	function freshCall(node: NodeMap['call'], target: SymbolMap['function'] | undefined) {
+		return target ? target.returnOwnership === 'own' : node.children[0].kind === 'typeident';
+	}
+
 	function borrowBindingOrigins(symbol: Symbol, resolveCall: BorrowCallResolver = effectiveCallFunction, visit?: (node: Node) => void, seen = new Set<Symbol>(), scope?: BorrowScope): BorrowOrigin[] {
 		if (symbol.kind !== 'variable') return [staticBorrowOrigin];
 		if (seen.has(symbol)) return [];
@@ -1350,7 +1355,7 @@ export function createSemanticContext(
 		if (definition?.kind !== 'def') return [symbol];
 		const value = definition.value;
 		if (value.kind === 'interp' || value.kind === 'data' ||
-			value.kind === 'call' && (value.children[0].kind === 'typeident' || resolveCall(value)?.returnOwnership === 'own'))
+			value.kind === 'call' && freshCall(value, resolveCall(value)))
 			return [symbol];
 		return borrowOrigins(value, resolveCall, visit, seen, scope);
 	}
@@ -1358,9 +1363,8 @@ export function createSemanticContext(
 	function borrowCallOrigins(node: NodeMap['call'], resolveCall: BorrowCallResolver, visit: ((node: Node) => void) | undefined, seen: Set<Symbol>, scope?: BorrowScope): BorrowOrigin[] {
 		const emitted = scope?.get(node);
 		if (emitted) return emitted();
-		if (node.children[0].kind === 'typeident') return [node];
 		const target = resolveCall(node);
-		if (target?.returnOwnership === 'own') return [node];
+		if (freshCall(node, target)) return [node];
 		const type = resolver(node);
 		if (target?.returnOwnership !== 'var' && type.kind === 'type' && type.family !== 'unknown' && !isHeapType(type)) return [staticBorrowOrigin];
 		const values = target ? returnedArguments(target, node.children[1]) ?? [] : argumentNodes(node.children[1]);
@@ -1386,6 +1390,10 @@ export function createSemanticContext(
 				: { ...stage, kind: 'call', children: [stage, carrier] };
 			const emission = callEmissionType(call);
 			if (emission && classifyEmission(emission).cardinality === 'zero') continue;
+			const callee = call.children[0];
+			if (stage.kind === 'call' && callee.kind === 'typeident' &&
+				callee.symbol.type.kind === 'type' && callee.symbol.type.family === 'data' && freshCall(call, resolveCall(call)))
+				scope = new Map(outer).set(call, () => [stage]);
 			if (stage.kind === 'fn' && !stage.parameters?.length) {
 				const source = carrier, prior = scope;
 				let origins: BorrowOrigin[] | undefined;
@@ -1461,6 +1469,7 @@ export function createSemanticContext(
 	}
 
 	function effectiveCallFunction(node: NodeMap['call']): SymbolMap['function'] | undefined {
+		if (node.children[0].kind === 'typeident') return resolveConstructor?.(node, resolver);
 		const fn = resolveFunctionType(node.children[0]);
 		if (!fn) return undefined;
 		return selectCallFunction(fn, node.children[1]) ?? fn;
@@ -1815,11 +1824,13 @@ export function createSemanticContext(
 
 	function callEmissionType(node: NodeMap['call']): EmissionShape | undefined {
 		const callee = node.children[0];
+		if (callee.kind === 'typeident' && callee.symbol.type.kind === 'type' && callee.symbol.type.family === 'data')
+			return fixedEmissionShape([callee.symbol.type]);
 		if (callee.kind === 'typeident' && isNumericType(callee.symbol.type)) {
 			const type = callReturnType(node);
 			if (type) return fixedEmissionShape([type]);
 		}
-		const fn = resolveFunctionType(node.children[0]);
+		const fn = resolveFunctionType(callee);
 		if (!fn) return undefined;
 		const args = callArgumentTypes(fn, node.children[1]);
 		const target = selectOverload(fn.overloads ?? [], args) ?? fn;

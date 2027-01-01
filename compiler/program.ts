@@ -200,6 +200,7 @@ function loadModule(
 	extraTypes?: Record<string, TypeSymbol>,
 	parseOptions?: ParseOptions,
 	linkedBorrows?: LinkedBorrows,
+	definitions?: readonly Node[],
 ): Module {
 	const symbolTable = ProgramSymbolTable();
 	const typesTable = TypesSymbolTable();
@@ -213,7 +214,7 @@ function loadModule(
 	const module = { root, scope, errors: api.errors };
 	rejectGlobalRedefinitions(symbolTable, scope, api.errors);
 	if (!api.errors.length)
-		checker({ root, linkedBorrows, errors: api.errors, outputSymbol: extraSymbols?.out }).run();
+		checker({ root, linkedRoot: prepareProgram(root, definitions).linkedRoot, linkedBorrows, errors: api.errors, outputSymbol: extraSymbols?.out }).run();
 	normalizeErrors(api.errors);
 	typesTable.pop(typeScope);
 	symbolTable.pop(scope);
@@ -507,7 +508,7 @@ function createModuleLoader(
 					mod = loadModule(src, baseSymbols, baseTypes, {
 						loader,
 						module: true,
-					}, linkedBorrows);
+					}, linkedBorrows, moduleDefs);
 				} finally {
 					ctxStack.pop();
 				}
@@ -1056,8 +1057,8 @@ export function Program(options?: ProgramOptions) {
 		return { root, scope, errors: api.errors };
 	}
 
-	function checkProgram(parsed: ReturnType<typeof parser>, linkedBorrows = new LinkedBorrows()) {
-		const checked = checker({ ...parsed, linkedBorrows, outputSymbol: stdlibEntrySymbols.out });
+	function checkProgram(parsed: ReturnType<typeof parser>, linkedRoot: Node, linkedBorrows = new LinkedBorrows()) {
+		const checked = checker({ ...parsed, linkedRoot, linkedBorrows, outputSymbol: stdlibEntrySymbols.out });
 		checked.run();
 		return { semantic: checked.semantic, linkedBorrows };
 	}
@@ -1079,8 +1080,8 @@ export function Program(options?: ProgramOptions) {
 		const debugBuild = !!options?.debug;
 		const parsed = parser(src, { loader: modeOptions.loader });
 		rejectGlobalRedefinitions(symbolTable, parsed.scope, parsed.errors);
-		const checked = checkProgram(parsed, modeOptions.linkedBorrows);
 		const prepared = prepareAst(parsed.root, testMode, modeOptions.moduleDefs);
+		const checked = checkProgram(parsed, prepared.linkedRoot, modeOptions.linkedBorrows);
 		parsed.errors.push(...interpolationErrors(prepared.linkedRoot, checked.linkedBorrows));
 		const hasMain = parsed.root.children.some(c => c.kind === 'main');
 		if (!testMode && requireMain && !hasMain && parsed.errors.length === 0)

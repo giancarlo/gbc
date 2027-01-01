@@ -802,6 +802,136 @@ main { b = Buffer<Int32>(1); @lib.put(b) >> out }`, '5', cwd => {
 		checkTargets(a, `${helper?.[0]}\nmain { ${calls.join('; ')} }`, cases.map(c => c[2]).join(''));
 	});
 
+	const grid = `type Grid = [ cells: Buffer<Float32> ];
+extend Grid (r: Int32, c: Int32): own Grid { [ cells = Buffer<Float32>(r*c) ] };`;
+
+	s.test('record constructor extensions across targets', a => {
+		const source = (call: string) => `${grid}
+main { m = ${call}; length(m.cells) >> out }`;
+		checkTargets(a, source('Grid(2,3)'), '6');
+		checkTargets(a, source('2 -> Grid(3)'), '6');
+		checkTargets(a, source('Grid([ cells = Buffer<Float32>(4) ])'), '4');
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const)
+			for (const call of ['Grid(2,3,4)', '2 -> Grid(3,4)']) {
+				const { errors, bytes, ir } = Program().compile(source(call), { target });
+				a.ok(errors.some(error => error.message.includes('No matching overload for Grid')));
+				a.ok(!bytes && !ir);
+			}
+	});
+
+	s.test('record constructor extensions enforce moves and returned borrows', a => {
+		const pre = `type Grid = [ cells: Buffer<Float32> ];
+extend Grid (b: own Buffer<Float32>): own Grid { [ cells = b ] };
+extend Grid (g: Grid, n: Int32): Grid { g };
+consumeGrid = (g: own Grid): Int32 { length(g.cells) };`;
+		for (const [move, borrow] of [['Grid(b)', 'Grid(m,1)'], ['b -> Grid()', 'm -> Grid(1)']]) {
+			const source = (body: string) => `${pre}
+main { b = Buffer<Float32>(3); m = ${move}; v = ${borrow}; ${body} }`;
+			checkTargets(a, source('length(v.cells) >> out; consumeGrid(m) >> out'), '33');
+			for (const body of [
+				'length(v.cells) >> out; length(b) >> out; consumeGrid(m) >> out',
+				'consumeGrid(m) >> out; length(v.cells) >> out',
+			]) {
+				const { errors } = Program().compile(source(body));
+				a.ok(errors.some(error => error.message.includes('used after')));
+			}
+		}
+	});
+
+	s.test('record constructor extensions check nested mutable arguments', a => {
+		const source = (call: string) => `type Grid = [ cells: Buffer<Float32> ];
+extend Grid (a: var Buffer<Float32>, b: var Buffer<Float32>): own Grid { [ cells = Buffer<Float32>(length(a)+length(b)) ] };
+size = (g: Grid): Int32 { length(g.cells) };
+main { b = Buffer<Float32>(3); ${call} >> out }`;
+		for (const call of ['size(Grid(b,b))', 'x = Buffer<Int32>(size(Grid(b,b))); length(x)']) {
+			const { errors } = Program().compile(source(call));
+			a.ok(errors.some(error => error.message.includes('mutable borrow of "b" overlaps')));
+		}
+		checkTargets(a, source('c = Buffer<Float32>(4); size(Grid(b,c))'), '7');
+	});
+
+	s.test('record constructor extensions reject redundant calls inside capacity expressions', a => {
+		const { errors } = Program().compile(`type Grid = [ cells: Buffer<Float32> ];
+extend Grid (g: Grid): Grid { g };
+size = (g: Grid): Int32 { length(g.cells) };
+main { m = Grid([ cells = Buffer<Float32>(3) ]); x = Buffer<Int32>(size(Grid(m))); length(x) >> out }`);
+		a.ok(errors.some(error => error.message.includes('Redundant type constructor')));
+	});
+
+	s.test('record constructor extensions validate concrete generic arguments', a => {
+		checkTargets(a, `${grid}
+wrap = <T>(r: T) { m = Grid(r,3); length(m.cells) >> out; n = r -> Grid(4); length(n.cells) >> out };
+main { wrap(2) }`, '68');
+		for (const call of ['Grid(r)', 'r -> Grid()']) {
+			const { errors } = Program().compile(`type Grid = [ cells: Buffer<Float32> ];
+extend Grid (g: Grid): Grid { g };
+wrap = <T>(r: T) { m = ${call}; length(m.cells) >> out };
+main { g = Grid([ cells = Buffer<Float32>(3) ]); wrap(g) }`);
+			a.ok(errors.some(error => error.message.includes('Redundant type constructor')));
+		}
+	});
+
+	s.test('specialized record constructors enforce concrete ownership contracts', a => {
+		const pre = `type Grid = [ cells: Buffer<Float32> ];
+extend Grid (b: own Buffer<Float32>, n: Int32): own Grid { [ cells = b ] };
+extend Grid (g: Grid, n: Int32): Grid { g };
+extend Grid (n: Int32, b: var Buffer<Float32>): own Grid { [ cells = Buffer<Float32>(length(b)+n) ] };
+consumeGrid = (g: own Grid): Int32 { length(g.cells) };`;
+		for (const [move, borrow] of [['Grid(b,n)', 'Grid(m,n)'], ['b -> Grid(n)', 'm -> Grid(n)']]) {
+			const source = (body: string) => `${pre}
+wrap = <T>(n: T) { b = Buffer<Float32>(3); m = ${move}; v = ${borrow}; ${body} };
+main { wrap(1) }`;
+			checkTargets(a, source('length(v.cells) >> out; consumeGrid(m) >> out'), '33');
+			for (const [body, message] of [
+				['length(v.cells) >> out; length(b) >> out; consumeGrid(m) >> out', 'used after move'],
+				['consumeGrid(m) >> out; length(v.cells) >> out', 'used after its value moved'],
+			] as const)
+				a.ok(Program().compile(source(body)).errors.some(error => error.message.includes(message)));
+			const embedded = Program().compile(`${pre}
+wrap = <T>(n: T) { b = Buffer<Float32>(3); m = ${move}; box = [item = (${borrow})]; consumeGrid(m) >> out; length(box.item.cells) >> out };
+main { wrap(1) }`);
+			a.ok(embedded.errors.some(error => error.message.includes('cannot embed borrowed result')));
+		}
+		for (const call of ['Grid(m,n)', 'm -> Grid(n)']) {
+			const { errors } = Program().compile(`${pre}
+wrap = <T>(m: Grid, n: T): own Grid { ${call} };
+main { m = Grid([ cells = Buffer<Float32>(3) ]); consumeGrid(wrap(m,1)) >> out }`);
+			a.ok(errors.some(error => error.message.includes('emits a borrowed value')));
+		}
+		const { errors } = Program().compile(`${pre}
+wrap = <T>(n: T, b: Buffer<Float32>) { m = n -> Grid(b); consumeGrid(m) >> out };
+main { b = Buffer<Float32>(3); wrap(1,b) }`);
+		a.ok(errors.some(error => error.message.includes('cannot mutably borrow shared binding')));
+	});
+
+	s.test('record constructor extensions release owned locals in direct Wasm', (a: TestApi) => {
+		const { bytes, errors } = Program().compile(`${grid}
+step = (n: Int32): Int32 { m = Grid(n,3); next length(m.cells) };
+spin = (n: Int32, acc: Int32): Int32 { n == 0 ? acc : spin(n - 1, acc + step(10)) };
+main { spin(10000, 0) >> out }`);
+		a.equal(errors.length, 0);
+		a.assert(bytes);
+		const result = runWasm(bytes, text => a.equal(text, '300000'));
+		a.ok(result.pages <= 3);
+	});
+
+	s.test('record constructor extensions stay local to the declaring type across targets', a => {
+		const library = (offset: number) => `${grid.replace('r*c', `r*c+${offset}`)}
+export size = (r: Int32): Int32 { m = Grid(r,3); next length(m.cells) };`;
+		checkTargets(a, `#importmap { @a = './a.gb'; @b = './b.gb'; }
+main { @a.size(2) >> out; @b.size(2) >> out }`, '78', cwd => {
+			writeFileSync(join(cwd, 'a.gb'), library(1));
+			writeFileSync(join(cwd, 'b.gb'), library(2));
+		});
+	});
+
+	s.test('record constructor extensions resolve through nested imports across targets', a => {
+		checkTargets(a, '(size) = @.use; main { size(2) >> out }', '6', cwd => {
+			writeFileSync(join(cwd, 'model.gb'), `export ${grid}`);
+			writeFileSync(join(cwd, 'use.gb'), '(Grid) = @.model; export size = (r: Int32): Int32 { m = Grid(r,3); next length(m.cells) };');
+		});
+	});
+
 	s.test('inline record pipes reorder only complete label matches across targets', a => {
 		checkTargets(a, `main {
 	[a=41,b='ok'] >> (b: Int32,x: String) { b >> out; x >> out };

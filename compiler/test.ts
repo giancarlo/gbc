@@ -2660,7 +2660,7 @@ main { a = pick(7); length(a) >> out; b = pick('text'); length(b) >> out }`);
 		const prepared = program.prepareAst(parsed.root);
 		const unchanged = snapshotGraph(prepared);
 		const preparation = prepared.createContext();
-		const facts = preparation.createOwnership(prepared.linkedRoot);
+		const facts = preparation.createOwnership();
 		const definition = parsed.root.children.find(node => node.kind === 'def');
 		a.assert(definition?.kind === 'def');
 		const arms = dispatchArms(definition.value);
@@ -2696,8 +2696,8 @@ main {
 		const unchanged = snapshotGraph(prepared);
 		const first = prepared.createContext();
 		const second = prepared.createContext();
-		const facts = first.createOwnership(prepared.linkedRoot);
-		const other = second.createOwnership(prepared.linkedRoot, true);
+		const facts = first.createOwnership();
+		const other = second.createOwnership(true);
 		const firstScope = { environment: first.createEnvironment() };
 		const secondScope = { environment: second.createEnvironment() };
 		const definitions = parsed.root.children.filter(node => node.kind === 'def');
@@ -2763,7 +2763,7 @@ main {
 		const prepared = program.prepareAst(parsed.root);
 		const unchanged = snapshotGraph(prepared);
 		const preparation = prepared.createContext();
-		const facts = preparation.createOwnership(prepared.linkedRoot);
+		const facts = preparation.createOwnership();
 		const context = { environment: preparation.createEnvironment() };
 		const main = parsed.root.children.find(node => node.kind === 'main');
 		a.assert(main?.kind === 'main');
@@ -10136,6 +10136,17 @@ export target = (): Int32 { 0 }`,
 			ast: `(root (def :write ? (fn (parameter :b typeident ?) (parameter :n typeident ?) (next (call :set @intrinsic (, :b 0 :n))))) (main (def :b ? (call typeident 1)) (call :write (, :b 7)) (>> (call :get @intrinsic (, :b 0)) :out)))`,
 			out: ['7'],
 		});
+		for (const [call, expected] of [
+			['Grid(b)', 'cannot mutably borrow shared binding "b"'],
+			['b -> Grid()', 'a `var` thread stage requires a mutable carrier'],
+		] as const)
+			compileError({
+				src: `type Grid = [ cells: Buffer<Float32> ];
+extend Grid (a: var Buffer<Float32>): own Grid { [ cells = Buffer<Float32>(length(a)) ] };
+wrap = <T>(b: T) { m = ${call}; length(m.cells) >> out };
+main { b = Buffer<Float32>(3); wrap(b) }`,
+				expected,
+			});
 		compileError({
 			p: 'A shared generic parameter cannot be mutated through set.',
 			src: `clear = <T>(b: T) { set(b, 0, 1) };

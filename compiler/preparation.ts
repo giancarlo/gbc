@@ -2,7 +2,7 @@ import { astDispatchArms, CompilerError, createSpecializations, isResourceHost, 
 import type { CheckedCall, CheckedProgram, CheckedStage, NumericOperationFacts } from '@cxl/gbc.sdk';
 import { checkHostVectorSignature } from './checker.js';
 import { decodeEscapes } from './literals.js';
-import { createOwnershipAnalysis } from './ownership.js';
+import { createCtorLookup, createOwnershipAnalysis } from './ownership.js';
 import { childNodes } from './node.js';
 import type { CompilerAstContext, Node, NodeMap } from './node.js';
 import { argumentNodes, bindCallArguments, carriedPipeArguments, conditionalType, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
@@ -77,10 +77,11 @@ export interface ThreadPlan {
 
 export function prepareProgram(root: Node, definitions: readonly Node[] = []): PreparedProgram {
 	const linkedRoot = root.kind === 'root' && definitions.length ? { ...root, children: [...definitions, ...root.children] } : root;
-	return { root, linkedRoot, createContext: createPreparationContext };
+	return { root, linkedRoot, createContext: () => createPreparationContext(linkedRoot) };
 }
 
-function createPreparationContext(semantic: ResolutionContext = createSemanticContext(true)) {
+function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext = createSemanticContext(true)) {
+	const constructors = createCtorLookup(linkedRoot);
 	const { threadCall, fallbackResultType, reduceType, callTypeBindings, resolveCallReturn } = semantic;
 
 	function typeOf(symbol: Readonly<Symbol>, environment: SpecializationEnvironment): Type {
@@ -128,7 +129,9 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 			const output = resolveType(call);
 			return { output, classification: classifyEmission(fixedEmissionType([output])) };
 		}
-		const declared = resolveFunction(callee);
+		const declared = callee.kind === 'typeident'
+			? constructors.findRecordArm(callee.symbol.type, call.children[1], semantic, resolveType)?.symbol
+			: resolveFunction(callee);
 		if (!declared) return;
 		const target = semantic.selectCallFunction(declared, call.children[1], resolveType, select) ?? declared;
 		const argTypes = semantic.callArgumentTypes(target, call.children[1], resolveType);
@@ -494,8 +497,8 @@ function createPreparationContext(semantic: ResolutionContext = createSemanticCo
 	}
 
 	return {
-		createOwnership: (root: Node, externalExports = false) => createOwnershipAnalysis(root, {
-			typeOf, expressionType, emissionType, nominalOf, threadCall,
+		createOwnership: (externalExports = false) => createOwnershipAnalysis(linkedRoot, {
+			constructors, semantic, typeOf, expressionType, emissionType, nominalOf, threadCall,
 			threadResolution, staticMemberFunction, resolveOverload,
 			returnedArguments: (target, args, context) => semantic.returnedArguments(target, args, node => expressionType(node, context)),
 		}, externalExports),
@@ -591,7 +594,8 @@ export function prepareCheckedProgram(
 		streamOutput?: Node;
 		stream?: readonly Type[];
 	};
-	const preparation = createPreparationContext(checkedSemantic);
+	const linkedRoot = prepareProgram(root, [...standardDefinitions, ...definitions]).linkedRoot;
+	const preparation = createPreparationContext(linkedRoot, checkedSemantic);
 	const { semantic } = preparation;
 	const resolveCheckedType = semantic.resolver;
 	const templates = new Map<Symbol, NodeMap['fn']>();
@@ -602,9 +606,7 @@ export function prepareCheckedProgram(
 	const specializationKey = createSpecializationKey();
 	const mainEnvironment = preparation.createEnvironment();
 	let analysis: ReturnType<typeof preparation.createOwnership> | undefined;
-	const ownership = () => analysis ??= preparation.createOwnership(
-		prepareProgram(root, [...standardDefinitions, ...definitions]).linkedRoot,
-	);
+	const ownership = () => analysis ??= preparation.createOwnership();
 	let ownershipInitialized = false;
 	const instanceScopes = new Map<string, InstanceScope>();
 	const pendingDefaults: { scope: InstanceScope; expression: Node }[] = [];
@@ -845,6 +847,14 @@ export function prepareCheckedProgram(
 
 		function constructorType(node: NodeMap['call'], callee: NodeMap['typeident'], args: Node | undefined): Type {
 			const target = preparation.typeOf(callee.symbol, environment);
+			if (target.kind === 'type' && target.family === 'data') {
+				const arm = ownership().findRecordArm(callee.symbol.type, args, semantic, resolve);
+				if (arm) {
+					const { call, result } = bind(arm.symbol, argumentNodes(args), node);
+					calls.set(node, call);
+					return result;
+				}
+			}
 			if (isVectorType(target)) {
 				for (const argument of argumentNodes(args)) resolve(argument);
 			} else if (target.kind === 'type' && args && args.kind !== ',') {

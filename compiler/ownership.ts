@@ -3,13 +3,17 @@ import { childNodes } from './node.js';
 import type { Node, NodeMap } from './node.js';
 import type { ExpressionContext, ThreadResolution } from './preparation.js';
 import type { SpecializationEnvironment } from './specialization.js';
-import { argumentNodes as argListFromCall, composes, dataItems, dispatchArms, itemValue, numericConversion, resolveArgNodes } from './semantic.js';
+import { argumentNodes as argListFromCall, bindCallArguments, type createSemanticContext, composes, dataItems, dispatchArms, itemValue, numericConversion, resolveArgNodes } from './semantic.js';
 import { BaseTypes, BufferSymbol, Flags, StackIntrinsic, hasHandle, isCollection, isHeapType, isIntType } from './symbol-table.js';
 import type { OwnershipMode, ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
 type EmissionType = Extract<ResolvedType, { family: 'emission' }>;
 
+type ConstructorResolution = Pick<ReturnType<typeof createSemanticContext>, 'selectOverload' | 'callArgumentTypes'>;
+
 interface OwnershipResolution {
+	constructors: ReturnType<typeof createCtorLookup>;
+	semantic: ConstructorResolution;
 	returnedArguments(target: SymbolMap['function'], args: Node | undefined, context: ExpressionContext): readonly Node[] | undefined;
 	typeOf(symbol: Symbol, environment: SpecializationEnvironment): Type;
 	expressionType(node: Node, context: ExpressionContext): Type;
@@ -340,7 +344,10 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		)
 			return true;
 		const type = typeOf(callee.symbol, context.environment);
-		if (type.kind === 'type' && type.family === 'data' && hasHandle(type)) return true;
+		if (type.kind === 'type' && type.family === 'data') {
+			const arm = findRecordArm(callee.symbol.type, args, resolution.semantic, arg => expressionType(arg, context));
+			return arm ? fnReturnsOwned(arm, context) : hasHandle(type);
+		}
 		if (args && type.kind === 'type' && isIntType(type))
 			return !!numericConversion(type, args, expressionType(args, context))?.checked;
 		if (type.kind !== 'type' || type.family !== 'string') return false;
@@ -577,7 +584,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		return ownableExpr(node, context);
 	}
 
-	const lookupCtor = createCtorLookup(root);
+	const { findCtorArm: lookupCtor, findRecordArm } = resolution.constructors;
 	function findCtorArm(typeName: string, at: Type, context: ExpressionContext): NodeMap['fn'] | undefined {
 		return lookupCtor(typeName, at, symbol => typeOf(symbol, context.environment));
 	}
@@ -593,7 +600,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			if (flags) return flags;
 		}
 	}
-	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, movedRecordSource, returnedBorrowArguments, ctorAllocsFresh, findCtorArm };
+	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, movedRecordSource, returnedBorrowArguments, ctorAllocsFresh, findCtorArm, findRecordArm };
 }
 
 export function createCtorLookup(root: Node) {
@@ -613,7 +620,24 @@ export function createCtorLookup(root: Node) {
 				typeCtorArms.set(nm, arms);
 			}
 
-	return function findCtorArm(
+	function findRecordArm(
+		target: Type,
+		args: Node | undefined,
+		semantic: ConstructorResolution,
+		resolve: (node: Node) => Type,
+	): NodeMap['fn'] | undefined {
+		if (target.kind !== 'type' || target.family !== 'data') return;
+		const arms = typeCtorArms.get(target.name)?.filter(arm => arm.symbol.returnType === target);
+		if (!arms?.length) return;
+		const raw = argListFromCall(args);
+		const candidates = arms.map(arm => arm.symbol).filter(fn =>
+			!bindCallArguments(fn.parameters ?? [], raw).errors.length);
+		const chosen = semantic.selectOverload(candidates, [], undefined,
+			fn => semantic.callArgumentTypes(fn, args, resolve));
+		return arms.find(arm => arm.symbol === chosen);
+	}
+
+	function findCtorArm(
 		typeName: string,
 		at: Type,
 		typeOf: (symbol: SymbolMap['variable']) => Type,
@@ -644,5 +668,6 @@ export function createCtorLookup(root: Node) {
 			if (pt.kind === 'type' && composes(at, pt)) return arm;
 		}
 		return undefined;
-	};
+	}
+	return { findCtorArm, findRecordArm };
 }
