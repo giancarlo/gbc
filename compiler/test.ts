@@ -1960,6 +1960,27 @@ main {
 		}
 	});
 
+	s.test('a loop discards the full nested conditional result before the next comma operand', (a: TestApi) => {
+		const source = `a = (): Void { 'a' >> out };
+b = (): Void { 'b' >> out };
+test = (x: Bool) {
+	loop >> (i: Int32) {
+		i == 0 ? (x ? ('x' >> out, a()) : b(), a());
+		break
+	}
+};
+main { test(true); test(false) }`;
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compile(source);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			let output = '';
+			const runtime = runWasm(result.bytes, text => { output += text; });
+			a.equal(runtime.exitCode, 0);
+			a.equal(output, 'xaaba');
+		}
+	});
+
 	s.test('nested stages restore the outer done target', (a: TestApi) => {
 		const source = `f = () {
 	loop >> (i: Int32) {

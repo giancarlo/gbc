@@ -6381,7 +6381,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.fusion = {
 			emit: (t: Type) => {
 				if (savedFusion) return savedFusion.emit(t);
-				if (hasRuntimeValue(t)) fn.body.push(OP_DROP);
+				if (hasRuntimeValue(t)) {
+					fn.body.push(OP_DROP);
+					if (isUnionType(t)) fn.body.push(OP_DROP);
+				}
 				return BaseTypes.Void;
 			},
 			targetDepth,
