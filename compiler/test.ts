@@ -1591,6 +1591,24 @@ main {
 		}
 	});
 
+	s.test('singleton returns preserve reordered local records', (a: TestApi) => {
+		for (const debug of [false, true]) for (const value of ['r', '[r]', '[[r]]']) for (const [body, expected] of [
+			['p.x >> out; p.y >> out', ['42', '7']],
+			['q=[x=9,y=8]; p.x >> out; p.y >> out; q.x >> out', ['42', '7', '9']],
+		] as const) {
+			const result = Program({ debug }).compile(`
+				type Point = [x:Int32,y:Int32];
+				make=():[x:Int32,y:Int32] { r=[y=7,x=42]; next ${value} };
+				main { p=make(); ${body} }
+			`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+			a.equalValues(output, [...expected]);
+		}
+	});
+
 	s.test('returned record aliases preserve local and borrowed cleanup', (a: TestApi) => {
 		for (const debug of [false, true]) for (const [make, setup, last] of [
 			['():Point { r=[x=42,y=7]; next Point(r) }', 'p=make()', 'p.y'],

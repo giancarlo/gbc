@@ -1676,6 +1676,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function releaseTailOwned(fn: FuncBuilder, node: Node | undefined) {
 		if (!node) return;
 		if (node.kind === 'ident') return releaseOwned(fn, node);
+		if (node.kind === 'data' && !isTraceComposed(nominalOf(node)))
+			return releaseTailOwned(fn, singletonValue(dataItems(node)));
 		if (node.kind === 'call')
 			for (const origin of ownership.returnedBorrowArguments(node, expressionContext(fn)) ?? [])
 				releaseTailOwned(fn, origin);
@@ -5254,6 +5256,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return target;
 	}
 
+	function singletonValue(items: Node[]): Node | undefined {
+		const first = items[0];
+		if (items.length === 1 && first && !(first.kind === 'propdef' && first.label))
+			return itemValue(first);
+	}
+
 	function compileData(
 		node: NodeMap['data'],
 		fn: FuncBuilder,
@@ -5272,13 +5280,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			sleb128(0, fn.body);
 			return BaseTypes.Unknown;
 		}
-		const hasLabels = items.some(
-			it => it.kind === 'propdef' && it.label,
-		);
-		const first = items[0];
-		if (items.length === 1 && !hasLabels && first && !nominal) {
-			return compileComparisonValue(itemValue(first), fn, comparison);
-		}
+		const singleton = !nominal && singletonValue(items);
+		if (singleton) return compileComparisonValue(singleton, fn, comparison);
 		const fieldType = comparison ? comparisonValueType : inferType;
 		const itemTypes = items.map(it => fieldType(itemValue(it), fn));
 		const slotSize = slotSizeOf(nominal, itemTypes);
