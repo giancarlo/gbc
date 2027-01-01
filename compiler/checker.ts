@@ -1036,6 +1036,16 @@ export function checker({
 		return isCopyType(resolve(arg));
 	}
 
+	function borrowsFrom(arg: Node, symbol: Symbol, resolve: typeof resolver): boolean {
+		if (arg.kind === 'data')
+			return dataItems(arg).some(item => {
+				const value = itemValue(item);
+				return !isCopyArgument(value, resolve) && borrowsFrom(value, symbol, resolve);
+			});
+		return (arg.kind === 'ident' || arg.kind === '.' || arg.kind === '?' || isCallSite(arg)) &&
+			borrowOrigins(arg).includes(symbol);
+	}
+
 	function checkArgumentOverlap(args: readonly (Node | undefined)[], symbol: Symbol, mutableIndex: number, resolve: typeof resolver) {
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
@@ -1043,7 +1053,7 @@ export function checker({
 				i !== mutableIndex &&
 				arg &&
 				!isCopyArgument(arg, resolve) &&
-				(referencesSymbol(arg, symbol) || ((arg.kind === 'ident' || arg.kind === '.' || arg.kind === '?' || isCallSite(arg)) && borrowOrigins(arg).includes(symbol)))
+				(referencesSymbol(arg, symbol) || borrowsFrom(arg, symbol, resolve))
 			)
 				error(
 					`mutable borrow of "${symbol.name ?? ''}" overlaps argument ${i + 1}`,

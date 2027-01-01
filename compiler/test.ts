@@ -9401,6 +9401,29 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 			});
 			checkBorrowedCall(a, inspect("(1, b) -> size('safe') >> out", size), ['5']);
 		});
+		p('Record literal arguments retain the borrow of aliased buffer elements.', a => {
+			for (const threaded of [false, true]) {
+				const source = (owner?: string) => {
+					const item = `[s = ${owner ? 'alias' : 'get(b, 0)'}, n = 1]`;
+					return `type Item = [s: String, n: Int32];
+inspect = (b: var Buffer<String>, value: Item) {
+	set(b, 0, 'new'); t = 'changed!\${2}'; value.s >> out; t >> out
+};
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	other = Buffer<String>(1); set(other, 0, 'original\${1}');
+	${owner ? `alias = get(${owner}, 0);` : ''}
+	${threaded ? `b -> inspect(${item}) -> length() >> out` : `inspect(b, ${item})`}
+}`;
+				};
+				for (const src of [source('b'), source()]) {
+					const result = Program().compile(src);
+					a.equal(result.bytes, undefined);
+					a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 2']);
+				}
+				checkBorrowedCall(a, source('other'), ['original1', 'changed!2', ...(threaded ? ['1'] : [])]);
+			}
+		});
 		p('Field arguments retain the borrow of their buffer element unless copied.', a => {
 			const source = (call: string, owner: string, type: string) => `type Item = [s: String, n: Int32];
 inspect = (b: var Buffer<Item>, value: ${type}) { set(b, 0, [s = 'new', n = 2]); value >> out };
