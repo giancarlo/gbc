@@ -10326,6 +10326,139 @@ main { b = Buffer<${copy ? 'Int32' : 'String'}>(1); pipe(b,${copy ? '1' : "'old'
 			}
 		});
 
+		p('A live heap element borrow excludes mutable access to its buffer until last use.', a => {
+			const setup = "b = Buffer<String>(1); set(b, 0, 'original${1}'); alias = get(b, 0)";
+			const replace = "set(b, 0, 'new')";
+			for (const src of [
+				`main { ${setup}; ${replace}; alias >> out }`,
+				`main { ${setup}; ${replace}; t = 'changed!\${2}'; alias >> out; t >> out }`,
+				`main { ${setup}; b -> set(0, 'new') -> length() >> out; alias >> out }`,
+				`replace = (x: var Buffer<String>) { set(x, 0, 'new') };
+main { ${setup}; replace(b); alias >> out }`,
+			]) {
+				const result = Program().compile(src);
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')), src);
+			}
+			checkBorrowedCall(a, `main { ${setup}; alias >> out; ${replace} }`, ['original1']);
+			checkBorrowedCall(a, `main { ${setup}; c = Buffer<String>(1); set(c, 0, 'new'); alias >> out }`, ['original1']);
+			checkBorrowedCall(a, 'main { b = Buffer<Int32>(1); set(b, 0, 7); snapshot = get(b, 0); set(b, 0, 8); snapshot >> out }', ['7']);
+		});
+		p('Element loans track the buffer field and concrete specialization.', a => {
+			const fields = (field: string, read = 'state') => `type State = [buffer: Buffer<String>, other: Buffer<String>];
+main { state: State = [buffer = Buffer<String>(1), other = Buffer<String>(1)];
+set(state.buffer,0,'original\${1}'); view = state; alias = get(${read}.buffer,0); set(state.${field},0,'new'); alias >> out }`;
+			a.compileError({ src: fields('buffer'), expected: 'mutable borrow of "state.buffer" overlaps live element borrow "alias"' });
+			a.compileError({ src: fields('buffer', 'view'), expected: 'mutable borrow of "state.buffer" overlaps live element borrow "alias"' });
+			const identity = (field: string) => fields(field, 'view')
+				.replace('main {', 'identity = (s: State): State { s }; main {')
+				.replace('view = state', 'view = identity(state)');
+			a.compileError({ src: identity('buffer'), expected: 'mutable borrow of "state.buffer" overlaps live element borrow "alias"' });
+			const read = (field: string) => fields(field)
+				.replace('main {', 'read = (s: State): String { get(s.buffer,0) }; main {')
+				.replace('view = state; alias = get(state.buffer,0)', 'alias = read(state)');
+			a.compileError({ src: read('buffer'), expected: 'mutable borrow of "state.buffer" overlaps live element borrow "alias"' });
+			checkBorrowedCall(a, read('other'), ['original1']);
+			checkBorrowedCall(a, identity('other'), ['original1']);
+			checkBorrowedCall(a, fields('other', 'view'), ['original1']);
+			a.compileError({
+				src: "main { b = Buffer<String>(1); set(b,0,'old'); state = [buffer = b]; alias = get(b,0); set(state.buffer,0,'new'); alias >> out }",
+				expected: 'mutable borrow of "state.buffer" overlaps live element borrow "alias"',
+			});
+			const forwarded = (field: string) => `borrow = (b: var Buffer<String>): var Buffer<String> { b };
+main { state = [buffer = Buffer<String>(1), other = Buffer<String>(1)]; set(state.buffer,0,'old');
+alias = get(state.buffer,0); borrow(state.${field}) -> set(0,'new') -> length() >> out; alias >> out }`;
+			checkBorrowedCall(a, forwarded('other'), ['1', 'old']);
+			a.compileError({ src: forwarded('buffer'), expected: 'mutable borrow of "state.buffer" overlaps live element borrow "alias"' });
+			const change = 'change = <T>(b: var Buffer<T>, v: own T) { alias = get(b,0); set(b,0,v); alias >> out };';
+			checkBorrowedCall(a, change + 'main { b = Buffer<Int32>(1); set(b,0,7); change(b,8) }', ['7']);
+			a.compileError({
+				src: change + "main { b = Buffer<String>(1); set(b,0,'old'); change(b,'new') }",
+				expected: 'mutable borrow of "b" overlaps live element borrow "alias"',
+			});
+		});
+		p('Returned subrecords preserve the path to the borrowed buffer.', a => {
+			const source = (field: string) => `type Inner = [buffer: Buffer<String>];
+type State = [left: Inner, right: Inner]; pick = (s: State): Inner { s.left };
+main { state: State = [left = [buffer = Buffer<String>(1)], right = [buffer = Buffer<String>(1)]];
+set(state.left.buffer,0,'old'); view = pick(state); alias = get(view.buffer,0);
+set(state.${field}.buffer,0,'new'); alias >> out }`;
+			a.compileError({ src: source('left'), expected: 'mutable borrow of "state.left.buffer" overlaps live element borrow "alias"' });
+			checkBorrowedCall(a, source('right'), ['old']);
+		});
+		p('Embedded buffer names and every possible owning field share element loans.', a => {
+			const setup = "b = Buffer<String>(1); c = Buffer<String>(1); set(b,0,'old'); state = length(b) == 1 ? [x = b, y = c] : [x = c, y = b]";
+			for (const field of ['x', 'y'])
+				a.compileError({
+					src: `main { ${setup}; alias = get(b,0); set(state.${field},0,'new'); alias >> out }`,
+					expected: `mutable borrow of "state.${field}" overlaps live element borrow "alias"`,
+				});
+			for (const read of ['b', 'state.x'])
+				a.compileError({
+					src: `main { ${setup}; length(state.x) >> out; alias = get(${read},0); set(b,0,'new'); alias >> out }`,
+					expected: 'mutable borrow of "b" overlaps live element borrow "alias"',
+				});
+		});
+		p('Conditional record views retain both owners across statements.', a => {
+			for (const owner of ['left', 'right'])
+				a.compileError({
+					src: `main { left = [buffer = Buffer<String>(1)]; right = [buffer = Buffer<String>(1)];
+view = length(left.buffer) == 1 ? left : right; alias = get(view.buffer,0);
+set(${owner}.buffer,0,'new'); alias >> out }`,
+					expected: `mutable borrow of "${owner}.buffer" overlaps live element borrow "alias"`,
+				});
+		});
+		p('Inline and named mutable stages respect live element loans.', a => {
+			for (const stage of ["{ set($,0,'new'); done }", 'replace']) {
+				const helper = stage === 'replace' ? "replace = (x: var Buffer<String>) { set(x,0,'new') };" : '';
+				const source = (input: string) => `${helper}
+main { b = Buffer<String>(1); ${input === 'c' ? 'c = Buffer<String>(1);' : ''} set(b,0,'old'); alias = get(b,0);
+${input} >> ${stage}; alias >> out }`;
+				a.compileError({ src: source('b'), expected: 'mutable borrow of "b" overlaps live element borrow "alias"' });
+				checkBorrowedCall(a, source('c'), ['old']);
+			}
+		});
+		p('Element loans follow inline inputs and only the emitted borrow.', a => {
+			a.compileError({
+				src: "main { b = Buffer<String>(1); set(b,0,'old'); b >> { alias = get($,0); set($,0,'new'); alias >> out; done } }",
+				expected: 'mutable borrow of "b" overlaps live element borrow "alias"',
+			});
+			for (const [read, write] of [['$', 'b'], ['b', '$']])
+				a.compileError({
+					src: `main { b = Buffer<String>(1); set(b,0,'old'); b >> { alias = get(${read},0); set(${write},0,'new'); alias >> out; done } }`,
+					expected: 'mutable borrow of "b" overlaps live element borrow "alias"',
+				});
+			const source = (owner: string) => `main { b = Buffer<String>(1); other = Buffer<String>(1);
+set(b,0,'old'); alias = other >> { get(b,0) }; set(${owner},0,'new'); alias >> out }`;
+			a.compileError({ src: source('b'), expected: 'mutable borrow of "b" overlaps live element borrow "alias"' });
+			checkBorrowedCall(a, source('other'), ['old']);
+		});
+		p('Test blocks enforce the same live element loans as main.', a => {
+			const result = Program().compileTest(`#test { b = Buffer<String>(1); set(b,0,'old');
+alias = get(b,0); set(b,0,'new'); alias >> out } export target = (): Int32 { 1 }`);
+			a.equal(result.bytes, undefined);
+			a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')));
+		});
+		p('Numeric field access and non-Copy element projections retain the buffer loan.', a => {
+			a.compileError({
+				src: "main { b = Buffer<String>(1); set(b,0,'old'); state = [buffer = b]; alias = get(b,0); set(state.0,0,'new'); alias >> out }",
+				expected: 'mutable borrow of "state.buffer" overlaps live element borrow "alias"',
+			});
+			const source = (field: string) => `type Item = [s: String, n: Int32];
+main { b = Buffer<Item>(1); set(b,0,[s = 'old', n = 1]); alias = get(b,0).${field};
+set(b,0,[s = 'new', n = 2]); alias >> out }`;
+			a.compileError({ src: source('s'), expected: 'mutable borrow of "b" overlaps live element borrow "alias"' });
+			checkBorrowedCall(a, source('n'), ['1']);
+		});
+		p('Overload specialization order cannot hide a live element borrow.', a => {
+			const source = (calls: string) => `write = (tag: Int32, x: var Buffer<String>, y: Buffer<String>) { set(x,0,'new') }
+| (tag, x: Buffer<String>, y: var Buffer<String>) { set(y,0,'new') };
+wrap = <T>(tag: T) { b = Buffer<String>(1); c = Buffer<String>(1); set(b,0,'old'); alias = get(b,0); write(tag,b,c); alias >> out };
+main { ${calls} }`;
+			checkBorrowedCall(a, source('wrap(true)'), ['old']);
+			for (const calls of ['wrap(1); wrap(true)', 'wrap(true); wrap(1)'])
+				a.compileError({ src: source(calls), expected: 'mutable borrow of "b" overlaps live element borrow "alias"' });
+		});
 		p('Mutable arguments cannot overlap non-Copy borrows in ordinary or threaded calls.', a => {
 			const inspect = (call: string, stage = 'inspect = (b: var Buffer<String>, value: String) { value >> out }') => `${stage};
 main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;

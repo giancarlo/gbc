@@ -133,7 +133,9 @@ export function checker({
 	const outputOwnershipChecked = new Set<SymbolMap['function']>();
 	const borrowedInputs = new WeakSet<Node>();
 	const embeddedMembers = new Map<Symbol, Symbol[]>();
-	const ownershipBlocks = new Set<NodeMap['fn' | 'main' | 'test']>();
+	type Block = NodeMap['fn' | 'main' | 'test'];
+	const ownershipBlocks = new Set<Block>();
+	const testBlocks = new Set<NodeMap['test']>();
 
 	function markStatement(statement: Node, until: number) {
 		let input = statement.kind === 'def' ? statement.value : statement;
@@ -841,6 +843,9 @@ export function checker({
 		const bindings = callTypeBindings(fn, args);
 		const concrete = createSemanticContext(true, bindings, stageInputs);
 		const { resolver: resolve, setNodeType: setConcreteType } = concrete;
+		const contexts = elementContexts.get(template) ?? [];
+		contexts.push(concrete);
+		elementContexts.set(template, contexts);
 
 		function visit(node: Node, stage = false, dollar?: Type, inline = false) {
 			if (node.kind === '$')
@@ -1236,7 +1241,7 @@ export function checker({
 		error(`cannot mutably borrow shared binding "${arg.symbol.name}"`, arg);
 	}
 
-	function mutableArgRoots(arg: Node | undefined, node: NodeMap['call'], threaded: boolean, resolve: typeof resolver): Symbol[] {
+	function mutableArgRoots(arg: Node | undefined, node: NodeMap['call'], threaded: boolean, resolve: typeof resolver, paths: BufferLocation[]): Symbol[] {
 		if (threaded && arg?.kind === 'call') {
 			if (resolve === resolver && deferredCarriers.has(node.children[0])) return [];
 			const fn = semantic.resolveFunctionType(arg.children[0]);
@@ -1244,9 +1249,10 @@ export function checker({
 			const target = selectCallFunction(fn, arg.children[1], resolve) ?? fn;
 			if (target.returnOwnership !== 'var') return [];
 			const origins = semantic.returnedArguments(target, arg.children[1], resolve) ?? [];
-			return [...new Set(origins.flatMap(origin => mutableArgRoots(origin, node, true, resolve)))];
+			return [...new Set(origins.flatMap(origin => mutableArgRoots(origin, node, true, resolve, paths)))];
 		}
 		const root = mutableArgRoot(arg, node, threaded, resolve);
+		if (root) paths.push({ root, path: fieldPath(arg) });
 		return root ? [root] : [];
 	}
 
@@ -1267,7 +1273,7 @@ export function checker({
 	type Evaluation = Pick<ReturnType<typeof bindCallArguments>, 'arguments' | 'evaluationOrder'>;
 	const orderedValues = new Map<Node, Evaluation>();
 	const specializedValues = new Map<Node, (typeof semantic)[]>();
-	const mutableCallRoots = new Map<Node, Map<typeof resolver, Map<Symbol, number>>>();
+	const mutableCallRoots = new Map<Node, Map<typeof resolver, BufferLocation[]>>();
 
 	function recordSpecialization(node: Node, context: typeof semantic) {
 		if (node.kind === 'interp' && !orderedValues.has(node)) registerOrderedValues(node);
@@ -1296,32 +1302,41 @@ export function checker({
 			orderedValues.delete(args);
 	}
 
-	function recordMutableRoots(node: Node, resolve: typeof resolver, roots: Map<Symbol, number>) {
-		if (!roots.size) return;
-		const calls = mutableCallRoots.get(node) ?? new Map<typeof resolver, Map<Symbol, number>>();
+	function recordMutableRoots(node: Node, resolve: typeof resolver, roots: BufferLocation[]) {
+		if (!roots.length) return;
+		const calls = mutableCallRoots.get(node) ?? new Map<typeof resolver, BufferLocation[]>();
 		calls.set(resolve, roots);
 		mutableCallRoots.set(node, calls);
 	}
 
-	function checkNestedMutations(node: Node, bound: Evaluation, context: typeof semantic) {
-		const resolve = context.resolver;
-		const later = new Map<Symbol, Node>();
+	const stagePaths = new WeakMap<Symbol, string>();
+
+	function walkMutations(value: Node, context: typeof semantic, visit: (access: BufferLocation, node: Node) => void) {
+		function stageAccess(root: Symbol, path: string, node: Node) {
+			visit(stageLocation({ root, path }), node);
+		}
 		function collect(node: Node, input?: Symbol) {
 			const source = borrows.mutableStageInputs.get(node);
 			if (source)
 				for (const origin of context.borrowOrigins(source))
-					if (origin.kind === 'variable') later.set(stageSources.get(origin) ?? origin, node);
+					if (origin.kind === 'variable') stageAccess(origin, fieldPath(source), node);
 			if (node.kind === 'fn') {
 				if (stages.has(node))
 					for (const statement of node.statements ?? []) collect(statement, stageInputs.get(node));
 				return;
 			}
 			const roots = mutableCallRoots.get(node);
-			for (const root of (roots?.get(resolve) ?? roots?.get(resolver))?.keys() ?? [])
-				later.set(root === input ? stageSources.get(root) ?? root : root, node);
+			for (const access of roots?.get(context.resolver) ?? roots?.get(resolver) ?? [])
+				if (access.root === input) stageAccess(input, access.path, node);
+				else visit(access, node);
 			for (const child of childNodes(node)) if (child) collect(child, input);
 		}
+		collect(value);
+	}
 
+	function checkNestedMutations(node: Node, bound: Evaluation, context: typeof semantic) {
+		const resolve = context.resolver;
+		const later = new Map<Symbol, Node>();
 		for (let i = bound.evaluationOrder.length - 1; i >= 0; i--) {
 			const index = bound.evaluationOrder[i];
 			if (index === undefined) continue;
@@ -1340,10 +1355,17 @@ export function checker({
 					else error(message, access);
 				}
 			}
-			if (i) collect(arg);
+			if (i) walkMutations(arg, context, ({ root }, access) => later.set(root, access));
 		}
 	}
 
+	type BufferLocation = { root: Symbol; path: string };
+	const embeddedLocations = new Map<Symbol, { root: Symbol; paths: Set<string> }>();
+	const elementContexts = new WeakMap<Node, (typeof semantic)[]>();
+
+	function fieldPath(arg: Node | undefined): string {
+		return arg?.kind === '.' ? fieldPath(arg.children[0]) + '.' + fieldKey(...arg.children) : '';
+	}
 	const pendingMutableBorrows: (() => void)[] = [];
 
 	function checkMutableCallArgs(
@@ -1375,12 +1397,13 @@ export function checker({
 		resolve: typeof resolver,
 		stage?: NodeMap['fn'],
 	): void {
+		const paths: BufferLocation[] = [];
 		const roots = new Map<Symbol, number>();
 		for (let i = 0; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const arg = args[i];
 			if (stage && !isStageMutableRoot(arg, stage)) continue;
-			for (const root of mutableArgRoots(arg, node, i < threadArgCount, resolve)) {
+			for (const root of mutableArgRoots(arg, node, i < threadArgCount, resolve, paths)) {
 				if (roots.has(root))
 					error(
 						`mutable borrow of "${root.name ?? ''}" overlaps another argument`,
@@ -1389,7 +1412,7 @@ export function checker({
 				else roots.set(root, i);
 			}
 		}
-		recordMutableRoots(threadArgCount ? node.children[0] : node, resolve, roots);
+		recordMutableRoots(threadArgCount ? node.children[0] : node, resolve, paths);
 		for (const [symbol, mutableIndex] of roots) {
 			const specializedCarrier = resolve !== resolver && mutableIndex < threadArgCount && args[mutableIndex]?.kind === 'call';
 			if (deferOverlap && !specializedCarrier) continue;
@@ -1833,11 +1856,11 @@ export function checker({
 	}
 	function walkEmbeds(
 		value: Node,
-		owned: ReadonlySet<Symbol>,
-		onMove: (sym: Symbol, position: Position) => void,
+		owned: ReadonlySet<Symbol> | undefined,
+		onMove: (sym: Symbol, position: Position, paths: Set<string>) => void,
 	): void {
 		if (value.kind !== 'data' && value.kind !== '?' && value.kind !== '??' && value.kind !== 'call') return;
-		const moves = new Map<Symbol, Position>();
+		const moves = new Map<Symbol, { position: Position; paths: Set<string> }>();
 
 		function recordArgument(node: Node) {
 			if (node.kind !== 'call' || node.children[0].kind !== 'typeident') return;
@@ -1845,7 +1868,7 @@ export function checker({
 			if (type.kind === 'type' && type.family === 'data') return node.children[1];
 		}
 
-		function visit(input: Node, seen: Set<Symbol>, member: boolean): void {
+		function visit(input: Node, seen: Set<Symbol>, field: string): void {
 			const node = collapsedValue(input);
 			if (node.kind === '?' || node.kind === '??') {
 				const alternatives = node.kind === '?' ? node.children.slice(1) : node.children;
@@ -1853,35 +1876,45 @@ export function checker({
 				for (const branch of alternatives) {
 					if (!branch) continue;
 					const path = new Set(seen);
-					visit(branch, path, member);
+					visit(branch, path, field);
 					for (const symbol of path) joined.add(symbol);
 				}
 				for (const symbol of joined) seen.add(symbol);
 				return;
 			}
 			const arg = recordArgument(node);
-			if (arg) return visit(arg, seen, member);
+			if (arg) return visit(arg, seen, field);
 			if (node.kind === 'data') {
-				for (const item of dataItems(node)) visit(itemValue(item), seen, true);
+				dataItems(node).forEach((item, index) => {
+					const key = item.kind === 'propdef' && item.label ? item.symbol.name : index;
+					visit(itemValue(item), seen, field + '.' + key);
+				});
 				return;
 			}
-			if (!member) return;
-			if (node.kind !== 'ident') return checkEmbeddedBorrow(node);
+			if (!field) return;
+			if (node.kind !== 'ident') return owned && checkEmbeddedBorrow(node);
+			recordMember(node, seen, field);
+		}
+
+		function recordMember(node: NodeMap['ident'], seen: Set<Symbol>, field: string) {
 			const type = resolver(node);
 			if (!requiresOwner(type)) return;
 			const symbol = node.symbol;
 			const outerOwner = hasHandle(type) && bindingOwnership(symbol) === 'own';
 			const name = symbol.name ?? '';
-			if (seen.has(symbol))
+			if (owned && seen.has(symbol))
 				error(`"${name}" is embedded twice — a record member owns its value`, node);
-			else if (!owned.has(symbol) && !outerOwner)
+			else if (owned && !owned.has(symbol) && !outerOwner)
 				error(`cannot embed borrowed "${name}" — record members own their values`, node);
-			else moves.set(symbol, node);
+			else {
+				const paths = moves.get(symbol)?.paths ?? new Set<string>();
+				moves.set(symbol, { position: node, paths: paths.add(field) });
+			}
 			seen.add(symbol);
 		}
 
-		visit(value, new Set(), false);
-		for (const [symbol, position] of moves) onMove(symbol, position);
+		visit(value, new Set(), '');
+		for (const [symbol, { position, paths }] of moves) onMove(symbol, position, paths);
 	}
 
 	function consumingMove(
@@ -1983,7 +2016,6 @@ export function checker({
 	}
 
 	function checkHandleOwnership() {
-		type Block = NodeMap['fn' | 'main' | 'test'];
 		type Root = Symbol | Node;
 		type Value = { roots: Root[]; type: Type; own?: boolean; fresh?: boolean };
 		type State = { ordinary: Set<Symbol>; moved: Set<Root>; live: boolean };
@@ -2518,14 +2550,125 @@ export function checker({
 			}
 	}
 
-	function checkMoves(node: {
-		parameters?: NodeMap['parameter'][];
-		statements?: Node[];
-		symbol?: SymbolMap['function'];
-	}): void {
+	function stageLocation({ root, path }: BufferLocation): BufferLocation {
+		return { root: stageSources.get(root) ?? root, path: (stagePaths.get(root) ?? '') + path };
+	}
+
+	function bufferLocations(source: Node, context: typeof semantic, suffix: string, active: Set<Node>): BufferLocation[] {
+		const base = fieldRoot(source);
+		if (!base) return [];
+		const path = fieldPath(source) + suffix;
+		const locations: BufferLocation[] = [];
+		context.borrowOrigins(base, context.effectiveCallFunction, origin => {
+			if (origin.kind === 'call')
+				locations.push(...returnedBufferFields(origin, path, context, active));
+			if (origin.kind !== 'ident' && origin.kind !== '$' && origin.kind !== '.') return;
+			if (!canAssign(context.resolver(base), context.resolver(origin))) return;
+			if (origin.kind === '.') locations.push(...bufferLocations(origin, context, path, active));
+			else {
+				const root = origin.kind === '$' ? stageInputs.get(origin) : origin.symbol;
+				if (root) locations.push(stageLocation({ root, path }));
+			}
+		});
+		return locations;
+	}
+
+	function pathsAt(location: BufferLocation, root: Symbol): string[] {
+		if (location.root === root) return [location.path];
+		const owner = embeddedLocations.get(location.root);
+		if (!owner) return [];
+		const prefixes = pathsAt({ root: owner.root, path: '' }, root);
+		return prefixes.flatMap(prefix => [...owner.paths].map(path => prefix + path + location.path));
+	}
+
+	function overlapsBuffer(access: BufferLocation, loan: BufferLocation): boolean {
+		const overlaps = (path: string, field: string) => field === path || field.startsWith(path + '.');
+		return pathsAt(loan, access.root).some(field => overlaps(access.path, field)) ||
+			pathsAt(access, loan.root).some(path => overlaps(path, loan.path));
+	}
+
+	function returnedBufferFields(call: NodeMap['call'], result: Type | string, context: typeof semantic, active: Set<Node>): BufferLocation[] {
+		const target = context.effectiveCallFunction(call);
+		const fn = target?.definition;
+		if (!target || target.returnOwnership === 'own' || fn?.kind !== 'fn' || active.has(fn)) return [];
+		const parameters = fn.parameters ?? [];
+		if (!parameters.some(parameter => parameter.symbol.type?.kind === 'type' && parameter.symbol.type.family === 'data')) return [];
+		const args = bindCallArguments(target.parameters ?? [], argumentNodes(call.children[1])).arguments;
+		const locations: BufferLocation[] = [];
+		active.add(fn);
+		for (const statement of fn.statements ?? []) {
+			if (statement.kind !== 'next' || !statement.children?.[0]) continue;
+			const fields = typeof result === 'string'
+				? bufferLocations(statement.children[0], semantic, result, active)
+				: borrowedBuffers(statement, result, semantic, active);
+			for (const field of fields) {
+				const index = parameters.findIndex(parameter => parameter.symbol === field.root);
+				const arg = args[index];
+				if (arg && field.path) locations.push(...bufferLocations(arg, context, field.path, active));
+			}
+		}
+		active.delete(fn);
+		return locations;
+	}
+
+	function borrowedBuffers(value: Node, result: Type, context: typeof semantic, active = new Set<Node>()) {
+		const locations: BufferLocation[] = [];
+		context.borrowOrigins(value, context.effectiveCallFunction, source => {
+			if (source.kind === 'call') locations.push(...returnedBufferFields(source, result, context, active));
+			if (source.kind !== 'ident' && source.kind !== '.' && source.kind !== '$') return;
+			const type = context.resolver(source);
+			if (type.kind === 'type' && type.family === 'buffer' && context.someType(type.elem, member => sameType(member, result)))
+				locations.push(...bufferLocations(source, context, '', active));
+		});
+		return locations;
+	}
+
+	function checkElementBorrows(statements: Node[], context: typeof semantic) {
+		const loans: { location: BufferLocation; alias: Symbol; last: number }[] = [];
+		let uses: ReadonlyMap<BorrowOrigin, number> | undefined;
+		function checkMutation(value: Node, index: number): void {
+			if (!loans.length) return;
+			walkMutations(value, context, (mutation, position) => {
+				const access = stageLocation(mutation);
+				const loan = loans.find(l => l.last > index && overlapsBuffer(access, l.location));
+				if (loan)
+					error(`mutable borrow of "${access.root.name}${access.path}" overlaps live element borrow "${loan.alias.name}"`, position);
+			});
+		}
+		function record(s: NodeMap['def'], index: number): void {
+			const result = context.resolver(s.value);
+			if (isCopyType(result)) return;
+			const locations = borrowedBuffers(s.value, result, context);
+			if (!locations.length) return;
+			uses ??= context.borrowLastUses(statements);
+			const last = uses.get(s.symbol) ?? index;
+			if (last > index)
+				for (const location of locations) loans.push({ location, alias: s.symbol, last });
+		}
+		for (const [index, statement] of statements.entries()) {
+			checkMutation(statement, index);
+			if (statement.kind === 'def' && !ownedHere(statement, context.effectiveCallFunction)) record(statement, index);
+		}
+	}
+
+	function checkBlockLoans() {
+		if (mutableCallRoots.size || borrows.mutableStageInputs.size) {
+			for (const block of [...ownershipBlocks, ...testBlocks]) {
+				if (!block.statements) continue;
+				if (block.kind === 'test')
+					for (const s of block.statements)
+						if (s.kind === 'def') walkEmbeds(s.value, undefined, (m, _, paths) =>
+							embeddedLocations.set(m, { root: s.symbol, paths }));
+				for (const context of elementContexts.get(block) ?? [semantic])
+					checkElementBorrows(block.statements, context);
+			}
+		}
+	}
+
+	function checkMoves(node: Block): void {
 		if (!node.statements) return;
 		const owned = new Set<Symbol>(
-			node.parameters
+			(node.kind === 'fn' ? node.parameters : undefined)
 				?.filter(p => p.symbol.ownership === 'own')
 				.map(p => p.symbol) ?? [],
 		);
@@ -2535,7 +2678,8 @@ export function checker({
 			flagMovedUses(s, moved, borrowed);
 			markConsumingMoves(s, owned, moved);
 			if (s.kind === 'def') {
-				walkEmbeds(s.value, owned, m => {
+				walkEmbeds(s.value, owned, (m, _, paths) => {
+					embeddedLocations.set(m, { root: s.symbol, paths });
 					owned.delete(m);
 					borrowed.set(m, new Set([s.symbol]));
 					const members = embeddedMembers.get(s.symbol) ?? [];
@@ -3285,7 +3429,7 @@ export function checker({
 			const stage = children[i];
 			const input = children[i - 1];
 			if (!stage || !input) continue;
-			checkStageInput(stage, pipeOutputOwnership(input), i === 1 ? fieldRoot(source) : undefined, () => {
+			checkStageInput(stage, pipeOutputOwnership(input), i === 1 ? source : undefined, () => {
 				type ??= pipeSourceType(source, resolver(source));
 				while (next < i) {
 					const prior = children[next++];
@@ -3314,8 +3458,12 @@ export function checker({
 		if (stage.kind === 'fn') {
 			for (const statement of stage.statements ?? []) checkStageBodyOwnership(statement, stage, mode === 'borrow');
 			const root = stageInputs.get(stage);
-			const owner = source?.kind === 'ident' ? source.symbol : source?.kind === '$' ? stageInputs.get(source) : undefined;
-			if (root && owner) stageSources.set(root, stageSources.get(owner) ?? owner);
+			const base = fieldRoot(source);
+			const owner = base?.kind === 'ident' ? base.symbol : base?.kind === '$' ? stageInputs.get(base) : undefined;
+			if (root && owner) {
+				stageSources.set(root, stageSources.get(owner) ?? owner);
+				stagePaths.set(root, (stagePaths.get(owner) ?? '') + fieldPath(source));
+			}
 		}
 	}
 
@@ -3449,6 +3597,7 @@ export function checker({
 				ownershipBlocks.add(node);
 				return;
 			case 'test':
+				testBlocks.add(node);
 				checkRedundantIntermediates(node.statements);
 				return checkEach(node.statements);
 			case 'import':
@@ -3915,6 +4064,7 @@ export function checker({
 						checkNestedMutations(node, bound, context);
 			if (!linkedBorrows) errors.push(...interpolationErrors(root, borrows));
 			for (const block of ownershipBlocks) checkMoves(block);
+			checkBlockLoans();
 			if (handles) checkHandleOwnership();
 			for (const validate of pendingBounds) validate();
 		},

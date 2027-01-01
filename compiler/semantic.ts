@@ -152,7 +152,7 @@ export function resolveArgNodes(params: readonly Symbol[], args: readonly Node[]
 
 const staticBorrowOrigin = { kind: 'static' } as const;
 export type BorrowOrigin = Symbol | NodeMap['interp' | 'data' | 'call'] | typeof staticBorrowOrigin;
-type BorrowScope = ReadonlyMap<Node, BorrowOrigin[]>;
+type BorrowScope = ReadonlyMap<Node, () => BorrowOrigin[]>;
 type BorrowCallResolver = (call: NodeMap['call']) => SymbolMap['function'] | undefined;
 
 export function literalType(node: Node): Type | undefined {
@@ -1333,7 +1333,7 @@ export function createSemanticContext(
 		return [...new Set(indices.flatMap(index => expand(index)))];
 	}
 
-	function borrowBindingOrigins(symbol: Symbol, resolveCall: BorrowCallResolver = effectiveCallFunction, seen = new Set<Symbol>(), scope?: BorrowScope): BorrowOrigin[] {
+	function borrowBindingOrigins(symbol: Symbol, resolveCall: BorrowCallResolver = effectiveCallFunction, visit?: (node: Node) => void, seen = new Set<Symbol>(), scope?: BorrowScope): BorrowOrigin[] {
 		if (symbol.kind !== 'variable') return [staticBorrowOrigin];
 		if (seen.has(symbol)) return [];
 		seen.add(symbol);
@@ -1343,30 +1343,30 @@ export function createSemanticContext(
 		if (value.kind === 'interp' || value.kind === 'data' ||
 			value.kind === 'call' && (value.children[0].kind === 'typeident' || resolveCall(value)?.returnOwnership === 'own'))
 			return [symbol];
-		return borrowOrigins(value, resolveCall, seen, scope);
+		return borrowOrigins(value, resolveCall, visit, seen, scope);
 	}
 
-	function borrowCallOrigins(node: NodeMap['call'], resolveCall: BorrowCallResolver, seen: Set<Symbol>, scope?: BorrowScope): BorrowOrigin[] {
+	function borrowCallOrigins(node: NodeMap['call'], resolveCall: BorrowCallResolver, visit: ((node: Node) => void) | undefined, seen: Set<Symbol>, scope?: BorrowScope): BorrowOrigin[] {
 		const emitted = scope?.get(node);
-		if (emitted) return emitted;
+		if (emitted) return emitted();
 		if (node.children[0].kind === 'typeident') return [node];
 		const target = resolveCall(node);
 		if (target?.returnOwnership === 'own') return [node];
 		const type = resolver(node);
 		if (target?.returnOwnership !== 'var' && type.kind === 'type' && type.family !== 'unknown' && !isHeapType(type)) return [staticBorrowOrigin];
 		const values = target ? returnedArguments(target, node.children[1]) ?? [] : argumentNodes(node.children[1]);
-		const origins = [...new Set(values.flatMap(value => borrowOrigins(value, resolveCall, new Set(seen), scope)))];
+		const origins = [...new Set(values.flatMap(value => borrowOrigins(value, resolveCall, visit, new Set(seen), scope)))];
 		if (target?.returnOwnership !== 'var') origins.push(target ?? staticBorrowOrigin);
 		return origins.length ? origins : [staticBorrowOrigin];
 	}
 
-	function bindStageInput(node: Node, input: BorrowOrigin[], body: Map<Node, BorrowOrigin[]>) {
+	function bindStageInput(node: Node, input: () => BorrowOrigin[], body: Map<Node, () => BorrowOrigin[]>) {
 		if (node.kind === 'fn') return;
 		if (node.kind === '$') body.set(node, input);
 		for (const child of childNodes(node)) if (child) bindStageInput(child, input, body);
 	}
 
-	function borrowThreadOrigins(node: NodeMap['>>' | '->'], resolveCall: BorrowCallResolver, seen: Set<Symbol>, outer?: BorrowScope): BorrowOrigin[] {
+	function borrowThreadOrigins(node: NodeMap['>>' | '->'], resolveCall: BorrowCallResolver, visit: ((node: Node) => void) | undefined, seen: Set<Symbol>, outer?: BorrowScope): BorrowOrigin[] {
 		let scope = outer;
 		let carrier = node.children[0];
 		for (let index = 1; index < node.children.length; index++) {
@@ -1378,28 +1378,33 @@ export function createSemanticContext(
 			const emission = callEmissionType(call);
 			if (emission && classifyEmission(emission).cardinality === 'zero') continue;
 			if (stage.kind === 'fn' && !stage.parameters?.length) {
-				const input = borrowOrigins(carrier, resolveCall, new Set(seen), scope);
-				const body = new Map(outer);
-				const emitted = new Set<BorrowOrigin>();
-				for (const statement of stage.statements ?? []) {
-					if (statement.kind === 'done' || statement.kind === 'break') break;
-					bindStageInput(statement, input, body);
-					if (statement.kind !== 'next') continue;
-					for (const origin of borrowOrigins(statement, resolveCall, new Set(seen), body)) emitted.add(origin);
-				}
-				scope = new Map(outer).set(call, [...emitted]);
+				const source = carrier, prior = scope;
+				let origins: BorrowOrigin[] | undefined;
+				const input = () => origins ??= borrowOrigins(source, resolveCall, visit, new Set(seen), prior);
+				scope = new Map(outer).set(call, () => {
+					const body = new Map(outer);
+					const emitted = new Set<BorrowOrigin>();
+					for (const statement of stage.statements ?? []) {
+						if (statement.kind === 'done' || statement.kind === 'break') break;
+						bindStageInput(statement, input, body);
+						if (statement.kind !== 'next') continue;
+						for (const origin of borrowOrigins(statement, resolveCall, visit, new Set(seen), body)) emitted.add(origin);
+					}
+					return [...emitted];
+				});
 			}
 			carrier = call;
 		}
-		return borrowOrigins(carrier, resolveCall, seen, scope);
+		return borrowOrigins(carrier, resolveCall, visit, seen, scope);
 	}
 
 	function borrowInputOrigins(node: Node, scope?: BorrowScope): BorrowOrigin[] {
-		return scope?.get(node) ?? [stageInputs?.get(node) ?? staticBorrowOrigin];
+		return scope?.get(node)?.() ?? [stageInputs?.get(node) ?? staticBorrowOrigin];
 	}
 
-	function borrowOrigins(node: Node, resolveCall: BorrowCallResolver = effectiveCallFunction, seen = new Set<Symbol>(), scope?: BorrowScope): BorrowOrigin[] {
-		const roots = (value: Node) => borrowOrigins(value, resolveCall, new Set(seen), scope);
+	function borrowOrigins(node: Node, resolveCall: BorrowCallResolver = effectiveCallFunction, visit?: (node: Node) => void, seen = new Set<Symbol>(), scope?: BorrowScope): BorrowOrigin[] {
+		visit?.(node);
+		const roots = (value: Node) => borrowOrigins(value, resolveCall, visit, new Set(seen), scope);
 		const merge = (values: readonly (Node | undefined)[]) => [...new Set(values.flatMap(value => value ? roots(value) : []))];
 		if (node.kind === 'next') return node.children?.[0] ? roots(node.children[0]) : [];
 		if (node.kind === '?') return merge(node.children.slice(1));
@@ -1414,9 +1419,9 @@ export function createSemanticContext(
 				? merge(items) : [node];
 		}
 		if (node.kind === '$') return borrowInputOrigins(node, scope);
-		if (node.kind === 'ident') return borrowBindingOrigins(node.symbol, resolveCall, seen, scope);
-		if (node.kind === 'call') return borrowCallOrigins(node, resolveCall, seen, scope);
-		if (node.kind === '>>' || node.kind === '->') return borrowThreadOrigins(node, resolveCall, seen, scope);
+		if (node.kind === 'ident') return borrowBindingOrigins(node.symbol, resolveCall, visit, seen, scope);
+		if (node.kind === 'call') return borrowCallOrigins(node, resolveCall, visit, seen, scope);
+		if (node.kind === '>>' || node.kind === '->') return borrowThreadOrigins(node, resolveCall, visit, seen, scope);
 		return [staticBorrowOrigin];
 	}
 
