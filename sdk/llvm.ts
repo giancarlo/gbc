@@ -1076,7 +1076,16 @@ ${members.join('\n')}
 
 		function member(node: Nodes['.']): Value {
 			const projected = facts?.projections?.get(node);
-			if (projected) return expr(projected);
+			if (projected) {
+				const { selected, initializers } = projected;
+				if (!initializers) return expr(selected);
+				let result: Value | undefined;
+				for (const value of initializers) {
+					if (value === selected) result = expr(value);
+					else discardInitializer(value);
+				}
+				return result ?? unsupported(node);
+			}
 			const [receiver, field] = node.children;
 			const input = expr(receiver);
 			const target = field.kind === 'number' ? Number(field.value) : field.kind === 'ident' ? field.symbol.name : undefined;
@@ -2327,24 +2336,36 @@ ${members.join('\n')}
 			}
 		}
 
-		function emitValues(node: Node, yieldValue: (input: Value) => void): void {
+		function discardInitializer(node: Node): void {
+			if (node.kind === 'fn' || node.kind === 'ident') return;
+			if (node.kind === 'propdef' && node.value) return discardInitializer(node.value);
+			if (node.kind === 'data') return node.children.forEach(discardInitializer);
+			const projection = facts?.projections?.get(node);
+			if (!projection) return emitValues(node);
+			if (!projection.initializers) return discardInitializer(projection.selected);
+			projection.initializers.forEach(discardInitializer);
+		}
+
+		function emitValues(node: Node, sink?: (input: Value) => void): void {
+			const emit = sink ? (child: Node) => emitValues(child, sink) : discardInitializer;
+			const yieldValue = sink ?? (() => {});
 			switch (node.kind) {
 				case 'fn':
 					streamBody(node.statements ?? [], yieldValue);
 					return;
 				case ',':
-					for (const child of node.children) emitValues(child, yieldValue);
+					for (const child of node.children) emit(child);
 					return;
 				case '(':
-					emitValues(node.children[0], yieldValue);
+					emit(node.children[0]);
 					return;
 				case 'next':
-					if (node.children?.[0]) emitValues(node.children[0], yieldValue);
+					if (node.children?.[0]) emit(node.children[0]);
 					return;
 				case '?': {
 					const [condition, yes, no] = node.children;
-					branches(operand(expr(condition), 'i1', condition), () => emitValues(yes, yieldValue), () => {
-						if (no) emitValues(no, yieldValue);
+					branches(operand(expr(condition), 'i1', condition), () => emit(yes), () => {
+						if (no) emit(no);
 					});
 					return;
 				}
@@ -2368,7 +2389,7 @@ ${members.join('\n')}
 				case '??': {
 					const [left, right] = node.children;
 					const { present, read } = optionalValue(left);
-					branches(present, () => yieldValue(read()), () => emitValues(right, yieldValue));
+					branches(present, () => yieldValue(read()), () => emit(right));
 					return;
 				}
 				case 'break': return exit(breakLabel, node);

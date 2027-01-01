@@ -218,7 +218,7 @@ export interface CheckedStage<Node> extends CheckedCall<Node> {
 export interface CheckedBody<Node> {
 	readonly inlinePipelines?: ReadonlySet<object>;
 	readonly interpolation?: ReadonlyMap<object, CheckedCall<Node>>;
-	readonly projections?: ReadonlyMap<object, Node>;
+	readonly projections?: ReadonlyMap<object, { readonly selected: Node; readonly initializers?: readonly Node[] }>;
 	readonly literals?: ReadonlyMap<object, readonly string[]>;
 	readonly lastUses?: ReadonlyMap<object, readonly object[]>;
 	readonly calls: ReadonlyMap<object, CheckedCall<Node>>;

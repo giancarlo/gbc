@@ -1998,6 +1998,33 @@ main { spin(0, 0) >> out }`);
 		}
 	});
 
+	s.test('LLVM labeled projections preserve initializer order and the selected value', (a: TestApi) => {
+		const record = '[a = mark(1), b = mark(2), c = mark(3)]';
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			const { ir, errors } = Program().compile(`mark = (i: Int32): Int32 { i >> out; next i };
+main {
+	${record}.b >> out;
+	${record}.1 >> out;
+	[z = mark(3), x = [a = mark(4), b = mark(5)], y = mark(6)].x.a >> out;
+	[mark(7), mark(8)].0 >> out;
+	[s = mark(9), f = (true ? { 12 >> out } : { 14 >> out }), g = (true ? mark : mark),
+	 h = [a = mark(10), b = mark].b, i = [a = mark(11), b = mark], (mark(15), mark, { 13 >> out }, mark(16))].s >> out
+}`, { target });
+			a.equalValues(errors, []);
+			a.assert(ir);
+			const body = ir.slice(ir.indexOf(' = call i32 @gb.fn.'));
+			const events = body.matchAll(/call i32 @gb\.fn\.\d+\(i32 (\d+)\)|call void @gb\.out\.integer/g);
+			a.equalValues(Array.from(events, m => m[1] ?? 'out'),
+				['1', '2', '3', 'out', '1', '2', '3', 'out', '3', '4', '5', '6', 'out', '7', 'out', '9', '10', '11', '15', '16', 'out']);
+			const outputs = Array.from(body.matchAll(/(%v\d+) = sext i32 (%v\d+) to i64\s+call void @gb\.out\.integer\(i64 \1,/g), m => m[2]);
+			const saved = Array.from(body.matchAll(/(%v\d+) = call i32 @gb\.fn\.\d+\(i32 [279]\)/g), m => m[1]);
+			a.equalValues([outputs[0], outputs[1], outputs[3], outputs[4]], saved);
+			const field = body.match(/(%v\d+) = getelementptr \{ i32, i32 \}, ptr %v\d+, i32 0, i32 0\s+(%v\d+) = load i32, ptr \1/);
+			a.assert(field);
+			a.ok(body.includes(`${outputs[2]} = phi i32 [ ${field[2]},`));
+		}
+	});
+
 	s.test('labeled projections evaluate siblings in order while tuples select lazily', (a: TestApi) => {
 		checkBorrowedCall(a, `mark = (i: Int32): Int32 { i >> out; next i };
 main {

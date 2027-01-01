@@ -665,7 +665,7 @@ export function prepareCheckedProgram(
 		let inlinePipelines: Set<Node> | undefined;
 		let interpolation: Map<Node, CheckedCall<Node>> | undefined;
 		let literals: Map<Node, readonly string[]> | undefined;
-		let projections: Map<Node, Node> | undefined;
+		let projections: Map<Node, { selected: Node; initializers?: Node[] }> | undefined;
 		let lastUses: Map<Node, object[]> | undefined;
 		const calls = new Map<Node, CheckedCall<Node>>();
 		const stages = new Map<Node, CheckedStage<Node>[]>();
@@ -1033,7 +1033,10 @@ export function prepareCheckedProgram(
 			const selected = receiver.kind === 'data' ? dataMemberValue(receiver, field)
 				: receiver.kind === 'ident' && receiver.symbol.flags & Flags.Module && field.kind === 'ident' ? field : undefined;
 			if (selected) {
-				(projections ??= new Map<Node, Node>()).set(node, selected);
+				const items = dataItems(receiver);
+				const initializers = items.some(item => item.kind === 'propdef') ? items.map(itemValue) : undefined;
+				if (initializers) for (const value of initializers) resolve(value);
+				(projections ??= new Map()).set(node, { selected, initializers });
 				return resolve(selected);
 			}
 			resolve(receiver);
