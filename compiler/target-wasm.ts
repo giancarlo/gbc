@@ -5424,18 +5424,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileMember(node: NodeMap['.'], fn: FuncBuilder, drops?: ComparisonDrops): Type {
 		const recv = node.children[0];
 		const field = node.children[1];
-		if (recv.kind === 'data') {
-			const selected = memberDataTarget(recv, field);
-			if (!dataItems(recv).some(item => item.kind === 'propdef'))
-				return compileComparisonValue(selected, fn, drops);
-			const type = inferType(node, fn);
-			const stringProjection = isStringType(type);
-			if (!isCopyType(type) && !stringProjection)
-				return compileComparisonValue(selected, fn, drops);
-			const cleanup = drops ?? [];
-			const result = compileLiteralProjection(recv, selected, fn, stringProjection ? drops : cleanup, cleanup);
-			if (!drops) for (const drop of cleanup) drop();
-			return result;
+		if (recv.kind === 'data' || recv.kind === '.') {
+			const result = compileLiteralProjection(node, fn, drops);
+			if (result) return result;
 		}
 		if (
 			recv.kind === 'ident' &&
@@ -5495,29 +5486,47 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return items.length > 0 && items.every(item => isStaticMember(itemValue(item)));
 	}
 
-	function compileLiteralProjection(
-		literal: NodeMap['data'],
-		selected: Node,
-		fn: FuncBuilder,
-		selectedDrops: ComparisonDrops | undefined,
-		discardedDrops = selectedDrops,
-	): Type {
-		let result: Type = BaseTypes.Unknown;
-		function evaluate(item: Node) {
-			const value = itemValue(item);
-			if (value === selected) {
-				result = compileComparisonValue(value, fn, selectedDrops);
-				return;
-			}
-			if (value.kind === ',') return value.children.forEach(evaluate);
-			if (isStaticMember(value)) return;
-			const type = compileComparisonValue(value, fn, discardedDrops);
-			if (hasRuntimeValue(type)) {
-				fn.body.push(OP_DROP);
-				if (isUnionType(type)) fn.body.push(OP_DROP);
-			}
+	function compileLiteralProjection(node: NodeMap['.'], fn: FuncBuilder, drops?: ComparisonDrops): Type | undefined {
+		const path: { literal: NodeMap['data']; selected: Node }[] = [];
+		function resolve(member: NodeMap['.']): Node | undefined {
+			const [recv, field] = member.children;
+			if (evaluatedArguments.get(fn)?.has(recv)) return;
+			const literal = recv.kind === '.' ? resolve(recv) : recv;
+			if (literal?.kind !== 'data' || (recv !== literal && nominalOf(literal))) return;
+			const selected = memberDataTarget(literal, field);
+			if (dataItems(literal).some(item => item.kind === 'propdef'))
+				path.push({ literal, selected });
+			return selected;
 		}
-		dataItems(literal).forEach(evaluate);
+		const target = resolve(node);
+		if (!target) return;
+		if (!path.length) return compileComparisonValue(target, fn, drops);
+
+		const cleanup = drops ?? [];
+		const selectedDrops = isCopyType(inferType(node, fn)) ? cleanup : drops;
+		const project = (index: number): Type => {
+			const step = path[index];
+			if (!step) return compileComparisonValue(target, fn, selectedDrops);
+			let result: Type = BaseTypes.Unknown;
+			const evaluate = (item: Node) => {
+				const value = itemValue(item);
+				if (value === step.selected) {
+					result = project(index + 1);
+					return;
+				}
+				if (value.kind === ',') return value.children.forEach(evaluate);
+				if (isStaticMember(value)) return;
+				const type = compileComparisonValue(value, fn, cleanup);
+				if (hasRuntimeValue(type)) {
+					fn.body.push(OP_DROP);
+					if (isUnionType(type)) fn.body.push(OP_DROP);
+				}
+			};
+			dataItems(step.literal).forEach(evaluate);
+			return result;
+		};
+		const result = project(0);
+		if (!drops) for (const drop of cleanup) drop();
 		return result;
 	}
 
@@ -5530,12 +5539,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type {
 		if (recvType.kind !== 'type' || recvType.family !== 'data')
 			throw new Error('compileMemberLoad: not a data type');
-		if (drops && !evaluatedArguments.get(fn)?.has(recv)) {
-			const literal = literalFieldValue(recv);
-			if (literal.kind === 'data' && !nominalOf(literal)) {
-				return compileLiteralProjection(literal, memberDataTarget(literal, field), fn, drops);
-			}
-		}
 		const layout = fieldLayout(recvType.members);
 		let idx: number | undefined;
 		if (field.kind === 'number') idx = Number(field.value);

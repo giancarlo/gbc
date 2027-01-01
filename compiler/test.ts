@@ -47,7 +47,7 @@ const trailingMixedRecord = 'show = (r: [name: Int32, Int32, last: Int32]) { r.1
 
 const probeOffset = 65536 - 4 * Uint32Array.BYTES_PER_ELEMENT;
 
-function withAllocationProbe(bytes: Uint8Array): Uint8Array {
+function withAllocationProbe(bytes: Uint8Array, poisonBuffers = false): Uint8Array {
 	let pos = 8;
 	function readSize() {
 		let n = 0, shift = 0, byte: number;
@@ -74,6 +74,8 @@ function withAllocationProbe(bytes: Uint8Array): Uint8Array {
 		0x46, 0x04, 0x40, 0x41, 0, 0x0f, 0x0b,
 	];
 	const free = [
+		...(poisonBuffers ? [0, 4, 8].flatMap(offset =>
+			[0x20, 0, 0x41, 0, 0x36, 2, offset]) : []),
 		0x20, 0, ...load(firstHeapPointer), 0x4f, 0x04, 0x40, ...increment(frees), 0x0b,
 	];
 	while (pos < bytes.length) {
@@ -1996,6 +1998,44 @@ main { spin(0, 0) >> out }`);
 		}
 	});
 
+	s.test('labeled projections evaluate siblings in order while tuples select lazily', (a: TestApi) => {
+		checkBorrowedCall(a, `mark = (i: Int32): Int32 { i >> out; next i };
+main {
+	b = Buffer<Int32>(1); set(b, 0, 7);
+	get([x = b, y = mark(2)].x, 0) >> out;
+	[x = [a = 1], y = mark(2)].x.a >> out;
+	([x = [a = 1], y = mark(2)].x.a == 1) >> out;
+	[z = mark(3), x = [a = mark(4), b = mark(5)], y = mark(6)].x.a >> out;
+	[mark(7), mark(8)].0 >> out
+}`, ['2', '7', '2', '1', '2', 'true', '3', '4', '5', '6', '4', '7', '7']);
+	});
+
+	s.test('sibling cleanup keeps borrowed and fresh buffers alive through reads', (a: TestApi) => {
+		for (const value of ['b', 'make()']) {
+			const direct = `[x = ${value}, y = Buffer<Int32>(4)].x`;
+			const nested = `[outer = [x = ${value}, y = Buffer<Int32>(4)], z = Buffer<Int32>(4)].outer.x`;
+			const result = Program().compile(`make = (): own Buffer<Int32> {
+	v = Buffer<Int32>(4); set(v, 0, 7); next v
+};
+main {
+	b = make();
+	get(${direct}, 0) >> out;
+	length(${nested}) >> out;
+	capacity(${nested}) >> out;
+	(${nested} == Buffer<Int32>(4)) >> out;
+	get(b, 0) >> out
+}`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const bytes = withAllocationProbe(result.bytes, true);
+			a.ok(WebAssembly.validate(bytes));
+			const output: string[] = [];
+			const runtime = runWasm(bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['7', '4', '4', 'false', '7']);
+		}
+	});
+
 	s.test('chained literal fields evaluate inner initializers once in order', (a: TestApi) => {
 		const field = (value: string) =>
 			`[outer = [a = mark(1), x = ${value}, y = mark(2)], z = mark(9)].outer.x`;
@@ -2012,7 +2052,7 @@ main {
 		const output: string[] = [];
 		const runtime = runWasm(result.bytes, text => output.push(text));
 		a.equal(runtime.exitCode, 0);
-		a.equalValues(output, ['1', '7', '2', '3', '1', '4', '2', '4', '1', '8', '2', '1']);
+		a.equalValues(output, ['1', '7', '2', '9', '3', '1', '4', '2', '9', '4', '1', '8', '2', '9', '1']);
 	});
 
 	s.test('chained projections release owned receivers of sibling fields', (a: TestApi) => {
