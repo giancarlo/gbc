@@ -9390,6 +9390,50 @@ wrap = <T>(b: var Buffer<T>, x: T): T { show(get(b, 0), replace(b, x)) };`;
 				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 1')));
 			}
 		});
+		p('Direct generic calls check mutable overlap for each concrete specialization.', a => {
+			const source = (main: string, distinct = false) => `
+inspect = <T>(b: var Buffer<T>, value: T) { set(b,0,value) };
+wrap = <T>(b: var Buffer<T>${distinct ? ', other: Buffer<T>' : ''}) { inspect(b,get(${distinct ? 'other' : 'b'},0)) };
+main { ${main} }`;
+			const strings = "b = Buffer<String>(1); set(b,0,'old'); wrap(b)";
+			const ints = 'nums = Buffer<Int32>(1); set(nums,0,1); wrap(nums)';
+			for (const src of [
+				source(ints),
+				source("b = Buffer<String>(1); other = Buffer<String>(1); set(other,0,'old'); wrap(b,other)", true),
+			]) {
+				const result = Program().compile(src);
+				a.equal(result.errors.length, 0);
+				a.ok(result.bytes);
+			}
+			for (const main of [strings, `${ints}; ${strings}`]) {
+				const result = Program().compile(source(main));
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 2')));
+			}
+		});
+
+		p('Imported generic wrappers check direct mutable overlap in source and bundles.', a => {
+			const library = `
+inspect = <T>(b: var Buffer<T>, value: T) { set(b,0,value) };
+export wrap = <T>(b: var Buffer<T>) { inspect(b,get(b,0)) };
+export pipe = <T>(b: var Buffer<T>, x: T) { b >> { inspect($,x); done } };`;
+			for (const bundled of [false, true]) {
+				for (const copy of [false, true]) {
+					a.modules({
+						bundles: bundled ? { '/lib.gbm': { entry: '/lib.gb', files: { '/lib.gb': library } } } : undefined,
+						files: {
+							'/lib.gb': library,
+							'/main.gb': `#importmap { @lib = '${bundled ? './lib.gbm' : './lib.gb'}'; }
+(wrap,pipe) = @lib;
+main { b = Buffer<${copy ? 'Int32' : 'String'}>(1); pipe(b,${copy ? '1' : "'old'"}); wrap(b) }`,
+						},
+						entry: '/main.gb',
+						...(copy ? { out: [] } : { errors: 'mutable borrow of "b" overlaps argument 2' }),
+					});
+				}
+			}
+		});
+
 		p('Mutable arguments cannot overlap non-Copy borrows in ordinary or threaded calls.', a => {
 			const inspect = (call: string, stage = 'inspect = (b: var Buffer<String>, value: String) { value >> out }') => `${stage};
 main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;

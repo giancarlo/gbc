@@ -560,6 +560,7 @@ export function checker({
 	};
 
 	const specializationKey = createSpecializationKey();
+	const inlineCalls = new WeakSet<NodeMap['call']>();
 	const checkedSpecializations = new Set<string>();
 	function isThreadStage(parent: Node, child: Node) {
 		return parent.kind === '->' && parent.children[0] !== child;
@@ -580,18 +581,19 @@ export function checker({
 		const concrete = createSemanticContext(true, bindings);
 		const { resolver: resolve, setNodeType: setConcreteType } = concrete;
 
-		function visit(node: Node, stage = false, dollar?: Type) {
+		function visit(node: Node, stage = false, dollar?: Type, inline = false) {
 			if (node.kind === '$')
 				return setConcreteType(node, dollar ?? reduceType(resolver(node), bindings));
 			if (node.kind === 'fn' && node.typeParameters?.length) return;
 			if (node.kind === '>>') {
 				const source = node.children[0];
-				if (source) visit(source, false, dollar);
+				if (source) visit(source, false, dollar, inline || source.kind === 'fn');
 				return checkSpecializedCalls(node, concrete, (stage, input) =>
-					visit(stage, false, stage.kind === 'fn' && !stageAcceptType(stage) ? input : undefined));
+					visit(stage, false, stage.kind === 'fn' && !stageAcceptType(stage) ? input : undefined, inline || stage.kind === 'fn'));
 			}
 			for (const child of childNodes(node))
-				if (child) visit(child, isThreadStage(node, child), child.kind === 'fn' ? undefined : dollar);
+				if (child) visit(child, isThreadStage(node, child), child.kind === 'fn' ? undefined : dollar, inline || child.kind === 'fn');
+			if (inline && node.kind === 'call') inlineCalls.add(node);
 			checkCtorOperands(node, resolve, stage);
 			if (!stage) {
 				checkSpecializedCalls(node, concrete);
@@ -909,8 +911,10 @@ export function checker({
 		resolve: typeof resolver,
 	) {
 		const stage = deferredStageCalls.get(node);
-		if (stage || needsSpecializedBorrowCheck(target, node.children[0]))
-			return checkMutableCallArgs(fn, node, args, threadArgCount, !stage, resolve, stage);
+		const checkOverlap = stage || (!threadArgCount && !inlineCalls.has(node) && fn.parameters?.some(param => param.ownership === 'var') &&
+			args.some(arg => arg && isTypeParam(resolver(arg))));
+		if (checkOverlap || needsSpecializedBorrowCheck(target, node.children[0]))
+			return checkMutableCallArgs(fn, node, args, threadArgCount, !checkOverlap, resolve, stage);
 		for (let i = threadArgCount; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const initializer = deferredInitializer(args[i]);
