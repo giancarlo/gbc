@@ -9468,6 +9468,33 @@ main { b = Buffer<Int32>(1); set(b, 0, 7); show(get(b, 0), ${same}); get(b, 0) >
 			a.equalValues(expanded.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 1 of the outer call']);
 			checkBorrowedCall(a, source('show(n = replace(b), s = get(b, 0))'), ['new', 'changed!1']);
 		});
+		p('An inline pipe argument borrows from its emitted value.', a => {
+			const source = (first: string, owner: string, copy = false) => {
+				const type = copy ? 'Int32' : 'String';
+				return `replace = (b: var Buffer<${type}>): Int32 { set(b, 0, ${copy ? '9' : "'new'"}); next 1 };
+show = (s: ${type}, n: Int32) { t = 'changed!\${n}'; s >> out; t >> out };
+main {
+	b = Buffer<${type}>(1); set(b, 0, ${copy ? '7' : "'original${1}'"});
+	other = Buffer<${type}>(1); set(other, 0, ${copy ? '8' : "'old'"});
+	show(${first}, replace(${owner}))
+}`;
+			};
+			for (const first of [
+				'get(b, 0)',
+				'b >> { next get($, 0) }',
+				'get(b, 0) >> { next $ }',
+				'0 >> { next get(b, 0) }',
+				'get(b, 0) >> (s: String): String { next s }',
+				'b >> { s = get($, 0); next (other >> { next s }) }',
+			]) {
+				const result = Program().compile(source(first, 'b'));
+				a.equal(result.bytes, undefined);
+				a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 1 of the outer call']);
+				checkBorrowedCall(a, source(first, 'other'), ['original1', 'changed!1']);
+			}
+			checkBorrowedCall(a, source('b >> { next get($, 0) }', 'b', true), ['7', 'changed!1']);
+			checkBorrowedCall(a, source('other >> { next get(b, 0) }', 'other'), ['original1', 'changed!1']);
+		});
 		p('Inline stages mutate only during evaluation of their containing expression.', a => {
 			const source = (definition: string, expression: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
 ${definition};
