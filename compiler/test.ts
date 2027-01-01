@@ -732,7 +732,7 @@ main {
 	});
 });
 
-const inlinePipeEquality = spec('Inline pipe equality', s => {
+const inlinePipeComparisons = spec('Inline pipe comparisons', s => {
 	for (const debug of [false, true]) {
 		const compare = (op: string, value: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
 main {
@@ -740,7 +740,16 @@ main {
 	other = Buffer<String>(1); set(other, 0, 'old');
 	(get(b, 0) ${op} (0 >> { replace(other) >> out; next '${value}' })) >> out
 }`;
+		const order = (op: string) => `main {
+	((0 >> { 1 >> out; next 3 }) ${op} (0 >> { 2 >> out; next 3 })) >> out
+}`;
 		for (const [name, src, expected] of [
+			['Int32 left', 'main { ((1 >> { $ + 1 }) < 3) >> out; 9 >> out }', ['true', '9']],
+			['Int32 right', 'main { (2 > (1 >> { $ })) >> out; 9 >> out }', ['true', '9']],
+			['Int32 <', order('<'), ['1', '2', 'false']],
+			['Int32 <=', order('<='), ['1', '2', 'true']],
+			['Int32 >', order('>'), ['1', '2', 'false']],
+			['Int32 >=', order('>='), ['1', '2', 'true']],
 			['String ==', compare('==', 'original1'), ['1', 'true']],
 			['String !=', compare('!=', 'different'), ['1', 'true']],
 			['String left', `main {
@@ -1410,7 +1419,7 @@ main { check(Buffer<Int32>(4)) }`);
 		checkBorrowedCall(a, `${f} main { ${hello};
 			b = Array<Int32>(2); set(b,0,7); set(b,1,9); f(b) >> out }`, ['hello', '7', '9']);
 	});
-	s.addSpec(inlinePipeEquality);
+	s.addSpec(inlinePipeComparisons);
 	s.addSpec(borrowingUnionResults);
 	s.addSpec(borrowingBufferResults);
 	s.addSpec(borrowingRecordResults(''));

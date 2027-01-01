@@ -2914,11 +2914,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 		const equality = kind === '==' || kind === '!=';
 		const drops: ComparisonDrops | undefined = equality ? [] : undefined;
-		const compileOperand = equality ? compileValueExpr : compileComparisonValue;
-		const actualLt = compileOperand(lhs, fn, drops);
+		const actualLt = compileValueExpr(lhs, fn, drops);
 		if (floatType) coerceToFloat(actualLt, fn, floatType);
 		else if (useWide) coerceToInt64(actualLt, fn);
-		const actualRt = compileOperand(rhs, fn, drops);
+		const actualRt = compileValueExpr(rhs, fn, drops);
 		if (floatType) coerceToFloat(actualRt, fn, floatType);
 		else if (useWide) coerceToInt64(actualRt, fn);
 		if (equality && isStringType(actualLt) && isStringType(actualRt)) {
