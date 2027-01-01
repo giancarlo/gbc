@@ -1,0 +1,78 @@
+fail = (): Void { runtime.exit(1) };
+Size = 4194560;
+type Accepted = NativeHandle | Closed | WouldBlock | Interrupted | IoError | OutOfMemory | Unsupported;
+accept = (h: PollHandle): own Accepted {
+	h >> (l: Listener): own Accepted { @socket.accept(l) } | NativeHandle { Closed() } | Pending { Closed() }
+};
+listen = (s: @http.Server, q: var @event.Loop) {
+	accept(get(q.entries,@event.slot(q)).handle) >> (peer: own NativeHandle) {
+		@http.admit(s,q,peer) >> Int64 { 'admit:' >> out } | Busy { 'full:' >> out }
+			| Closed { fail() } | Unsupported { fail() } | IoError { fail() } | InvalidRange { fail() }; done
+	} | Error { fail() };
+	@event.rearm(q,PollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
+};
+respond = (s: var @http.Server, q: var @event.Loop, size: Int32, cancel: Bool) {
+	mime = Buffer<Uint8>(10);
+	set(mime,0,Uint8(116)); set(mime,1,Uint8(101)); set(mime,2,Uint8(120)); set(mime,3,Uint8(116)); set(mime,4,Uint8(47));
+	set(mime,5,Uint8(112)); set(mime,6,Uint8(108)); set(mime,7,Uint8(97)); set(mime,8,Uint8(105)); set(mime,9,Uint8(110));
+	body = Buffer<Uint8>(size);
+	set(body,0,Uint8(65)); set(body,size - 1,Uint8(90));
+	@http.respond(s,q,200,mime,body) >> (p: @http.InProgress) {
+		p.id < Int64(1) ? fail();
+		cancel ? (!@event.cancel(q,p.id) ? fail());
+		'reply:' >> out
+	} | Error { fail() }
+};
+upgrade = (s: var @http.Server, q: var @event.Loop) {
+	@http.upgrade(s,q) >> (tail: Buffer<Uint8>) {
+		get(q.entries,@event.slot(q)).handle >> (h: NativeHandle) {
+			writeFrom(h,tail,0,length(tail)) >> Int32 { $ >> out } | Error { fail() }
+		} | Listener { fail() } | Pending { fail() }
+	} | Error { fail() };
+	@http.upgrade(s,q) >> InvalidRange { ':' >> out } | Buffer<Uint8> { fail() };
+	@event.release(q)
+};
+dispatch = (s: var @http.Server, q: var @event.Loop) {
+	(@event.flags(q) == @event.Timeout ? 'timeout:' : @event.flags(q) == @event.Cancelled ? 'cancel:' : '') >> out;
+	@http.step(s,q) >> (r: @http.Request) {
+		r.target >> out;
+		@http.header(r,'host') >> String { $ >> out } | Error { fail() };
+		@http.header(r,'X-tEsT') >> String { $ >> out } | NotFound { '' >> out };
+		@http.header(r,'Content-Type') >> String { $ >> out } | NotFound { '' >> out };
+		r.target == '/raw' ? (stdout(r.headers) >> Int32 { $ != length(r.headers) ? fail() } | Error { fail() });
+		r.target == '/upgrade' ? upgrade(s,q) : respond(s,q,r.target == '/big' ? 4194304 : 2,r.target == '/cancel')
+	} | (p: @http.InProgress) { p.id < Int64(1) ? fail(); 'wait:' >> out } | (c: @http.Complete) { c.written < 1 ? fail(); 'done:' >> out } | Error { 'end:' >> out }
+};
+report = (q: @event.Loop) {
+	@event.count(q) >> out;
+	@event.bytes(q) >> out;
+	line = Buffer<Uint8>(1);
+	set(line,0,Uint8(10));
+	stdout(line) >> Int32 { $ != 1 ? fail() } | Error { fail() }
+};
+serve = (s: var @http.Server, q: var @event.Loop, listener: own Listener, port: Int32) {
+	@event.submit(q,listener,PollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
+	port >> out;
+	':' >> out;
+	report(q);
+	loop >> {
+		@event.step(q,60000) >> Int64 {
+			$ == Int64(0) ? done;
+			@event.slot(q) == 0 ? listen(s,q) : dispatch(s,q);
+			report(q)
+		} | Error { fail() }
+	}
+};
+main {
+	@http.create(0,1,1,1) >> InvalidRange { '' >> out } | (s: own @http.Server) { s.limit >> out; fail() };
+	@http.create(4,256,1073741824,1) >> InvalidRange { '' >> out } | (s: own @http.Server) { s.limit >> out; fail() };
+	@http.create(1,256,256,0) >> InvalidRange { '' >> out } | (s: own @http.Server) { s.limit >> out; fail() };
+	@tcp.listen('127.0.0.1',0,8) >> (listener: own Listener) {
+		port = @tcp.localPort(listener) >> Int32 { $ } | Error { -1 };
+		port < 1 ? fail();
+		@event.create(4,Size * 2) >> (q: own @event.Loop) {
+			@http.create(4,256,Size,1000) >> (s: own @http.Server) { serve(s,q,listener,port); done } | Error { fail() }; done
+		} | Error { fail() }; done
+	} | Unsupported { 'Unsupported' >> out } | IoError { fail() }
+		| InvalidRange { fail() } | OutOfMemory { fail() }
+}

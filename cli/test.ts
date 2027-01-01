@@ -1323,6 +1323,43 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('packaged bounded HTTP serves fragmented GETs, hands off upgrades and drains stalled peers', (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-http-'));
+		const options = { cwd, encoding: 'utf8', timeout: 30000 } as const;
+		const cli = (...args: string[]) => execFileSync(process.execPath, [executable, ...args], options);
+		try {
+			const source = readFileSync(new URL('../../cli/test-http.gb', import.meta.url), 'utf8');
+			writeFileSync(join(cwd, 'http.gb'), source);
+			const imports = () => WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(join(cwd, 'http.wasm'))))
+				.map(i => i.name).sort();
+			cli('build', 'http.gb');
+			a.equalValues(imports(), ['exitHost', 'monotonicMilliseconds', 'out_buffer', 'stdoutHost']);
+			a.equal(cli('run', 'http.wasm'), 'Unsupported');
+			if (hasLinker) {
+				cli('build', '--llvm-wasm', 'http.gb');
+				a.equalValues(imports(), ['exitHost', 'out_buffer']);
+				a.equal(cli('run', 'http.wasm'), 'Unsupported');
+			}
+			cli('build', '--native', 'http.gb');
+			if (process.platform === 'linux') {
+				const result = Program().compile(source, { target: 'llvm', nativeOS: 'linux' });
+				a.equalValues(result.errors, []);
+				a.assert(result.ir);
+				if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', join(cwd, 'http.x64.o'));
+				const host = nativeToolchain('linux', process.arch);
+				const object = join(cwd, 'http.o');
+				compileObject(result.ir, '-mtriple=' + host.target, object);
+				const wrapper = new URL('../../cli/test-http.c', import.meta.url).pathname;
+				execFileSync(host.command, [...host.args, wrapper, '-Wl,--wrap=write', object, '-o', join(cwd, 'forced')]);
+				const peer = new URL('../../cli/test-http.mjs', import.meta.url).pathname;
+				execFileSync(process.execPath, [peer], options);
+				execFileSync(process.execPath, [peer, 'forced'], options);
+			} else a.equal(execFileSync(join(cwd, 'http'), [], options), 'Unsupported');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
 	s.test('packaged event loop matches listener, pending connection and FIFO by ID', (a: TestApi) => {
 		if (process.platform !== 'linux') a.ok(true);
 		else {

@@ -1,0 +1,285 @@
+(monotonicMilliseconds) = @.time;
+(Loop, slot, flags, submit, release, rearm, Timeout, Cancelled) = @.event;
+(readInto, writeFrom, PollRead, PollWrite) = @.index;
+
+export type Server = [
+	data: Buffer<Uint8>, used: Buffer<Int32>, phase: Buffer<Int32>,
+	stride: Int32, limit: Int32, response: Int32, timeout: Int32
+];
+export type Request = [target: String, headers: Buffer<Uint8>];
+export type InProgress = [id: Int64];
+export type Complete = [written: Int32];
+
+make = (slots: Int32, maxHeader: Int32, maxResponse: Int32, timeoutMs: Int32, size: Int32): own Server | InvalidRange {
+	slots <= 0 || maxHeader <= 0 || maxResponse <= 0 || timeoutMs <= 0 || slots > 536870909 || Int64(size) * Int64(slots) > Int64(2147483639)
+		? InvalidRange() : Server([data=Buffer<Uint8>(slots * size),used=Buffer<Int32>(slots),phase=Buffer<Int32>(slots),
+			stride=size,limit=maxHeader,response=maxResponse,timeout=timeoutMs])
+};
+export create = (slots: Int32, maxHeader: Int32, maxResponse: Int32, timeoutMs: Int32): own Server | InvalidRange {
+	make(slots,maxHeader,maxResponse,timeoutMs,maxHeader > maxResponse ? maxHeader : maxResponse)
+};
+
+type Admission = Int64 | InvalidRange | Busy | Closed | Unsupported | IoError;
+export admit = (s: Server, q: var Loop, peer: own NativeHandle): own Admission {
+	capacity(q.entries) > capacity(s.used) ? InvalidRange() :
+		(monotonicMilliseconds() >> Float64 { submit(q,peer,PollRead,$ + Float64(s.timeout),s.stride) }
+			| Unsupported { Unsupported() } | IoError { IoError() })
+};
+
+byte = (b: Buffer<Uint8>, i: Int32): Int32 { Int32(get(b,i)) };
+lower = (c: Int32): Int32 { c >= 65 && c <= 90 ? c + 32 : c };
+
+copy = (b: Buffer<Uint8>, i: Int32, end: Int32): own Buffer<Uint8> {
+	dst = Buffer<Uint8>(end - i);
+	loop >> (j: Int32) {
+		j >= end - i ? break;
+		set(dst,j,get(b,i + j))
+	};
+	next dst
+};
+text = (b: Buffer<Uint8>, i: Int32, end: Int32, fold: Bool): own String {
+	end <= i ? '' : end - i == 1 ? String(Char(fold ? lower(byte(b,i)) : byte(b,i)))
+		: '${text(b,i,i + (end - i) / 2,fold)}${text(b,i + (end - i) / 2,end,fold)}'
+};
+
+space = (c: Int32): Bool { c == 32 || c == 9 };
+digit = (c: Int32): Bool { c >= 48 && c <= 57 };
+alpha = (c: Int32): Bool { lower(c) >= 97 && lower(c) <= 122 };
+hex = (c: Int32): Bool { digit(c) || (lower(c) >= 97 && lower(c) <= 102) };
+token = (c: Int32): Bool {
+	alpha(c) || digit(c) || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 ||
+	c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+};
+
+regChar = (c: Int32): Bool {
+	(token(c) && c != 35 && c != 37 && c != 94 && c != 96 && c != 124) ||
+	c == 40 || c == 41 || c == 44 || c == 59 || c == 61
+};
+escape = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool {
+	end - i >= 3 && byte(b,i) == 37 && hex(byte(b,i + 1)) && hex(byte(b,i + 2))
+};
+port = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool {
+	i == end ? true : !digit(byte(b,i)) ? false : port(b,i + 1,end)
+};
+regName = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool {
+	i == end ? true : byte(b,i) == 58 ? port(b,i + 1,end) : regChar(byte(b,i)) ? regName(b,i + 1,end)
+		: escape(b,i,end) ? regName(b,i + 3,end) : false
+};
+ipv4 = (b: Buffer<Uint8>, i: Int32, end: Int32, parts: Int32, n: Int32): Bool {
+	n > 255 ? false : i == end ? n >= 0 && parts == 3
+		: byte(b,i) == 46 ? (n >= 0 && parts < 3 ? ipv4(b,i + 1,end,parts + 1,-1) : false)
+		: n == 0 || !digit(byte(b,i)) ? false : ipv4(b,i + 1,end,parts,(n < 0 ? 0 : n * 10) + byte(b,i) - 48)
+};
+hexEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i == end || !hex(byte(b,i)) ? i : hexEnd(b,i + 1,end)
+};
+groups = (n: Int32, gap: Bool): Bool { gap ? n < 8 : n == 8 };
+ipv6 = (b: Buffer<Uint8>, i: Int32, end: Int32, n: Int32, gap: Bool): Bool {
+	hexEnd(b,i,end) >> (j: Int32) {
+		n >= 8 || j - i > 4 ? false
+		: j == end ? (j > i && groups(n + 1,gap))
+		: byte(b,j) == 46 ? groups(n + 2,gap) && ipv4(b,i,end,0,-1)
+		: byte(b,j) != 58 || (i == j && n != 0) || j + 1 >= end ? false
+		: byte(b,j + 1) == 58 ? (!gap && (j + 2 == end ? groups(i == j ? 0 : n + 1,true) : ipv6(b,j + 2,end,i == j ? 0 : n + 1,true)))
+		: i != j && ipv6(b,j + 1,end,n + 1,gap)
+	}
+};
+future = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool {
+	i >= end ? true : regChar(byte(b,i)) || byte(b,i) == 58 ? future(b,i + 1,end) : false
+};
+literal = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool {
+	i >= end ? false : lower(byte(b,i)) != 118 ? ipv6(b,i,end,0,false) :
+		(hexEnd(b,i + 1,end) >> (j: Int32) { j > i + 1 && j + 1 < end && byte(b,j) == 46 && future(b,j + 1,end) })
+};
+bracketEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i >= end || byte(b,i) == 93 ? i : bracketEnd(b,i + 1,end)
+};
+authority = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool {
+	i >= end || byte(b,i) == 58 ? false : byte(b,i) != 91 ? regName(b,i,end) :
+		(bracketEnd(b,i + 1,end) >> (j: Int32) {
+			j < end && literal(b,i + 1,j) && (j + 1 == end || (byte(b,j + 1) == 58 && port(b,j + 2,end)))
+		})
+};
+authorityEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i == end || byte(b,i) == 47 || byte(b,i) == 63 || byte(b,i) == 32 ? i : authorityEnd(b,i + 1,end)
+};
+pathEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i >= end ? -1 : (byte(b,i) >> (c: Int32) {
+		c == 32 ? i : regChar(c) || c == 47 || c == 58 || c == 63 || c == 64 ? pathEnd(b,i + 1,end)
+			: escape(b,i,end) ? pathEnd(b,i + 3,end) : -1
+	})
+};
+absolute = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	authorityEnd(b,i,end) >> (j: Int32) { authority(b,i,j) ? pathEnd(b,j,end) : -1 }
+};
+targetEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i >= end ? -1 : byte(b,i) == 47 ? pathEnd(b,i,end)
+		: end - i >= 7 && text(b,i,i + 7,true) == 'http://' ? absolute(b,i + 7,end)
+		: end - i >= 8 && text(b,i,i + 8,true) == 'https://' ? absolute(b,i + 8,end) : -1
+};
+nameEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i >= end ? -1 : byte(b,i) == 58 ? i : token(byte(b,i)) ? nameEnd(b,i + 1,end) : -1
+};
+valueEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i >= end - 1 ? -1 : (byte(b,i) >> (c: Int32) {
+		c == 13 && byte(b,i + 1) == 10 ? i : c == 9 || (c >= 32 && c < 127) ? valueEnd(b,i + 1,end) : -1
+	})
+};
+left = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i < end && space(byte(b,i)) ? left(b,i + 1,end) : i
+};
+right = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	end > i && space(byte(b,end - 1)) ? right(b,i,end - 1) : end
+};
+zeroes = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool {
+	i >= end ? true : byte(b,i) != 48 ? false : zeroes(b,i + 1,end)
+};
+sameName = (b: Buffer<Uint8>, start: Int32, end: Int32, key: String, offset: Int32): Bool {
+	end - start != length(key) ? false : offset == length(key) ? true
+		: lower(byte(b,start + offset)) != lower(Int32(get(key,offset))) ? false
+		: sameName(b,start,end,key,offset + 1)
+};
+field = (b: Buffer<Uint8>, start: Int32, colon: Int32, i: Int32, end: Int32, seen: Int32): Int32 {
+	sameName(b,start,colon,'transfer-encoding',0) ? -1
+	: sameName(b,start,colon,'host',0) ? ((seen & 1) == 0 && authority(b,i,end) ? (seen | 1) : -1)
+	: sameName(b,start,colon,'content-length',0) ? ((seen & 2) == 0 && i < end && zeroes(b,i,end) ? (seen | 2) : -1) : seen
+};
+validFields = (b: Buffer<Uint8>, i: Int32, end: Int32, seen: Int32): Bool {
+	colon = nameEnd(b,i,end);
+	line = colon <= i ? -1 : valueEnd(b,colon + 1,end);
+	next seen < 0 ? false : i == end - 2 ? ((seen & 1) != 0) : line < 0 ? false
+		: validFields(b,line + 2,end,field(b,i,colon,left(b,colon + 1,line),right(b,colon + 1,line),seen))
+};
+
+lookup = (b: Buffer<Uint8>, i: Int32, key: String): own String | NotFound {
+	colon = nameEnd(b,i,length(b));
+	line = colon <= i ? -1 : valueEnd(b,colon + 1,length(b));
+	next line < 0 ? NotFound() : sameName(b,i,colon,key,0)
+		? text(b,left(b,colon + 1,line),right(b,colon + 1,line),false) : lookup(b,line + 2,key)
+};
+export header = (r: Request, name: String): own String | NotFound { lookup(r.headers,0,name) };
+
+boundary = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i >= end ? 0 : byte(b,i) == 10 && byte(b,i - 1) == 13 && byte(b,i - 2) == 10 && byte(b,i - 3) == 13 ?
+		i + 1 : boundary(b,i + 1,end)
+};
+
+type Failure = InvalidRange | Busy | Closed | Unsupported | IoError;
+type Progress = InProgress | Failure;
+type Result = Request | Complete | Progress;
+
+clear = (s: var Server, i: Int32) { set(s.used,i,0); set(s.phase,i,0) };
+finish = (s: var Server, q: var Loop) { clear(s,slot(q)); release(q) };
+reject = (s: var Server, q: var Loop, e: own Failure): own Failure {
+	finish(s,q);
+	next e
+};
+resume = (s: var Server, q: var Loop, mask: Int32, deadline: Float64): own Progress {
+	rearm(q,mask,deadline) >> Int64 { InProgress([id=$]) }
+		| Busy { reject(s,q,Busy()) } | Closed { reject(s,q,Closed()) } | InvalidRange { reject(s,q,InvalidRange()) }
+};
+again = (s: var Server, q: var Loop, mask: Int32): own Progress {
+	get(q.deadlines,slot(q)) >> (deadline: Float64): own Progress { resume(s,q,mask,deadline) }
+};
+request = (s: var Server, i: Int32, base: Int32, end: Int32, stop: Int32, first: Int32): own Request {
+	set(s.phase,i,base - end);
+	next [target=text(s.data,base + 4,stop,false),headers=copy(s.data,first,end)]
+};
+parse = (s: var Server, q: var Loop, i: Int32, base: Int32, end: Int32): own Request | Failure {
+	stop = targetEnd(s.data,base + 4,end);
+	first = stop > end - 13 ? end : stop + 11;
+	next stop <= base + 4 || stop > end - 13 || text(s.data,base,base + 4,false) != 'GET ' ||
+		text(s.data,stop,stop + 9,false) != ' HTTP/1.1' || byte(s.data,stop + 9) != 13 || byte(s.data,stop + 10) != 10 ||
+		!validFields(s.data,first,end,0) ? reject(s,q,InvalidRange()) :
+		request(s,i,base,end,stop,first)
+};
+received = (s: var Server, q: var Loop, i: Int32, base: Int32, old: Int32, n: Int32): own Result {
+	end = boundary(s.data,base + (old < 3 ? 3 : old),base + old + n);
+	set(s.used,i,old + n);
+	next end != 0 ? parse(s,q,i,base,end) : old + n >= s.limit ? reject(s,q,InvalidRange()) : again(s,q,PollRead)
+};
+complete = (s: var Server, q: var Loop, n: Int32): own Complete {
+	finish(s,q);
+	next [written=n]
+};
+sent = (s: var Server, q: var Loop, offset: Int32, n: Int32): own Result {
+	set(s.phase,slot(q),offset + n + 1);
+	next offset + n == get(s.used,slot(q)) ? complete(s,q,offset + n)
+		: n == 0 ? reject(s,q,IoError()) : again(s,q,PollWrite)
+};
+transferBytes = (h: PollHandle, b: var Buffer<Uint8>, base: Int32, used: Int32, phase: Int32, limit: Int32): own Int32 | EndOfFile | WouldBlock | Interrupted | Closed | IoError | InvalidRange | Unsupported {
+	h >> NativeHandle { phase == 0 ? readInto($,b,base + used,limit - used) : writeFrom($,b,base + phase - 1,used - phase + 1) }
+		| Listener { InvalidRange() } | Pending { InvalidRange() }
+};
+drive = (s: var Server, q: var Loop, i: Int32, base: Int32, used: Int32, phase: Int32): own Result {
+	transferBytes(get(q.entries,i).handle,s.data,base,used,phase,s.limit)
+		>> Int32 { phase == 0 ? received(s,q,i,base,used,$) : sent(s,q,phase - 1,$) }
+		| WouldBlock { again(s,q,phase == 0 ? PollRead : PollWrite) }
+		| Interrupted { again(s,q,phase == 0 ? PollRead : PollWrite) }
+		| EndOfFile { reject(s,q,Closed()) } | Closed { reject(s,q,Closed()) }
+		| InvalidRange { reject(s,q,InvalidRange()) } | Unsupported { reject(s,q,Unsupported()) }
+		| IoError { reject(s,q,IoError()) }
+};
+export step = (s: var Server, q: var Loop): own Result {
+	slot(q) >> (i: Int32): own Result {
+		i < 0 || i >= capacity(s.used) ? InvalidRange() : flags(q) == Timeout || flags(q) == Cancelled ? reject(s,q,Closed())
+			: get(s.phase,i) < 0 ? Busy() : drive(s,q,i,i * s.stride,get(s.used,i),get(s.phase,i))
+	}
+};
+
+append = (s: var Server, i: Int32, c: Int32) {
+	set(s.data,i * s.stride + get(s.used,i),Uint8(c));
+	set(s.used,i,get(s.used,i) + 1)
+};
+appendBytes = (s: var Server, i: Int32, bytes: Buffer<Uint8>) {
+	base = i * s.stride + get(s.used,i);
+	loop >> (j: Int32) {
+		j >= length(bytes) ? break;
+		set(s.data,base + j,get(bytes,j))
+	};
+	set(s.used,i,get(s.used,i) + length(bytes))
+};
+digits = (n: Int32): Int32 { n < 10 ? 1 : 1 + digits(n / 10) };
+decimal = (s: var Server, i: Int32, n: Int32): Void {
+	n >> Int32 { $ >= 10 ? decimal(s,i,$ / 10) };
+	append(s,i,48 + (n - n / 10 * 10))
+};
+frame = (s: var Server, i: Int32, status: Int32, contentType: Buffer<Uint8>, body: Buffer<Uint8>) {
+	set(s.used,i,0);
+	(72,84,84,80,47,49,46,49,32) >> (c: Int32) { append(s,i,c) };
+	decimal(s,i,status);
+	(32,13,10,67,111,110,116,101,110,116,45,84,121,112,101,58,32) >> (c: Int32) { append(s,i,c) };
+	appendBytes(s,i,contentType);
+	(13,10,67,111,110,116,101,110,116,45,76,101,110,103,116,104,58,32) >> (c: Int32) { append(s,i,c) };
+	decimal(s,i,length(body));
+	(13,10,67,111,110,110,101,99,116,105,111,110,58,32,99,108,111,115,101,13,10,13,10) >> (c: Int32) { append(s,i,c) };
+	appendBytes(s,i,body);
+	set(s.phase,i,1)
+};
+visible = (b: Buffer<Uint8>, i: Int32): Bool {
+	i >= length(b) ? true : byte(b,i) < 32 || byte(b,i) >= 127 ? false : visible(b,i + 1)
+};
+ready = (s: Server, i: Int32): Bool { i >= 0 && i < capacity(s.phase) && get(s.phase,i) < 0 };
+
+send = (s: var Server, q: var Loop, i: Int32, status: Int32, contentType: Buffer<Uint8>, body: Buffer<Uint8>, now: Float64): own Progress {
+	frame(s,i,status,contentType,body);
+	next resume(s,q,PollWrite,now + Float64(s.timeout))
+};
+export respond = (s: var Server, q: var Loop, status: Int32, contentType: Buffer<Uint8>, body: Buffer<Uint8>): own Progress {
+	!ready(s,slot(q)) ? InvalidRange() :
+		status < 200 || status > 599 || status == 204 || status == 304 || (status == 205 && length(body) != 0) || length(contentType) == 0 ||
+		Int64(length(contentType)) + Int64(length(body)) + Int64(70 + digits(length(body))) > Int64(s.response) || !visible(contentType,0) ? reject(s,q,InvalidRange()) :
+		(monotonicMilliseconds() >> Float64 { send(s,q,slot(q),status,contentType,body,$) }
+			| IoError { reject(s,q,IoError()) } | Unsupported { reject(s,q,Unsupported()) })
+};
+
+handoff = (s: var Server, i: Int32, base: Int32): own Buffer<Uint8> {
+	bytes = copy(s.data,base - get(s.phase,i),base + get(s.used,i));
+	clear(s,i);
+	next bytes
+};
+export upgrade = (s: var Server, q: Loop): own Buffer<Uint8> | InvalidRange {
+	slot(q) >> (i: Int32): own Buffer<Uint8> | InvalidRange {
+		ready(s,i) ? handoff(s,i,i * s.stride) : InvalidRange()
+	}
+};
