@@ -42,6 +42,7 @@ function buildStdlib() {
 					tcp,
 					socket,
 					new URL('unix.gb', root).pathname,
+					new URL('event.gb', root).pathname,
 				],
 			),
 		);

@@ -1,0 +1,159 @@
+expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out; done };
+add = (q: var @event.Loop, path: String, size: Int32, deadline: Float64, mask: Int32): Int64 {
+	@fs.tryLock(path) >> (h: own NativeHandle) {
+		@event.submit(q,h,mask,deadline,size) >> Int64 { $ } | Busy { Int64(-1) }
+			| InvalidRange { Int64(-2) } | Closed { Int64(-3) }
+	} | Error { Int64(-4) }
+};
+step = (q: var @event.Loop, ms: Int32): Int64 {
+	@event.step(q,ms) >> Int64 { $ } | Busy { Int64(-1) } | InvalidRange { Int64(-2) }
+		| IoError { Int64(-3) } | Interrupted { Int64(-4) } | Unsupported { Int64(-5) }
+		| Closed { Int64(-6) } | OutOfMemory { Int64(-7) }
+};
+again = (q: var @event.Loop): Int64 {
+	@event.rearm(q,0.0) >> Int64 { $ } | Error { Int64(-1) }
+};
+empty = (q: @event.Loop) {
+	expect(@event.count(q) == 0 && @event.bytes(q) == 0 && @event.slot(q) == -1)
+};
+cycle = (q: var @event.Loop) {
+	id = add(q,'clock',10,0.0,PollRead);
+	expect(id > Int64(0));
+	expect(step(q,99) == Int64(-3));
+	expect(step(q,81) == Int64(-3));
+	expect(@event.cancel(q,id));
+	expect(!@event.cancel(q,id));
+	expect(step(q,99) == id && @event.flags(q) == @event.Cancelled);
+	expect(again(q) == Int64(-1));
+	@event.release(q);
+	empty(q)
+};
+closed = (q: var @event.Loop, cancel: Bool) {
+	terminal = @fs.tryLock('ready') >> (h: own NativeHandle) {
+		expect(close(h) >> Int32 { true } | Error { false });
+		next @event.submit(q,h,PollRead,cancel ? 0.0 : 1000.0,0) >> Int64 { $ } | Error { Int64(-1) }
+	} | Error { Int64(-1) };
+	ready = add(q,'ready',0,0.0,PollRead);
+	expect(!cancel || @event.cancel(q,terminal));
+	expect(step(q,99) == Int64(-6));
+	expect(step(q,99) == terminal);
+	expect(@event.flags(q) == (cancel ? @event.Cancelled : @event.Timeout));
+	@event.release(q);
+	expect(step(q,0) == ready && (@event.flags(q) & PollRead) != 0);
+	@event.release(q);
+	empty(q)
+};
+fair = (q: var @event.Loop, cancel: Bool) {
+	deadline = cancel ? 0.0 : 1000.0;
+	terminal = add(q,'stall',0,deadline,PollRead);
+	ready = add(q,'ready',0,0.0,PollRead);
+	expect(!cancel || @event.cancel(q,terminal));
+	expect(step(q,99) == terminal);
+	expect(@event.flags(q) == (cancel ? @event.Cancelled : @event.Timeout));
+	@event.release(q);
+	replacement = add(q,'stall',0,deadline,PollRead);
+	expect(!cancel || @event.cancel(q,replacement));
+	expect(step(q,99) == ready && (@event.flags(q) & PollRead) != 0);
+	@event.release(q);
+	expect(step(q,99) == replacement);
+	@event.release(q);
+	empty(q)
+};
+timers = (q: var @event.Loop) {
+	id = add(q,'ready',1,0.0,PollRead);
+	expect(step(q,0) == id);
+	nextId = @event.rearm(q,1000.0) >> Int64 { $ } | Error { Int64(-1) };
+	expect(nextId > id);
+	expect(step(q,99) == nextId && @event.flags(q) == @event.Timeout);
+	@event.release(q);
+	empty(q)
+};
+rotate = (q: var @event.Loop) {
+	a = add(q,'ready',3,0.0,PollRead);
+	b = add(q,'ready',3,0.0,PollRead);
+	c = add(q,'ready',4,0.0,PollRead);
+	expect(step(q,0) == a);
+	expect(add(q,'ready',0,0.0,PollRead) == Int64(-1));
+	d = again(q);
+	expect(step(q,99) == b);
+	e = again(q);
+	expect(step(q,99) == c);
+	f = again(q);
+	expect(step(q,0) == e);
+	@event.release(q);
+	g = add(q,'stall',3,0.0,PollRead);
+	expect(!@event.cancel(q,e));
+	expect(step(q,99) == f);
+	@event.release(q);
+	expect(step(q,99) == d);
+	@event.release(q);
+	expect(step(q,0) == Int64(0));
+	expect(@event.cancel(q,g));
+	expect(step(q,99) == g && @event.flags(q) == @event.Cancelled);
+	@event.release(q);
+	empty(q)
+};
+run = (q: var @event.Loop) {
+	expect(step(q,-1) == Int64(-2));
+	expect(add(q,'ready',-1,0.0,PollRead) == Int64(-2));
+	expect(add(q,'ready',0,-1.0,PollRead) == Int64(-2));
+	expect(add(q,'ready',0,0.0,8) == Int64(-2));
+	empty(q);
+	a = add(q,'stall',3,0.0,PollRead);
+	expect(step(q,0) == Int64(0));
+	b = add(q,'ready',7,0.0,PollRead);
+	expect(add(q,'ready',1,0.0,PollRead) == Int64(-1));
+	expect(add(q,'ready',2147483647,0.0,PollRead) == Int64(-2));
+	c = add(q,'ready',0,1010.0,PollRead);
+	expect(add(q,'ready',0,0.0,PollRead) == Int64(-1));
+	expect(step(q,2) == Int64(-4));
+	expect(step(q,3) == Int64(-3));
+	expect(step(q,99) == b);
+	expect(@event.flags(q) == (PollRead | PollHangup));
+	expect(step(q,99) == Int64(-1));
+	expect(@event.count(q) == 3 && @event.bytes(q) == 10);
+	d = again(q);
+	expect(d > c && !@event.cancel(q,b));
+	expect(add(q,'expire',0,0.0,PollRead) == Int64(-1));
+	expect(step(q,99) == c && @event.flags(q) == @event.Timeout);
+	@event.release(q);
+	e = add(q,'ready',0,0.0,PollRead);
+	expect(step(q,0) == e);
+	expect(@event.cancel(q,d));
+	@event.release(q);
+	f = add(q,'stall',0,1015.0,PollRead);
+	expect(step(q,99) == d && @event.flags(q) == @event.Cancelled);
+	@event.release(q);
+	expect(step(q,99) == f && @event.flags(q) == @event.Timeout);
+	@event.release(q);
+	expect(@event.cancel(q,a));
+	expect(step(q,99) == a);
+	@event.release(q);
+	empty(q);
+	loop >> (i: Int32) { i >= 100 ? break; cycle(q) };
+	g = add(q,'stall',10,0.0,PollRead);
+	h = add(q,'stall',0,0.0,PollRead);
+	@event.shutdown(q);
+	expect(add(q,'ready',0,0.0,PollRead) == Int64(-3));
+	first = step(q,99);
+	expect(@event.flags(q) == @event.Cancelled);
+	@event.release(q);
+	second = step(q,99);
+	expect((first == g && second == h) || (first == h && second == g));
+	expect(@event.flags(q) == @event.Cancelled);
+	@event.release(q);
+	expect(step(q,99) == Int64(0));
+	empty(q);
+	'ok' >> out
+};
+main {
+	@event.create(0,10) >> (q: own @event.Loop) { @event.count(q) >> out } | InvalidRange { expect(true) };
+	@event.create(1,-1) >> (q: own @event.Loop) { @event.count(q) >> out } | InvalidRange { expect(true) };
+	@event.create(2,0) >> (q: own @event.Loop) { closed(q,true); done } | Error { 'create' >> out };
+	@event.create(2,0) >> (q: own @event.Loop) { closed(q,false); done } | Error { 'create' >> out };
+	@event.create(2,0) >> (q: own @event.Loop) { fair(q,true); done } | Error { 'create' >> out };
+	@event.create(2,0) >> (q: own @event.Loop) { fair(q,false); done } | Error { 'create' >> out };
+	@event.create(1,1) >> (q: own @event.Loop) { timers(q); done } | Error { 'create' >> out };
+	@event.create(3,10) >> (q: own @event.Loop) { rotate(q); done } | Error { 'create' >> out };
+	@event.create(3,10) >> (q: own @event.Loop) { run(q); done } | Error { 'create' >> out }
+}

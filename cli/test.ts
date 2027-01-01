@@ -1101,6 +1101,91 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('event step uses existing clock and reports disabled readiness without resource imports', (a: TestApi) => {
+		const source = `
+			main {
+				@event.create(1,0) >> (q: own @event.Loop) {
+					@event.step(q,0) >> Int64 { $ >> out } | Unsupported { 'unsupported' >> out }
+						| Busy { 'bad' >> out } | InvalidRange { 'bad' >> out } | IoError { 'bad' >> out }
+						| Closed { 'bad' >> out } | Interrupted { 'bad' >> out } | OutOfMemory { 'bad' >> out }
+				} | Error { 'bad' >> out }
+			}`;
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-event-'));
+		const options = { cwd, encoding: 'utf8', timeout: 10000 } as const;
+		const cli = (...args: string[]) => execFileSync(process.execPath, [executable, ...args], options);
+		try {
+			const program = Program();
+			const direct = program.compile(source);
+			a.assert(direct.bytes);
+			a.equalValues(WebAssembly.Module.imports(new WebAssembly.Module(direct.bytes)).map(i => i.name).sort(),
+				['monotonicMilliseconds', 'out_buffer']);
+			for (const nativeOS of [undefined, 'darwin'] as const) {
+				const result = program.compile(source, { target: 'llvm', nativeOS });
+				a.equalValues(result.errors, []);
+				a.assert(result.ir);
+				a.ok(!result.ir.includes('@poll(') && !result.ir.includes('@gb.poll('));
+			}
+			writeFileSync(join(cwd, 'probe.gb'), source);
+			a.equal(cli('run', 'probe.gb'), 'unsupported');
+			if (hasLinker) {
+				cli('build', '--llvm-wasm', 'probe.gb');
+				a.equal(cli('run', 'probe.wasm'), 'unsupported');
+			}
+			cli('build', '--native', 'probe.gb');
+			a.equal(execFileSync(join(cwd, 'probe'), [], options), process.platform === 'linux' ? '0' : 'unsupported');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('event loop batches ready pipes, bounds admission and recovers from clock and wait errors', (a: TestApi) => {
+		if (process.platform !== 'linux') a.ok(true);
+		else {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-event-'));
+			try {
+				const source = readFileSync(new URL('../../cli/test-event.gb', import.meta.url), 'utf8');
+				const wrapper = new URL('../../cli/test-event.c', import.meta.url).pathname;
+				const host = nativeToolchain('linux', process.arch);
+				const artifact = join(cwd, 'event');
+				const wrap = 'open flock close poll clock_gettime'.split(' ').map(name => '-Wl,--wrap=' + name);
+				for (const debug of [false, true]) {
+					const result = Program({ debug }).compile(source, { target: 'llvm', nativeOS: 'linux' });
+					a.equalValues(result.errors, []);
+					a.assert(result.ir);
+					if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
+					compileObject(result.ir, '-mtriple=' + host.target, artifact + '.o');
+					execFileSync(host.command, [...host.args, wrapper, ...wrap, artifact + '.o', '-o', artifact]);
+					a.equal(execFileSync(artifact, [], { cwd, encoding: 'utf8', timeout: 10000 }), 'ok');
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		}
+	});
+
+	s.test('packaged event loop matches listener, pending connection and FIFO by ID', (a: TestApi) => {
+		if (process.platform !== 'linux') a.ok(true);
+		else {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-event-'));
+			const options = { cwd, encoding: 'utf8', timeout: 10000 } as const;
+			try {
+				writeFileSync(join(cwd, 'mixed.gb'), readFileSync(new URL('../../cli/test-event-mixed.gb', import.meta.url)));
+				execFileSync(process.execPath, [executable, 'build', '--native', 'mixed.gb'], options);
+				const input = join(cwd, 'input');
+				execFileSync('mkfifo', [input]);
+				const fd = openSync(input, 'r+');
+				try {
+					writeFileSync(fd, 'x');
+					a.equal(execFileSync(join(cwd, 'mixed'), [], options), 'LPR');
+				} finally {
+					closeSync(fd);
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		}
+	});
+
 	s.test('poll borrows initialized entries and resumes after disabled waits', (a: TestApi) => {
 		const cwd = mkdtempSync(join(process.cwd(), '.gbc-poll-'));
 		const options = { cwd, encoding: 'utf8', timeout: 10000 } as const;

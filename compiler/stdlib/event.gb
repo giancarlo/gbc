@@ -1,0 +1,222 @@
+(monotonicMilliseconds) = @.time;
+(poll, PollRead, PollWrite) = @.index;
+
+export Timeout = -1;
+export Cancelled = -2;
+
+export type Loop = [
+	entries: Buffer<PollEntry>, ids: Buffer<Int64>, deadlines: Buffer<Float64>,
+	reservations: Buffer<Int32>, ready: Buffer<Int32>, state: Buffer<Int32>, limit: Int32
+];
+
+Count = 0;
+Bytes = 1;
+Stopped = 2;
+Current = 3;
+Flags = 4;
+Start = 5;
+Head = 6;
+Tail = 7;
+Budget = 8;
+Cancellations = 9;
+Found = 10;
+Polled = 11;
+Timers = 12;
+Due = 13;
+
+make = (n: Int32, limit: Int32): own Loop {
+	[entries = Buffer<PollEntry>(n), ids = Buffer<Int64>(n + 1), deadlines = Buffer<Float64>(n),
+		reservations = Buffer<Int32>(n), ready = Buffer<Int32>(n), state = Buffer<Int32>(14), limit = limit]
+};
+
+export create = (n: Int32, limit: Int32): own Loop | InvalidRange {
+	n <= 0 || n > 268435453 || limit < 0 ? InvalidRange() : make(n,limit)
+};
+
+export count = (q: Loop): Int32 { get(q.state,Count) };
+export bytes = (q: Loop): Int32 { get(q.state,Bytes) };
+export flags = (q: Loop): Int32 { get(q.state,Flags) };
+export slot = (q: Loop): Int32 { get(q.state,Current) - 1 };
+
+search = (q: var Loop, n: Int32, id: Int64): Void {
+	loop >> (i: Int32) {
+		i >= n ? break;
+		get(q.ids,i) == id ? set(q.state,Found,i);
+		get(q.state,Found) >= 0 ? break
+	}
+};
+
+find = (q: var Loop, id: Int64): Int32 {
+	capacity(q.entries) >> (n: Int32) {
+		set(q.state,Found,-1);
+		search(q,n,id);
+		next get(q.state,Found)
+	}
+};
+
+timer = (q: var Loop, i: Int32, deadline: Float64): Void {
+	previous = get(q.deadlines,i);
+	next (set(q.state,Timers,get(q.state,Timers) + (deadline > 0.0 ? 1 : 0) - (previous > 0.0 ? 1 : 0)),
+		set(q.deadlines,i,deadline))
+};
+
+assign = (q: var Loop, i: Int32, deadline: Float64): Int64 {
+	n = capacity(q.entries);
+	next get(q.ids,n) + Int64(1) >> (id: Int64) {
+		set(q.ids,n,id);
+		set(q.ids,i,id);
+		timer(q,i,deadline);
+		next id
+	}
+};
+
+insert = (q: var Loop, h: own PollHandle, mask: Int32, deadline: Float64, size: Int32): Int64 {
+	i = find(q,Int64(0));
+	set(q.entries,i,[handle=h,events=mask,ready=0]);
+	set(q.reservations,i,size);
+	set(q.state,Count,count(q) + 1);
+	set(q.state,Bytes,bytes(q) + size);
+	next assign(q,i,deadline)
+};
+
+valid = (d: Float64): Bool { d >= 0.0 && d <= 9007199254740991.0 };
+full = (q: Loop): Bool { get(q.ids,capacity(q.entries)) == 9223372036854775807 };
+
+export submit = (q: var Loop, h: own PollHandle, mask: Int32, deadline: Float64, size: Int32): own Int64 | Closed | InvalidRange | Busy {
+	get(q.state,Stopped) != 0 ? Closed()
+		: size < 0 || !valid(deadline) || mask <= 0 || (mask & (PollRead | PollWrite)) != mask ? InvalidRange()
+		: size > 2147483647 - bytes(q) ? InvalidRange()
+		: size > q.limit - bytes(q) || count(q) == capacity(q.entries) || full(q) ? Busy()
+		: insert(q,h,mask,deadline,size)
+};
+
+mark = (q: var Loop, id: Int64, i: Int32): Bool {
+	get(q.state,Cancellations) >> (n: Int32) {
+		set(q.ids,i,Int64(0) - id);
+		set(q.state,Cancellations,n + 1);
+		next true
+	}
+};
+
+export cancel = (q: var Loop, id: Int64): Bool {
+	find(q,id) >> (i: Int32) {
+		i >= 0 && i != slot(q) && id > Int64(0) && get(q.state,Stopped) == 0 ? mark(q,id,i) : false
+	}
+};
+
+export shutdown = (q: var Loop) { set(q.state,Stopped,1) };
+
+ack = (q: var Loop): Void {
+	(set(q.state,Current,0), set(q.state,Flags,0))
+};
+
+export release = (q: var Loop): Void {
+	slot(q) >> (i: Int32) {
+		i >= 0 ? (unset(q.entries,i), timer(q,i,0.0), set(q.ids,i,Int64(0)), set(q.state,Count,count(q) - 1),
+			set(q.state,Bytes,bytes(q) - get(q.reservations,i)), ack(q))
+	}
+};
+
+renew = (q: var Loop, deadline: Float64): Int64 {
+	assign(q,slot(q),deadline) >> Int64 { ack(q); next $ }
+};
+
+export rearm = (q: var Loop, deadline: Float64): own Int64 | InvalidRange | Busy | Closed {
+	get(q.state,Stopped) != 0 ? Closed() : flags(q) <= 0 || !valid(deadline) ? InvalidRange()
+		: full(q) ? Busy() : renew(q,deadline)
+};
+
+cancelled = (q: Loop, i: Int32): Bool { get(q.state,Stopped) != 0 || get(q.ids,i) < Int64(0) };
+expired = (q: Loop, i: Int32, now: Float64): Bool {
+	get(q.deadlines,i) >> (d: Float64) { d > 0.0 && d <= now }
+};
+
+enqueue = (q: var Loop, i: Int32): Void {
+	get(q.state,Tail) >> (t: Int32) { set(q.ready,t,i); set(q.state,Tail,t + 1) }
+};
+
+snapshot = (q: var Loop, now: Float64, waited: Bool, start: Int32): Void {
+	n = length(q.entries);
+	next loop >> (offset: Int32) {
+		offset >= n ? break;
+		pos = start + offset;
+		i = pos >= n ? pos - n : pos;
+		get(q.ids,i) != Int64(0) ? (cancelled(q,i) || expired(q,i,now) || (waited && get(q.entries,i).ready != 0) ? enqueue(q,i))
+	}
+};
+
+deliver = (q: var Loop, now: Float64): Int64 {
+	head = get(q.state,Head);
+	i = get(q.ready,head);
+	next get(q.ids,i) >> (id: Int64) {
+		set(q.state,Head,head + 1);
+		set(q.state,Current,i + 1);
+		set(q.state,Flags,cancelled(q,i) ? Cancelled : expired(q,i,now) ? Timeout : get(q.entries,i).ready);
+		set(q.state,Cancellations,get(q.state,Cancellations) - (id < Int64(0) ? 1 : 0));
+		next id < Int64(0) ? Int64(0) - id : id
+	}
+};
+
+batch = (q: var Loop, now: Float64, waited: Bool): Int64 {
+	get(q.state,Start) >> (start: Int32) {
+		set(q.state,Head,0);
+		set(q.state,Polled,0);
+		set(q.state,Due,0);
+		set(q.state,Tail,0);
+		set(q.state,Start,start + 1 == length(q.entries) ? 0 : start + 1);
+		snapshot(q,now,waited,start);
+		next get(q.state,Tail) == 0 ? Int64(0) : deliver(q,now)
+	}
+};
+
+clamp = (q: var Loop, n: Int32, now: Float64): Void {
+	loop >> (i: Int32) {
+		i >= n ? break;
+		d = get(q.deadlines,i);
+		get(q.ids,i) > Int64(0) && d > 0.0 ? (
+			d <= now ? set(q.state,Due,get(q.state,Due) + 1)
+				: d - now < Float64(get(q.state,Budget)) ? set(q.state,Budget,Int32(d - now) >> Int32 { $ } | Error { 0 })
+		)
+	}
+};
+
+bound = (q: var Loop, ms: Int32, now: Float64): Int32 {
+	length(q.entries) >> (n: Int32) {
+		set(q.state,Budget,ms);
+		clamp(q,n,now);
+		next get(q.state,Due) == count(q) ? -1 : get(q.state,Due) > 0 ? 0 : get(q.state,Budget)
+	}
+};
+
+type Result = Int64 | InvalidRange | Unsupported | IoError | Closed | Interrupted | OutOfMemory | Busy;
+
+afterWait = (q: var Loop): own Result {
+	monotonicMilliseconds() >> Float64 { batch(q,$,true) }
+		| Unsupported { Unsupported() } | IoError { IoError() }
+};
+
+wait = (q: var Loop, ms: Int32, now: Float64): own Result {
+	set(q.state,Due,get(q.state,Cancellations));
+	budget = get(q.state,Timers) > 0 ? bound(q,ms,now) : get(q.state,Cancellations) > 0 ? 0 : ms;
+	next budget < 0 ? batch(q,now,false) : (poll(q.entries,budget)
+		>> Int32 { set(q.state,Polled,count(q)); next count(q) == 0 ? Int64(0) : afterWait(q) }
+		| Unsupported { Unsupported() } | IoError { IoError() }
+		| InvalidRange { InvalidRange() } | Closed { Closed() }
+		| Interrupted { Interrupted() } | OutOfMemory { OutOfMemory() })
+};
+
+advance = (q: var Loop, ms: Int32, now: Float64): own Result {
+	get(q.state,Head) < get(q.state,Tail) ? deliver(q,now)
+		: count(q) == 0 ? Int64(0)
+		: get(q.state,Polled) != 0 ? batch(q,now,true)
+		: get(q.state,Due) > 0 || get(q.state,Stopped) != 0 || get(q.state,Cancellations) == count(q) ? batch(q,now,false)
+		: wait(q,ms,now)
+};
+
+export step = (q: var Loop, ms: Int32): own Result {
+	ms < 0 ? InvalidRange() : slot(q) >= 0 ? Busy() : get(q.state,Stopped) != 0 ? advance(q,ms,0.0)
+		: get(q.ids,capacity(q.entries)) == Int64(0) ? wait(q,0,0.0)
+		: count(q) == 0 ? Int64(0)
+		: (monotonicMilliseconds() >> Float64 { advance(q,ms,$) }
+			| Unsupported { Unsupported() } | IoError { IoError() })
+}

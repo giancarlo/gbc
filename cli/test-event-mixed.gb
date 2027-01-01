@@ -1,0 +1,40 @@
+expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out; done };
+submit = (q: var @event.Loop, h: own PollHandle, interest: Int32): Int64 {
+	@event.submit(q,h,interest,0.0,1) >> Int64 { $ } | Error { Int64(-1) }
+};
+consume = (h: PollHandle, id: Int64, server: Int64, client: Int64, input: Int64) {
+	h >> Listener {
+		expect(id == server);
+		@socket.accept($) >> NativeHandle { 'L' >> out } | Error { 'accept' >> out }
+	} | Pending {
+		expect(id == client);
+		@tcp.finishConnect($) >> NativeHandle { 'P' >> out } | Error { 'finish' >> out }
+	} | NativeHandle {
+		expect(id == input);
+		b = Buffer<Uint8>(1);
+		readInto($,b,0,1) >> Int32 { 'R' >> out } | EndOfFile { 'E' >> out } | WouldBlock { 'block' >> out }
+			| Closed { 'closed' >> out } | Interrupted { 'interrupt' >> out } | Unsupported { 'unsupported' >> out }
+			| IoError { 'io' >> out } | InvalidRange { 'range' >> out }
+	}
+};
+run = (q: var @event.Loop, l: own Listener, p: Int32) {
+	server = submit(q,l,PollRead);
+	client = @tcp.connect('127.0.0.1',p) >> (h: own Pending) { submit(q,h,PollWrite) } | Error { Int64(-1) };
+	input = @fs.tryLock('input') >> (h: own NativeHandle) { submit(q,h,PollRead) } | Error { Int64(-1) };
+	loop >> (i: Int32) {
+		i >= 3 ? break;
+		@event.step(q,2000) >> Int64 {
+			consume(get(q.entries,@event.slot(q)).handle,$,server,client,input);
+			@event.release(q); done
+		} | Error { 'step' >> out }
+	};
+	expect(@event.count(q) == 0 && @event.bytes(q) == 0)
+};
+main {
+	@event.create(3,3) >> (q: own @event.Loop) {
+		@tcp.listen('127.0.0.1',0,8) >> (l: own Listener) {
+			p = @tcp.localPort(l) >> Int32 { $ } | Error { -1 };
+			run(q,l,p); done
+		} | Error { 'listen' >> out }
+	} | Error { 'create' >> out }
+}
