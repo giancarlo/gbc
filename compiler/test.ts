@@ -2036,6 +2036,32 @@ main {
 		}
 	});
 
+	s.test('discarded function values preserve only initializer effects in Wasm', (a: TestApi) => {
+		const check = (value: string, effects: string[]) =>
+			checkBorrowedCall(a, `mark = (i: Int32): Int32 { i >> out; next i };
+main { [a = mark(1), b = ${value}].a >> out }`, ['1', ...effects, '1']);
+		const record = '[c = mark(2), d = mark]';
+		check(record, ['2']);
+		check('(true ? mark : mark)', []);
+		check('[c = mark(2), d = (true ? { 12 >> out } : { 14 >> out }), e = mark(3)]', ['2', '3']);
+		check(`${record}.d`, ['2']);
+		for (const n of [3, 4]) {
+			check(`(mark(${n}) == 3 ? ${record}.d : [c = mark(5), d = mark].d)`,
+				[String(n), n === 3 ? '2' : '5']);
+		}
+	});
+
+	s.test('discarded conditional arms do not forward pipe results to a fused stage', (a: TestApi) => {
+		for (const arm of [
+			'(0 >> { mark(2) }) : 4',
+			'[c = (0 >> { mark(2) }), d = mark].d : mark',
+			'(length((0 >> { mark(2) })) == 1 ? 4 : 5) : 4',
+		]) {
+			checkBorrowedCall(a, `mark = (i: Int32): Int32 { i >> out; next i };
+main { 0 >> { [a = mark(1), b = (mark(3) == 3 ? ${arm})].a } >> out }`, ['1', '3', '2', '1']);
+		}
+	});
+
 	s.test('labeled projections evaluate siblings in order while tuples select lazily', (a: TestApi) => {
 		checkBorrowedCall(a, `mark = (i: Int32): Int32 { i >> out; next i };
 main {

@@ -2064,14 +2064,18 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitLoadLocal(tag, fn);
 	}
 
-	function compileValueExpr(node: Node, fn: FuncBuilder, drops?: ComparisonDrops): Type {
+	function withPipeValue<T>(fn: FuncBuilder, compile: () => T): T {
 		const savedPipeValue = fn.pipeValue;
 		fn.pipeValue = true;
 		try {
-			return compileComparisonValue(node, fn, drops);
+			return compile();
 		} finally {
 			fn.pipeValue = savedPipeValue;
 		}
+	}
+
+	function compileValueExpr(node: Node, fn: FuncBuilder, drops?: ComparisonDrops): Type {
+		return withPipeValue(fn, () => compileComparisonValue(node, fn, drops));
 	}
 
 	function compileFallbackValue(node: NodeMap['??'], fn: FuncBuilder, drops?: ComparisonDrops): Type {
@@ -5493,7 +5497,40 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return items.length > 0 && items.every(item => isStaticMember(itemValue(item)));
 	}
 
-	function compileLiteralProjection(node: NodeMap['.'], fn: FuncBuilder, drops?: ComparisonDrops): Type | undefined {
+	function discardInitializer(value: Node, fn: FuncBuilder, drops: ComparisonDrops) {
+		if (value.kind === 'fn' || isStaticMember(value)) return;
+		if (!evaluatedArguments.get(fn)?.has(value)) {
+			if (value.kind === ',' || value.kind === 'data') {
+				const items = value.kind === ',' ? value.children : dataItems(value);
+				for (const item of items) discardInitializer(itemValue(item), fn, drops);
+				return;
+			}
+			if (value.kind === '.' && compileLiteralProjection(value, fn, drops, true)) return;
+			if (value.kind === '?' && value.children[2]) {
+				const [condition, yes, no] = value.children;
+				const known = compileKnownCondition(condition, fn);
+				if (known !== undefined) {
+					discardInitializer(known ? yes : no, fn, drops);
+					return;
+				}
+				compileExpr(condition, fn);
+				const branches = comparisonBranches(fn, drops);
+				fn.body.push(OP_IF);
+				compileTernaryValue(yes, no, BaseTypes.Void, fn, undefined, (arm, cleanup) => {
+					discardInitializer(arm, fn, cleanup ?? drops);
+					return BaseTypes.Void;
+				}, branches?.yes, branches?.no);
+				return;
+			}
+		}
+		const type = compileComparisonValue(value, fn, drops);
+		if (hasRuntimeValue(type)) {
+			fn.body.push(OP_DROP);
+			if (isUnionType(type)) fn.body.push(OP_DROP);
+		}
+	}
+
+	function compileLiteralProjection(node: NodeMap['.'], fn: FuncBuilder, drops?: ComparisonDrops, discard = false): Type | undefined {
 		const path: { literal: NodeMap['data']; selected: Node }[] = [];
 		function resolve(member: NodeMap['.']): Node | undefined {
 			const [recv, field] = member.children;
@@ -5507,13 +5544,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		const target = resolve(node);
 		if (!target) return;
-		if (!path.length) return compileComparisonValue(target, fn, drops);
+		if (!discard && !path.length) return compileComparisonValue(target, fn, drops);
 
 		const cleanup = drops ?? [];
-		const selectedDrops = isCopyType(inferType(node, fn)) ? cleanup : drops;
+		const selectedDrops = !discard && isCopyType(inferType(node, fn)) ? cleanup : drops;
 		const project = (index: number): Type => {
 			const step = path[index];
-			if (!step) return compileValueExpr(target, fn, selectedDrops);
+			if (!step) {
+				if (!discard) return compileValueExpr(target, fn, selectedDrops);
+				withPipeValue(fn, () => discardInitializer(target, fn, cleanup));
+				return BaseTypes.Void;
+			}
 			let result: Type = BaseTypes.Unknown;
 			const evaluate = (item: Node) => {
 				const value = itemValue(item);
@@ -5522,12 +5563,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					return;
 				}
 				if (value.kind === ',') return value.children.forEach(evaluate);
-				if (isStaticMember(value)) return;
-				const type = compileComparisonValue(value, fn, cleanup);
-				if (hasRuntimeValue(type)) {
-					fn.body.push(OP_DROP);
-					if (isUnionType(type)) fn.body.push(OP_DROP);
-				}
+				withPipeValue(fn, () => discardInitializer(value, fn, cleanup));
 			};
 			dataItems(step.literal).forEach(evaluate);
 			return result;
