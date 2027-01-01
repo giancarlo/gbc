@@ -3940,11 +3940,20 @@ export function checker({
 
 	const repeated = new WeakMap<Node, readonly Node[]>();
 
+	function exitsBeforeEmission(stage: Node) {
+		if (stage.kind !== 'fn') return false;
+		for (const statement of stage.statements ?? []) {
+			if (exitsStage(statement)) return true;
+			if (statement.kind === 'next') break;
+		}
+		return false;
+	}
+
 	function stageFlow(child: Node, first: boolean) {
 		const emission = first ? semantic.valueEmissionType(child, true) : semantic.stageEmissionType(child, true);
 		const shape = emission && classifyEmission(emission);
 		return {
-			guaranteed: emission?.elements.length && !shape?.mayEmitVoid,
+			guaranteed: emission?.elements.length && !shape?.mayEmitVoid && !exitsBeforeEmission(child),
 			many: child.kind === 'loop' || child.kind === ',' || (shape ? shape.cardinality === 'many' : multiple(child)),
 		};
 	}
@@ -3968,6 +3977,9 @@ export function checker({
 	}
 
 	function walkPipes(node: Node, repeating?: readonly Node[]) {
+		if (node.kind === 'fn')
+			for (const parameter of node.parameters ?? [])
+				if (parameter.type) resolver(parameter);
 		if (repeating) repeated.set(node, repeating);
 		if (node.kind === '>>') {
 			inferPipeStageParams(node.children);
