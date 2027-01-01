@@ -99,7 +99,7 @@ function graphOfModule(
 	isExternalName: (name: string) => boolean,
 	objectSymbols: Set<Symbol>,
 ): ModuleGraph {
-	const bodylessFns = new Set<object>();
+	const objectBackedFns = new Set<object>();
 	if (m.root.kind === 'root')
 		for (const child of m.root.children)
 			if (
@@ -108,7 +108,7 @@ function graphOfModule(
 				objectSymbols.has(child.symbol) &&
 				!functionBodyRequired(child.value)
 			)
-				bodylessFns.add(child.value);
+				objectBackedFns.add(child.value);
 	const reference = (o: object, entries: [string, unknown][]): ModuleReference | undefined => {
 		const info = encodedObjectInfo(entries);
 		const resolvedType = info.kind === 'type' && info.family !== undefined;
@@ -139,13 +139,11 @@ function graphOfModule(
 		fields(o, entries, node) {
 			const info = encodedObjectInfo(entries);
 			const kind = info.kind;
-			const bodyless = bodylessFns.has(o);
 			const serializedFields = entries.filter(
 				([key]) =>
 					key !== 'scope' &&
 					key !== 'references' &&
 					!(info.symbol && key === 'definition') &&
-					!(bodyless && key === 'statements') &&
 					!(
 						node &&
 						(key === 'source' ||
@@ -167,10 +165,8 @@ function graphOfModule(
 				)
 					serializedFields.push(['value', source.slice(start, end)]);
 			}
-			if (bodyless) serializedFields.push(['objectBacked', true]);
-			return bodyless
-				? serializedFields.map(([key, value]) => [key, key === 'children' ? [] : value])
-				: serializedFields;
+			if (objectBackedFns.has(o)) serializedFields.push(['objectBacked', true]);
+			return serializedFields;
 		},
 	});
 }

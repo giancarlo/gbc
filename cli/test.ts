@@ -749,9 +749,10 @@ main { lib.value() >> out }`);
 	if (hasLinker)
 		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
 
-	function checkTargets(a: TestApi, source: string, expected: string) {
+	function checkTargets(a: TestApi, source: string, expected: string, setup?: (directory: string) => void) {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-values-'));
 		try {
+			setup?.(directory);
 			const file = join(directory, 'values.gb');
 			writeFileSync(file, source);
 			for (const target of ['', '--native', '--llvm-wasm']) {
@@ -767,6 +768,19 @@ main { lib.value() >> out }`);
 			rmSync(directory, { recursive: true, force: true });
 		}
 	}
+
+	s.test('mutable buffer calls from source and standalone bundles across targets', a => {
+		for (const dependency of ['lib.gb', 'lib.gbm'])
+			checkTargets(a, `#importmap { @lib = './${dependency}'; }
+main { b = Buffer<Int32>(1); @lib.put(b) >> out }`, '5', cwd => {
+				const file = join(cwd, 'lib.gb');
+				writeFileSync(file, 'export put = (b: var Buffer<Int32>): Int32 { set(b,0,5); next get(b,0) };');
+				if (dependency === 'lib.gbm') {
+					execFileSync(process.execPath, [executable, 'library', 'lib.gb'], { cwd });
+					unlinkSync(file);
+				}
+			});
+	});
 
 	s.test('matrix cell counts reject invalid dimensions across targets', a => {
 		const source = readFileSync(new URL('../../compiler/stdlib/matrix.gb', import.meta.url), 'utf8');

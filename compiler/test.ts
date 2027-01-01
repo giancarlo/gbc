@@ -4582,7 +4582,7 @@ main {
 		a.equal(includesSource, false);
 	});
 
-	s.test('replaces stored function bodies with their wasm objects', (a: TestApi) => {
+	s.test('retains checked function bodies alongside their wasm objects', (a: TestApi) => {
 		const source = `touch = (value: Int32): Void { done };
 export stored = (value: Int32): Int32 { touch(value); next value + 1 };
 export inline = (value: Int32): Int32 { value + 1 };`;
@@ -4668,8 +4668,9 @@ export inline = (value: Int32): Int32 { value + 1 };`;
 			'Missing fixture functions',
 		);
 		a.equal(stored.objectBacked, true);
-		a.equal(stored.statements, undefined);
-		a.equal(stored.children.length, 0);
+		a.assert(stored.statements);
+		a.assert(stored.statements.length > 0);
+		a.assert(stored.children.length > 0);
 		a.equal(inline.objectBacked, undefined);
 		a.assert(inline.statements);
 		a.equal(inline.statements.length > 0, true);

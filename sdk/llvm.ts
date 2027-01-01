@@ -227,9 +227,9 @@ function checkedFunction<Context extends LlvmAstContext>(
 	name: string,
 	instance?: CheckedProgram<Context>['instances'][number],
 ): Function<Context> {
-	const { statements, parameters, objectBacked } = node;
+	const { statements, parameters } = node;
 	const signature = instance?.signature;
-	if (!statements || objectBacked) return unsupported(node);
+	if (!statements) return unsupported(node);
 	const stream = signature?.cardinality === 'many' ? 'many'
 		: signature?.cardinality === 'one' && signature.mayEmitVoid ? 'optional' : undefined;
 	const result = signature
