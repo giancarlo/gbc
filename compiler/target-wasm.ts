@@ -5428,11 +5428,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (!dataItems(recv).some(item => item.kind === 'propdef'))
 				return compileComparisonValue(selected, fn, drops);
 			const type = inferType(node, fn);
-			const borrowedString = isStringType(type) && !ownableExpr(selected, fn);
-			if (!isCopyType(type) && !borrowedString)
+			const stringProjection = isStringType(type);
+			if (!isCopyType(type) && !stringProjection)
 				return compileComparisonValue(selected, fn, drops);
 			const cleanup = drops ?? [];
-			const result = compileLiteralProjection(recv, selected, fn, borrowedString ? drops : cleanup, cleanup);
+			const result = compileLiteralProjection(recv, selected, fn, stringProjection ? drops : cleanup, cleanup);
 			if (!drops) for (const drop of cleanup) drop();
 			return result;
 		}

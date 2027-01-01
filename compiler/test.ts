@@ -9577,6 +9577,14 @@ main { [s = 7, n = stop()].s >> out }`);
 			a.equal(runWasm(bytes, text => output.push(text)).exitCode, 3);
 			a.equalValues(output, []);
 		});
+		p('Owned String projections evaluate later initializers before output and equality.', a => {
+			const projection = '[x = make(7), y = replace(c)].x';
+			const source = (expr: string) => `make = (i: Int32): own String { i >> out; next 'v\${i}' };
+replace = (c: var Buffer<Int32>): Int32 { 'marker' >> out; set(c, 0, 9); next 1 };
+main { c = Buffer<Int32>(1); set(c, 0, 3); ${expr} >> out; get(c, 0) >> out }`;
+			checkBorrowedCall(a, source(projection), ['7', 'marker', 'v7', '9']);
+			checkBorrowedCall(a, source(`(${projection} == 'v7')`), ['7', 'marker', 'true', '9']);
+		});
 		p('Projecting a record field still evaluates later initializers.', a => {
 			const source = (owner: string, direct = false) => {
 				const projection = `[s = get(b, 0), n = replace(${owner})].s`;
