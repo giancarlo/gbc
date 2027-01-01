@@ -10794,11 +10794,19 @@ main { b = Buffer<String>(1); set(b,0,'original\${1}'); alias = get(b,0); ${body
 				a.equal(result.bytes, undefined);
 				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')), body);
 			}
-			const invalid = source("('${replace(b)}:${read(alias)}') >> out");
-			const result = Program().compile(invalid);
-			a.equal(result.bytes, undefined);
-			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps live element borrow "alias"']);
-			a.equal(result.errors[0]?.position.start, invalid.lastIndexOf('replace'));
+			for (const body of [
+				"('${replace(b)}:${read(alias)}') >> out",
+				'(replace(b) == 1 ? read(alias) : 0) >> out',
+				'(replace(b) == 0 ? 0 : read(alias)) >> out',
+			]) {
+				const invalid = source(body);
+				const result = Program().compile(invalid);
+				a.equal(result.bytes, undefined);
+				a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps live element borrow "alias"']);
+				a.equal(result.errors[0]?.position.start, invalid.lastIndexOf('replace'));
+			}
+			checkBorrowedCall(a, source('(read(alias) == 2 ? replace(b) : 0) >> out'), ['original1', 'changed!1', '1']);
+			checkBorrowedCall(a, source('(length(b) == 1 ? replace(b) : read(alias)) >> out'), ['1']);
 			checkBorrowedCall(a, source("('${read(alias)}:${replace(b)}') >> out"), ['original1', 'changed!1', '2:1']);
 			checkBorrowedCall(a, source("c = Buffer<String>(1); set(c,0,'old'); ('${replace(c)}:${read(alias)}') >> out"), ['original1', 'changed!1', '1:2']);
 			const output = ['original1', 'changed!1', '3'];

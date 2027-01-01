@@ -1392,7 +1392,17 @@ export function checker({
 			const bound = orderedValues.get(node.kind === 'call' ? node.children[0] : node);
 			return bound?.evaluationOrder.map(i => bound.arguments[i]).filter((arg): arg is Node => !!arg);
 		}
-		function collect(node: Node, input?: Symbol, usedLater?: UsedLater) {
+		function collectTernary(node: NodeMap['?'], input?: Symbol, usedLater?: UsedLater) {
+			const [condition, truthy, falsy] = node.children;
+			let uses: ReadonlyMap<BorrowOrigin, number> | undefined;
+			collect(condition, input, alias => {
+				uses ??= context.borrowLastUses(falsy ? [truthy, falsy] : [truthy]);
+				return uses.has(alias) || !!usedLater?.(alias);
+			});
+			collect(truthy, input, usedLater);
+			if (falsy) collect(falsy, input, usedLater);
+		}
+		function collect(node: Node, input?: Symbol, usedLater?: UsedLater): void {
 			const source = borrows.mutableStageInputs.get(node);
 			if (source)
 				for (const origin of context.borrowOrigins(source))
@@ -1408,6 +1418,7 @@ export function checker({
 			for (const access of roots?.get(context.resolver) ?? roots?.get(resolver) ?? [])
 				if (access.root === input) stageAccess(input, access.path, node, usedLater);
 				else visit(access, node, usedLater);
+			if (visitStage && node.kind === '?') return collectTernary(node, input, usedLater);
 			const sequence = mutationSequence(node);
 			if (sequence) {
 				if (node.kind === 'call') collect(node.children[0], input, usedLater);
