@@ -1591,29 +1591,39 @@ main {
 		a.equalValues(output, ['original1', 'changed!1']);
 	});
 
-	s.test('next checks direct record literals after a side effect', (a: TestApi) => {
+	s.test('next checks record literals and calls after a side effect', (a: TestApi) => {
 		for (const debug of [false, true]) for (const type of ['Point', '[x:Int32,y:Int32]']) {
-			const source = (fields: string) => `
+			const literal = (fields: string) => `
 				type Point=[x:Int32,y:Int32];
 				make=():${type} { 1 >> out; next [${fields}] };
 				main { b=make(); b.x >> out; b.y >> out }
 			`;
-			const invalid = source("x='abc',y=7");
-			const diagnostic = /field x.*String.*Int32/;
-			const parsed = Program({ debug }).parse(invalid);
-			checker(parsed).run();
-			a.ok(parsed.errors.some(e => diagnostic.test(e.message)));
-			const rejected = Program({ debug }).compile(invalid);
-			a.ok(rejected.errors.some(e => diagnostic.test(e.message)));
-			a.equal(rejected.bytes, undefined);
+			const call = (fieldType: string, value: string) => `
+				type Point=[x:Int32,y:Int32];
+				source=():[x:${fieldType},y:Int32] { [x=${value},y=7] };
+				make=():${type} { 1 >> out; next source() };
+				main { p=make(); p.x >> out; p.y >> out }
+			`;
+			for (const [invalid, valid] of [
+				[literal("x='abc',y=7"), literal('y=7,x=42')],
+				[call('String', "'abc'"), call('Int32', '42')],
+			] as const) {
+				const diagnostic = /field x.*String.*Int32/;
+				const parsed = Program({ debug }).parse(invalid);
+				checker(parsed).run();
+				a.ok(parsed.errors.some(e => diagnostic.test(e.message)));
+				const rejected = Program({ debug }).compile(invalid);
+				a.ok(rejected.errors.some(e => diagnostic.test(e.message)));
+				a.equal(rejected.bytes, undefined);
 
-			const result = Program({ debug }).compile(source('y=7,x=42'));
-			a.equalValues(result.errors, []);
-			a.assert(result.bytes);
-			const output: string[] = [];
-			const runtime = runWasm(result.bytes, text => output.push(text));
-			a.equal(runtime.exitCode, 0);
-			a.equalValues(output, ['1', '42', '7']);
+				const result = Program({ debug }).compile(valid);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, ['1', '42', '7']);
+			}
 		}
 	});
 
