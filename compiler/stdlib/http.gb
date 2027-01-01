@@ -283,3 +283,28 @@ export upgrade = (s: var Server, q: Loop): own Buffer<Uint8> | InvalidRange {
 		ready(s,i) ? handoff(s,i,i * s.stride) : InvalidRange()
 	}
 };
+
+comma = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	i == end || byte(b,i) == 44 ? i : comma(b,i + 1,end)
+};
+listItem = (b: Buffer<Uint8>, start: Int32, i: Int32, end: Int32, protocol: Bool): Bool {
+	i == end ? i > start : token(byte(b,i)) ? listItem(b,start,i + 1,end,protocol)
+	: protocol && i > start && byte(b,i) == 47 && listItem(b,i + 1,i + 1,end,false)
+};
+listMatch = (b: Buffer<Uint8>, i: Int32, end: Int32, value: String, protocol: Bool, found: Int32): Int32 {
+	stop = comma(b,i,end);
+	first = left(b,i,stop);
+	last = right(b,i,stop);
+	hit = first < last && sameName(b,first,last,value,0) ? 1 : found;
+	next first < last && !listItem(b,first,first,last,protocol) ? -1 :
+		stop == end ? hit : listMatch(b,stop + 1,end,value,protocol,hit)
+};
+matches = (b: Buffer<Uint8>, i: Int32, key: String, value: String, n: Int32): Int32 {
+	colon = nameEnd(b,i,length(b));
+	line = colon <= i ? -1 : valueEnd(b,colon + 1,length(b));
+	next line < 0 ? n : !sameName(b,i,colon,key,0) ? matches(b,line + 2,key,value,n) :
+		((length(value) == 0 ? 1 : listMatch(b,colon + 1,line,value,sameName(b,i,colon,'upgrade',0),0)) >> (hit: Int32) {
+			hit < 0 ? -1 : matches(b,line + 2,key,value,n + hit)
+		})
+};
+export headerCount = (r: Request, name: String, tokenValue: String): Int32 { matches(r.headers,0,name,tokenValue,0) };

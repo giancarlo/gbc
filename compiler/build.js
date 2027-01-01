@@ -45,6 +45,7 @@ function buildStdlib() {
 					new URL('event.gb', root).pathname,
 					new URL('process.gb', root).pathname,
 					new URL('http.gb', root).pathname,
+					new URL('websocket.gb', root).pathname,
 				],
 			),
 		);
