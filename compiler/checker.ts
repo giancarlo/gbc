@@ -596,12 +596,7 @@ export function checker({
 			if (inline && node.kind === 'call') inlineCalls.add(node);
 			checkCtorOperands(node, resolve, stage);
 			if (!stage) checkSpecializedCalls(node, concrete);
-			if (node.kind === 'call' && boundCalls.has(node.children[0])) {
-				const callee = node.children[0];
-				const contexts = specializedArguments.get(callee) ?? [];
-				contexts.push(concrete);
-				specializedArguments.set(callee, contexts);
-			}
+			recordSpecialization(node, concrete);
 			checkOperatorOperands(node, resolve);
 			if (node.kind === '?') return requireBoolCond(node.children[0], resolve);
 			checkNumericBinary(node, resolve);
@@ -694,7 +689,13 @@ export function checker({
 		}
 	}
 
+	const checkedRecords = new WeakSet<Node>();
+
 	function checkArgumentOperands(node: Node): void {
+		if (node.kind === 'data') {
+			if (checkedRecords.has(node)) return;
+			checkedRecords.add(node);
+		}
 		if (node.kind === '->') return checkThread(node);
 		if (node.kind === 'call' && node.children[0].kind !== 'typeident') {
 			checkCall(node);
@@ -765,7 +766,7 @@ export function checker({
 		for (const diagnostic of bound.errors) error(diagnostic.message, diagnostic.position ?? node);
 		if (bound.errors.length) return;
 		if (bound.evaluationOrder.length > 1)
-			boundCalls.set(node.children[0], bound);
+			orderedValues.set(node.children[0], bound);
 		contextualizeCallBlocks(chosen, bound.arguments);
 		for (const arg of bound.arguments.slice(threadArgCount))
 			if (arg) checkArgumentOperands(arg);
@@ -993,9 +994,32 @@ export function checker({
 		});
 	}
 
-	const boundCalls = new Map<Node, ReturnType<typeof bindCallArguments>>();
-	const specializedArguments = new Map<Node, (typeof semantic)[]>();
+	type Evaluation = Pick<ReturnType<typeof bindCallArguments>, 'arguments' | 'evaluationOrder'>;
+	const orderedValues = new Map<Node, Evaluation>();
+	const specializedValues = new Map<Node, (typeof semantic)[]>();
 	const mutableCallRoots = new Map<Node, Map<typeof resolver, Map<Symbol, number>>>();
+
+	function recordSpecialization(node: Node, context: typeof semantic) {
+		if (node.kind !== 'call' && node.kind !== 'data') return;
+		const key = node.kind === 'call' ? node.children[0] : node;
+		if (!orderedValues.has(key)) return;
+		const contexts = specializedValues.get(key) ?? [];
+		contexts.push(context);
+		specializedValues.set(key, contexts);
+	}
+
+	function registerRecordFields(node: Node) {
+		if (node.kind === 'data') {
+			const fields = dataItems(node);
+			if (fields.length > 1)
+				orderedValues.set(node, { arguments: fields.map(itemValue), evaluationOrder: fields.map((_, i) => i) });
+		}
+		if (node.kind !== 'call') return;
+		const [callee, args] = node.children;
+		const bound = orderedValues.get(callee);
+		if (args?.kind === 'data' && bound && !bound.arguments.includes(args))
+			orderedValues.delete(args);
+	}
 
 	function recordMutableRoots(node: Node, resolve: typeof resolver, roots: Map<Symbol, number>) {
 		if (!roots.size) return;
@@ -1004,7 +1028,7 @@ export function checker({
 		mutableCallRoots.set(node, calls);
 	}
 
-	function checkNestedMutations(bound: ReturnType<typeof bindCallArguments>, context: typeof semantic) {
+	function checkNestedMutations(node: Node, bound: Evaluation, context: typeof semantic) {
 		const resolve = context.resolver;
 		const later = new Map<Symbol, Node>();
 		function collect(node: Node) {
@@ -1021,9 +1045,10 @@ export function checker({
 			const arg = bound.arguments[index];
 			if (!arg) continue;
 			if (later.size && !isTypeParam(resolve(arg)) && !isCopyArgument(arg, resolve)) {
+				const earlier = node.kind === 'data' ? `record field ${index + 1}` : `argument ${index + 1} of the outer call`;
 				for (const [root, access] of later)
 					if (borrowsFrom(arg, root, resolve, context.borrowOrigins))
-						error(`mutable borrow of "${root.name ?? ''}" overlaps argument ${index + 1} of the outer call`, access);
+						error(`mutable borrow of "${root.name ?? ''}" overlaps ${earlier}`, access);
 			}
 			if (i) collect(arg);
 		}
@@ -3032,6 +3057,7 @@ export function checker({
 		if (borrowed && node.kind === 'ident' && node.symbol.definition?.kind === 'def' && resolver(node) === BT.Unknown)
 			setNodeType(node, resolver(collapsedValue(node.symbol.definition.value)));
 		for (const child of childNodes(node)) if (child) checkStageBodyOwnership(child, stage, borrowed, isThreadStage(node, child));
+		if (node.kind === 'data') checkedRecords.add(node);
 		if (borrowed && node.kind === 'data' && collapsedValue(node) === node) {
 			for (const item of dataItems(node)) {
 				const member = collapsedValue(itemValue(item));
@@ -3122,15 +3148,18 @@ export function checker({
 			case 'import':
 				return;
 			case 'data': {
-				const inner = node.children[0];
-				const items =
-					inner?.kind === ',' ? inner.children : inner ? [inner] : [];
+				checkedRecords.add(node);
+				const items = dataItems(node);
 				if (items.length === 0)
 					error(
 						'empty data block `[]` is not a value (type-level `[]` is Void)',
 						node,
 					);
-				return checkEach(items);
+				for (const item of items) {
+					if (item.kind === 'propdef') checkArgumentOperands(itemValue(item));
+					else check(item);
+				}
+				return;
 			}
 			case 'extend': {
 				check(node.children[1]);
@@ -3479,6 +3508,7 @@ export function checker({
 			callSites.push(node);
 		for (const child of childNodes(node))
 			if (child) finalizeSemantics(child, seen, template, isThreadStage(node, child));
+		registerRecordFields(node);
 		if (node.kind === '~' || node.kind === 'negate')
 			checkArgumentOperands(node.children[0]);
 		checkOperatorOperands(node);
@@ -3498,15 +3528,17 @@ export function checker({
 			walkPipes(root);
 			check(root);
 			finalizeSemantics(root);
+			for (const node of orderedValues.keys())
+				if (node.kind === 'data') checkArgumentOperands(node);
 			for (const [call, stage] of stageCalls) checkStageCall(call, stage);
 			if (!errors.length)
 				for (const site of callSites) checkSpecializedCalls(site, semantic);
 			inferBorrowReturns();
 			for (const checkBorrows of pendingMutableBorrows) checkBorrows();
 			if (mutableCallRoots.size)
-				for (const [node, bound] of boundCalls)
-					for (const context of specializedArguments.get(node) ?? [semantic])
-						checkNestedMutations(bound, context);
+				for (const [node, bound] of orderedValues)
+					for (const context of specializedValues.get(node) ?? [semantic])
+						checkNestedMutations(node, bound, context);
 			for (const block of ownershipBlocks) checkMoves(block);
 			if (handles) checkHandleOwnership();
 		},

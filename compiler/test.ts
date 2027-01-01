@@ -9360,6 +9360,8 @@ main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
 show = (s: Int32, n: Int32) { s >> out; n >> out };
 main { b = Buffer<Int32>(1); set(b, 0, 7); show(get(b, 0), ${same}); get(b, 0) >> out }`, ['7', '1', '9']);
 			}
+			const expanded = Program().compile(source('show([s = get(b, 0), n = replace(b)])'));
+			a.equalValues(expanded.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 1 of the outer call']);
 			checkBorrowedCall(a, source('show(n = replace(b), s = get(b, 0))'), ['new', 'changed!1']);
 		});
 		p('A later argument cannot invalidate a borrowed thread-first carrier.', a => {
@@ -9392,6 +9394,76 @@ main {
 			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps argument 1 of the outer call']);
 			checkBorrowedCall(a, strings('other'), ['original1', '1']);
 			checkBorrowedCall(a, source('Int32', '7', '9', 'b'), ['7', '1']);
+		});
+		p('Later record fields cannot mutate the owner of an earlier borrowed field.', a => {
+			const strings = (owner: string, nominal: boolean) => {
+				const fields = `[s = get(b, 0), n = replace(${owner})]`;
+				const row = '[s: String, n: Int32]';
+				return `${nominal ? `type Row = ${row};` : ''}
+replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+show = (r: ${nominal ? 'Row' : row}) { t = 'changed!\${r.n}'; r.s >> out; t >> out };
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	other = Buffer<String>(1); set(other, 0, 'old');
+	${nominal ? `Row(${fields}) >> show` : `show(${fields})`}
+}`;
+			};
+			for (const nominal of [false, true]) {
+				const result = Program().compile(strings('b', nominal));
+				a.equal(result.bytes, undefined);
+				a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps record field 1']);
+				checkBorrowedCall(a, strings('other', nominal), ['original1', 'changed!1']);
+			}
+			checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
+show = (r: [s: Int32, n: Int32]) { r.s >> out };
+main { b = Buffer<Int32>(1); set(b, 0, 7); show([s = get(b, 0), n = replace(b)]); get(b, 0) >> out }`, ['7', '9']);
+		});
+		p('Threading a carrier keeps a separate record argument intact.', a => {
+			const source = (owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+show = (i: Int32, r: [s: String, n: Int32]) { r.s >> out; next i };
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	other = Buffer<String>(1); set(other, 0, 'old');
+	1 -> show([s = get(b, 0), n = replace(${owner})]) >> out
+}`;
+			const result = Program().compile(source('b'));
+			a.equal(result.bytes, undefined);
+			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps record field 1']);
+			checkBorrowedCall(a, source('other'), ['original1', '1']);
+		});
+		p('Projecting a record field still evaluates later initializers.', a => {
+			const source = (owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	other = Buffer<String>(1); set(other, 0, 'old');
+	([s = get(b, 0), n = replace(${owner})].s == 'original1') >> out
+}`;
+			const result = Program().compile(source('b'));
+			a.equal(result.bytes, undefined);
+			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps record field 1']);
+			checkBorrowedCall(a, source('other'), ['true']);
+		});
+		p('A projected initializer still mutates the earlier field’s owner.', a => {
+			const result = Program().compile(`replace = (b: var Buffer<String>): [v: Int32] { set(b, 0, 'new'); next [v = 1] };
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	r = [s = get(b, 0), n = replace(b).v];
+	r.s >> out; r.n >> out
+}`);
+			a.equal(result.bytes, undefined);
+			a.ok(result.errors.some(e => e.message === 'mutable borrow of "b" overlaps record field 1'));
+		});
+		p('Named fields of a local record use the specialized element type.', a => {
+			const source = (type: string, initial: string, replacement: string) => `replace = <T>(b: var Buffer<T>, x: T): Int32 { set(b, 0, x); next 1 };
+wrap = <T>(b: var Buffer<T>, x: T): Int32 {
+	r = [s = get(b, 0), n = replace(b, x)];
+	r.s >> out; next r.n
+};
+main { b = Buffer<${type}>(1); set(b, 0, ${initial}); wrap(b, ${replacement}) >> out; get(b, 0) >> out }`;
+			const result = Program().compile(source('String', "'old'", "'new'"));
+			a.equal(result.bytes, undefined);
+			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps record field 1']);
+			checkBorrowedCall(a, source('Int32', '7', '9'), ['7', '1', '9']);
 		});
 		p('Nested mutation checks use the specialized element type.', a => {
 			for (const call of ['show(get(b, 0), replace(b, x))', 'get(b, 0) -> show(replace(b, x))']) {
@@ -10218,6 +10290,11 @@ main { b = Buffer<${type}>(1); set(b,0,${value}); wrap(b) }`);
 			const input = Program().compile(`export f = (b: ${mode} Buffer<Int32>) { b >> { set($,0,1); done } }; main { }`);
 			a.equalValues(input.errors, []);
 			a.assert(input.bytes);
+			const projected = Program().compile(`replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
+export f = (b: ${mode} Buffer<Int32>) { b >> { [s = 7, n = replace($)].n >> out; done } };
+main { }`);
+			a.equalValues(projected.errors, []);
+			a.assert(projected.bytes);
 		}
 		for (const [element, call, prefix] of [
 			['Int32', 'set(b,$,1)', ''],
