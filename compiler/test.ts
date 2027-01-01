@@ -1501,6 +1501,51 @@ main {
 		a.equalValues(output, ['original1', 'changed!1']);
 	});
 
+	s.test('next checks local fields against anonymous record results before lowering', (a: TestApi) => {
+		for (const debug of [false, true]) for (const [fields, diagnostic] of [
+			["x='abc',y=7", /field x.*String.*Int32/],
+			["y=7,x='abc'", /field x.*String.*Int32/],
+			['y=7', /Missing record field: x/],
+		] as const) {
+			for (const source of [
+				`make = ():[x:Int32,y:Int32] { r=[${fields}]; next r };
+				main { p=make(); p.x >> out; p.y >> out }`,
+				`make = ():[x:Int32,y:Int32] { r=[${fields}]; next [r] };
+				main { p=make(); p.x >> out; p.y >> out }`,
+				`make = <T>(v:T):[x:Int32,y:Int32] { r=v; next r };
+				main { p=make([${fields}]); p.x >> out; p.y >> out }`,
+			]) {
+				const parsed = Program({ debug }).parse(source);
+				checker(parsed).run();
+				a.ok(parsed.errors.some(e => diagnostic.test(e.message)));
+				const result = Program({ debug }).compile(source);
+				a.ok(result.errors.some(e => diagnostic.test(e.message)));
+				a.equal(result.bytes, undefined);
+			}
+		}
+	});
+
+	s.test('local record returns check each concrete field specialization', (a: TestApi) => {
+		const make = 'make=<T>(v:T):[x:Int32,y:Int32] { r=[y=7,x=v]; next r };';
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compile(`
+				${make}
+				main { p=make(42); p.x >> out; p.y >> out }
+			`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+			a.equalValues(output, ['42', '7']);
+			const parsed = Program({ debug }).parse(`
+				${make}
+				main { p=make(42); p.x >> out; q=make('abc'); q.x >> out }
+			`);
+			checker(parsed).run();
+			a.ok(parsed.errors.some(e => /field x.*String.*Int32/.test(e.message)));
+		}
+	});
+
 	s.test('implicit record returns preserve labels like explicit construction', (a: TestApi) => {
 		for (const debug of [false, true]) for (const [resultType, body] of [
 			['Point', 'r=[y=7,x=42]; next r'],

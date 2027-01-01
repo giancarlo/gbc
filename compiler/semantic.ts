@@ -1072,16 +1072,21 @@ function canAssignData(to: ResolvedType, a: ResolvedType): boolean {
 	// even with identical members. An anonymous block (`__data`) has no declared
 	// identity, so it coerces structurally into a named type.
 	if (to.name !== '__data' && a.name !== '__data') return false;
+	return !incompatibleField(to, a);
+}
+
+type RecordShape = Extract<ResolvedType, { family: 'data' }>;
+
+function incompatibleField(to: RecordShape, a: RecordShape) {
 	for (const key of Object.keys(to.members)) {
 		// The hidden trace slot is compiler-filled at construction,
 		// never written in a literal.
 		if (key === '__trace') continue;
 		const toType = to.members[key]?.type;
 		const aType = a.members[key]?.type;
-		if (!toType || !aType) return false;
-		if (!canAssign(toType, aType)) return false;
+		if (!toType || !aType || !canAssign(toType, aType))
+			return { key, expected: toType, actual: aType };
 	}
-	return true;
 }
 
 function isUnusedValue(type: Type): boolean {
@@ -1581,6 +1586,20 @@ export function createSemanticContext(
 		const type = resolver(node);
 		if (type.kind === 'function' && type.returnType) return type.returnType;
 		if (type.kind === 'type' && type.family !== 'fn') return type;
+	}
+
+	function specializeRecordFields(type: Type | undefined) {
+		if (type?.kind === 'type' && type.family === 'unknown') type = reduceType(type);
+		if (type?.kind !== 'type' || type.family !== 'data') return type;
+		const members: Record<string, Symbol> = {};
+		for (const [key, member] of Object.entries(type.members)) {
+			const field = member.definition;
+			const concrete = field?.kind === 'propdef' && field.value
+				? resolver(field.value)
+				: member.type && reduceType(member.type);
+			members[key] = member.kind === 'variable' && concrete ? { ...member, type: concrete } : member;
+		}
+		return { ...type, members };
 	}
 
 	function resolveDataType(node: NodeMap['data']): Type {
@@ -2529,6 +2548,8 @@ export function createSemanticContext(
 		someType,
 		refsAny,
 		canAssign,
+		incompatibleField,
+		specializeRecordFields,
 		sameElementStorage,
 		sameType,
 		isVectorArithmetic,

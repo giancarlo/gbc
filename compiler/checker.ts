@@ -118,6 +118,7 @@ export function checker({
 		isTypeParam,
 		refsAny,
 		canAssign,
+		incompatibleField,
 		sameType,
 		isVectorArithmetic,
 		valueType,
@@ -872,7 +873,7 @@ export function checker({
 		}
 		for (const statement of template.statements ?? []) visit(statement);
 		if (template.returnType && template.symbol.returnType)
-			checkReturnTypeAssignable(template, reduceType(template.symbol.returnType, bindings), resolve);
+			checkReturnTypeAssignable(template, reduceType(template.symbol.returnType, bindings), concrete);
 	}
 
 	function genericFunction(fn: Type | undefined) {
@@ -1605,18 +1606,47 @@ export function checker({
 		check(node.children[1]);
 	}
 
+	function checkLocalRecordReturn(value: Node, ret: Type, type: Type | undefined) {
+		if (
+			ret.kind !== 'type' || ret.family !== 'data' ||
+			type?.kind !== 'type' || type.family !== 'data' ||
+			canAssign(ret, type)
+		) return;
+		const mismatch = incompatibleField(ret, type);
+		if (!mismatch) return;
+		const { key, expected, actual } = mismatch;
+		if (!actual) return error(`Missing record field: ${key}`, value);
+		const name = actual.kind === 'type' && actual.family === 'literal' &&
+			typeof actual.value === 'string' ? 'String' : typeToStr(actual);
+		error(
+			`Return field ${key} of type "${name}" is not assignable to "${typeToStr(expected)}"`,
+			value,
+		);
+	}
+
 	function checkReturnTypeAssignable(
 		node: NodeMap['fn'],
 		ret: Type,
-		resolve = resolveType,
+		concrete?: typeof semantic,
 	) {
-		if (node.statements?.length !== 1 && !hasHandle(ret)) return;
+		const resolve = concrete?.resolver ?? resolveType;
+		const localRecordOnly = node.statements?.length !== 1 && !hasHandle(ret);
+		if (localRecordOnly && node.returnType?.kind !== 'data') return;
 		function checkValue(value: Node | undefined) {
 			if (!value || value.kind === 'done' || value.kind === 'break') return;
 			if (value.kind === '?' && hasHandle(ret)) {
 				checkValue(value.children[1]);
 				checkValue(value.children[2]);
 				return;
+			}
+			if (localRecordOnly) {
+				value = collapsedValue(value);
+				if (value.kind !== 'ident') return;
+				const expected = concrete?.specializeRecordFields(node.symbol.returnType) ?? ret;
+				const actual = concrete
+					? concrete.specializeRecordFields(concrete.resolveType(value))
+					: resolve(value);
+				return checkLocalRecordReturn(value, expected, actual);
 			}
 			const type = resolve(value);
 			if (type && !isTypeParam(type) && !canAssign(ret, type) && !branchesFit(value, ret, resolve))
