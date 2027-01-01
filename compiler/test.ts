@@ -10022,6 +10022,26 @@ main {
 main { b = Buffer<Int32>(1); set(b, 0, 7); (get(b, 0) ${op} replace(b)) >> out; get(b, 0) >> out }`, [expected, '9']);
 			}
 		});
+		p('Named pipe stages respect the left operand borrow of equality comparisons.', a => {
+			for (const op of ['==', '!=']) {
+				const source = (left: string, right: string) => `change = (b: var Buffer<String>): String { set(b, 0, 'new'); next 'original1' };
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	c = Buffer<String>(1); set(c, 0, 'old');
+	(${left} ${op} ${right}) >> out
+}`;
+				const invalid = source('get(b, 0)', '(b >> change)');
+				for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+					const result = Program().compile(invalid, { target });
+					a.equalValues(result.errors.map(e => e.message), [`mutable borrow of "b" overlaps the left operand of ${op}`]);
+					a.equal(result.errors[0]?.position.start, invalid.lastIndexOf('change'));
+					a.equal(result.bytes, undefined);
+					a.equal(result.ir, undefined);
+				}
+				checkBorrowedCall(a, source('get(b, 0)', '(c >> change)'), [String(op === '==')]);
+				checkBorrowedCall(a, source('(b >> change)', 'get(b, 0)'), [String(op === '!=')]);
+			}
+		});
 		p('Later record fields cannot mutate the owner of an earlier borrowed field.', a => {
 			const strings = (mutation: string, nominal: boolean) => {
 				const fields = `[s = get(b, 0), n = ${mutation}]`;
