@@ -3948,7 +3948,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 
 	/** A type's default constructor takes its own structural value: a data
-	 * block re-brands (zero-op for plain records, trace-injected for errors),
+	 * block re-brands (zero-op for matching layouts, trace-injected for errors),
 	 * and a field-less error's structure is `[]` = Void, so `T()` constructs
 	 * it (the hidden trace is what gives the value runtime existence). */
 	function compileDataCtor(
@@ -3978,7 +3978,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			throw new Error(
 				`${target.name}(…) constructs from a literal block — an existing value has no trace slot`,
 			);
-		projectOwnedValue(args, compileExpr(args, fn, target), target, fn);
+		const actual = compileExpr(args, fn, target);
+		if (hasHandle(target) || ownableExpr(args, fn))
+			projectOwnedValue(args, actual, target, fn, true);
+		else if (actual !== target && actual.kind === 'type' && actual.family === 'data' && !isNativeHandle(actual) && !isNativeHandle(target))
+			projectRecordArgument(node, actual, target, fn, false, undefined, undefined, fn.bindingSym);
 		if (hasHandle(target)) releaseOwned(fn, args);
 		return target;
 	}
@@ -7613,6 +7617,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		move: boolean,
 		drops: ComparisonDrops | undefined,
 		embedded?: { from: number; omitted: OmittedField[] },
+		viewOwner?: GbcSymbol,
 	) {
 		const fields: { from: number; to: number; have: Type; want: Type }[] = [];
 		const traces: { type: RecordType; to: number }[] = [];
@@ -7735,7 +7740,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const owner = {
 				sym: fn.bindingSym ?? { kind: 'variable' as const, name: '', flags: 0 },
 				temp: !fn.bindingSym,
-				borrowedOrigins: preparation.borrowOrigins(node, expressionContext(fn)),
+				borrowedOrigins: viewOwner ? [viewOwner] : preparation.borrowOrigins(node, expressionContext(fn)),
 				conditionalMove: true,
 			};
 			(fn.owned ??= []).push({ ...owner, localIdx: view });
@@ -8354,6 +8359,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileTailValue(node: Node, rt: Type, fn: FuncBuilder) {
 		const t = hasRuntimeValue(rt) ? projectOwnedValue(node, compileValueExpr(node, fn), rt, fn) : compileExpr(node, fn);
+		if (hasRuntimeValue(rt) && node.kind === 'call' && node.children[0].kind === 'typeident' && fn.owned)
+			fn.owned = fn.owned.filter(owner => !owner.temp || !owner.borrowedOrigins?.includes(node));
 		if (!hasRuntimeValue(rt)) {
 			if (hasRuntimeValue(t)) {
 				fn.body.push(OP_DROP);

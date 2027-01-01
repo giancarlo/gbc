@@ -1503,6 +1503,12 @@ main {
 
 	s.test('record constructors store by declared label and evaluate in source order', (a: TestApi) => {
 		for (const debug of [false, true]) for (const [body, expected] of [
+			['main { r=[y=0,x=1]; p=Point(r); p.x >> out; p.y >> out }', '10'],
+			['main { r=[x=1,y=0]; p=Point(r); p.x >> out; p.y >> out }', '10'],
+			['main { r=[y=7,x=42]; p=Point(r); q=p; q.y >> out }', '7'],
+			['make=():Point { r=[y=7,x=42]; next Point(r) }; main { p=make(); p.x >> out; p.y >> out }', '427'],
+			['main { r=[y=7,x=42]; p=Point(r); p.x >> out; p.y >> out }', '427'],
+			['main { box=[n=8,r=[y=7,x=42]]; p=Point(box.r); p.x >> out; p.y >> out; box.r.x >> out; box.r.y >> out }', '427427'],
 			['main { p=Point([y=0,x=1]); p.x >> out; p.y >> out }', '10'],
 			['main { Point([y=0,x=1]) >> (x,j) { x >> out; j >> out } }', '10'],
 			['mark = (i:Int32):Int32 { i >> out; next i }; main { p=Point([y=mark(0),x=mark(1)]); p.x >> out; p.y >> out }', '0110'],
