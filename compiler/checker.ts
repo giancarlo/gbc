@@ -1,5 +1,6 @@
 import { CompilerError, type Position, text } from '@cxl/gbc.sdk';
 
+import { createCtorLookup } from './ownership.js';
 import { createSpecializationKey } from './specialization.js';
 import { childNodes } from './node.js';
 import type { InfixNode, Node, NodeMap } from './node.js';
@@ -44,20 +45,47 @@ export function checkHostVectorSignature(definition: Readonly<NodeMap['def']>): 
 		);
 }
 
+export class LinkedBorrows {
+	readonly conflicts: { input: Type; diagnostic: CompilerError }[] = [];
+	readonly mutableStageInputs = new Map<Node, Node>();
+	readonly stages = new WeakSet<Node>();
+	readonly stageSources = new WeakMap<Symbol, Symbol>();
+	readonly stageInputs = new WeakMap<Node, SymbolMap['variable']>();
+}
+
+export function interpolationErrors(root: Node, { conflicts }: LinkedBorrows): CompilerError[] {
+	if (!conflicts.length) return [];
+	let findCtorArm: ReturnType<typeof createCtorLookup> | undefined;
+	const errors: CompilerError[] = [];
+	for (const { input, diagnostic } of conflicts) {
+		if (input.kind === 'type' && input.family === 'string') {
+			errors.push(diagnostic);
+			continue;
+		}
+		findCtorArm ??= createCtorLookup(root);
+		const target = findCtorArm('String', input, symbol => symbol.type ?? BT.Unknown)?.symbol;
+		if (target && target.returnOwnership !== 'own' && (target.returnBorrowOrigins?.includes(0) ?? true))
+			errors.push(diagnostic);
+	}
+	return errors;
+}
+
 /**
  * Perform semantic analysis
  */
 export function checker({
+	linkedBorrows,
 	outputSymbol,
 	root,
 	errors,
 }: {
+	linkedBorrows?: LinkedBorrows;
 	outputSymbol?: Symbol;
 	root: Node;
 	errors: CompilerError[];
 }) {
-	const stageSources = new WeakMap<Symbol, Symbol>();
-	const stageInputs = new WeakMap<Node, SymbolMap['variable']>();
+	const borrows = linkedBorrows ?? new LinkedBorrows();
+	const { conflicts, stages, stageSources, stageInputs } = borrows;
 	const semantic = createSemanticContext(false, undefined, stageInputs);
 	const {
 		borrowOrigins,
@@ -568,6 +596,12 @@ export function checker({
 		return parent.kind === '->' && parent.children[0] !== child;
 	}
 
+	function isOrderedInterpolation(node: Node): node is NodeMap['interp'] {
+		return node.kind === 'interp' && node.children.length > 1;
+	}
+
+	const interpolationResolvers = new Set<typeof resolver>();
+
 	function specialize(fn: SymbolMap['function'], args: Type[]) {
 		const template = fn.definition;
 		if (template?.kind !== 'fn' || !template.typeParameters?.length || args.some(isTypeParam)) return;
@@ -593,8 +627,11 @@ export function checker({
 				return checkSpecializedCalls(node, concrete, (stage, input) =>
 					visit(stage, false, stage.kind === 'fn' && !stageAcceptType(stage) ? input : undefined, inline || stage.kind === 'fn'));
 			}
+			const interpolation = isOrderedInterpolation(node) && !interpolationResolvers.has(resolve);
+			if (interpolation) interpolationResolvers.add(resolve);
 			for (const child of childNodes(node))
 				if (child) visit(child, isThreadStage(node, child), child.kind === 'fn' ? undefined : dollar, inline || child.kind === 'fn');
+			if (interpolation) interpolationResolvers.delete(resolve);
 			if (inline && node.kind === 'call') inlineCalls.add(node);
 			checkCtorOperands(node, resolve, stage);
 			if (!stage) checkSpecializedCalls(node, concrete);
@@ -915,7 +952,7 @@ export function checker({
 		const stage = deferredStageCalls.get(node);
 		const checkOverlap = stage || (!threadArgCount && !inlineCalls.has(node) && fn.parameters?.some(param => param.ownership === 'var') &&
 			args.some(arg => arg && isTypeParam(resolver(arg))));
-		if (checkOverlap || needsSpecializedBorrowCheck(target, node.children[0]))
+		if (checkOverlap || needsSpecializedBorrowCheck(target, node.children[0]) || interpolationResolvers.has(resolve))
 			return checkMutableCallArgs(fn, node, args, threadArgCount, !checkOverlap, resolve, stage);
 		for (let i = threadArgCount; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
@@ -1003,7 +1040,8 @@ export function checker({
 	const mutableCallRoots = new Map<Node, Map<typeof resolver, Map<Symbol, number>>>();
 
 	function recordSpecialization(node: Node, context: typeof semantic) {
-		if (node.kind !== 'call' && node.kind !== 'data' && node.kind !== '==' && node.kind !== '!=') return;
+		if (node.kind === 'interp' && !orderedValues.has(node)) registerOrderedValues(node);
+		if (node.kind !== 'call' && node.kind !== 'data' && node.kind !== 'interp' && node.kind !== '==' && node.kind !== '!=') return;
 		const key = node.kind === 'call' ? node.children[0] : node;
 		if (!orderedValues.has(key)) return;
 		const contexts = specializedValues.get(key) ?? [];
@@ -1014,6 +1052,8 @@ export function checker({
 	function registerOrderedValues(node: Node) {
 		if (node.kind === '==' || node.kind === '!=')
 			orderedValues.set(node, { arguments: node.children, evaluationOrder: [0, 1] });
+		else if (isOrderedInterpolation(node))
+			orderedValues.set(node, { arguments: node.children, evaluationOrder: node.children.map((_, i) => i) });
 		else if (node.kind === 'data') {
 			const fields = dataItems(node);
 			if (fields.length > 1)
@@ -1036,7 +1076,12 @@ export function checker({
 	function checkNestedMutations(node: Node, bound: Evaluation, context: typeof semantic) {
 		const resolve = context.resolver;
 		const later = new Map<Symbol, Node>();
+		const stageInputsToCheck = node.kind === 'interp' ? borrows.mutableStageInputs : undefined;
 		function collect(node: Node, input?: Symbol) {
+			const source = stageInputsToCheck?.get(node);
+			if (source)
+				for (const origin of context.borrowOrigins(source))
+					if (origin.kind === 'variable') later.set(stageSources.get(origin) ?? origin, node);
 			if (node.kind === 'fn') {
 				if (stages.has(node))
 					for (const statement of node.statements ?? []) collect(statement, stageInputs.get(node));
@@ -1056,10 +1101,15 @@ export function checker({
 			if (later.size && !isTypeParam(resolve(arg)) && !isCopyArgument(arg, resolve)) {
 				const earlier = node.kind === '==' || node.kind === '!='
 					? `the left operand of ${node.kind}`
+					: node.kind === 'interp' ? `interpolation hole ${index + 1}`
 					: node.kind === 'data' ? `record field ${index + 1}` : `argument ${index + 1} of the outer call`;
-				for (const [root, access] of later)
-					if (borrowsFrom(arg, root, resolve, context.borrowOrigins))
-						error(`mutable borrow of "${root.name ?? ''}" overlaps ${earlier}`, access);
+				for (const [root, access] of later) {
+					if (!borrowsFrom(arg, root, resolve, context.borrowOrigins)) continue;
+					const message = `mutable borrow of "${root.name ?? ''}" overlaps ${earlier}`;
+					if (node.kind === 'interp')
+						conflicts.push({ input: resolve(arg), diagnostic: { message, position: access } });
+					else error(message, access);
+				}
 			}
 			if (i) collect(arg);
 		}
@@ -2343,7 +2393,6 @@ export function checker({
 	}
 
 	let handles = false;
-	const stages = new Set<Node>();
 	function inferBorrowReturns(): void {
 		const seen = new Set<Node>();
 		const collect = (node: Node): void => {
@@ -3023,9 +3072,9 @@ export function checker({
 			const members = type.kind === 'type' && type.family === 'union' ? type.members : [type];
 			for (const member of members) {
 				const match = semantic.selectPipeOverload(fn.overloads, member);
-				if (match) checkStageParameter(stage, mode, match);
+				if (match) checkStageParameter(stage, mode, match, source);
 			}
-		} else if (fn) checkStageParameter(stage, mode, fn);
+		} else if (fn) checkStageParameter(stage, mode, fn, source);
 		if (stage.kind === 'fn') {
 			for (const statement of stage.statements ?? []) checkStageBodyOwnership(statement, stage, mode === 'borrow');
 			const root = stageInputs.get(stage);
@@ -3033,8 +3082,9 @@ export function checker({
 		}
 	}
 
-	function checkStageParameter(stage: Node, mode: OwnershipMode | undefined, fn: SymbolMap['function']) {
+	function checkStageParameter(stage: Node, mode: OwnershipMode | undefined, fn: SymbolMap['function'], source?: Node) {
 		const expected = fn.parameters?.[0]?.ownership;
+		if (expected === 'var' && source) borrows.mutableStageInputs.set(stage, source);
 		if (expected === 'var' && mode !== 'own' && mode !== 'var')
 			error('a `var` stage requires mutable access from its input', stage);
 		if (expected === 'own' && mode === 'var')
@@ -3554,10 +3604,11 @@ export function checker({
 				for (const site of callSites) checkSpecializedCalls(site, semantic);
 			inferBorrowReturns();
 			for (const checkBorrows of pendingMutableBorrows) checkBorrows();
-			if (mutableCallRoots.size)
+			if (mutableCallRoots.size || borrows.mutableStageInputs.size)
 				for (const [node, bound] of orderedValues)
 					for (const context of specializedValues.get(node) ?? [semantic])
 						checkNestedMutations(node, bound, context);
+			if (!linkedBorrows) errors.push(...interpolationErrors(root, borrows));
 			for (const block of ownershipBlocks) checkMoves(block);
 			if (handles) checkHandleOwnership();
 		},

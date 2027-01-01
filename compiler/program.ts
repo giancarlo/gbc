@@ -27,7 +27,7 @@ import {
 	type LibraryObject,
 	type SpliceInput,
 } from './target-wasm.js';
-import { checker, setDivByZero } from './checker.js';
+import { checker, interpolationErrors, LinkedBorrows, setDivByZero } from './checker.js';
 import { setRuntimeErrorTypes } from './runtime-errors.js';
 import { formatGb } from './format.js';
 import {
@@ -39,7 +39,7 @@ import {
 	type SerialRef,
 } from './bundle.js';
 
-import type { Node, NodeMap } from './node.js';
+import { childNodes, type Node, type NodeMap } from './node.js';
 import type {
 	Scope,
 	Symbol,
@@ -182,6 +182,13 @@ function configureRuntimeErrorTypes(types: Record<string, TypeSymbol>): void {
 	});
 }
 
+function hasOrderedInterpolation(node: Node): boolean {
+	if (node.kind === 'interp' && node.children.length > 1) return true;
+	for (const child of childNodes(node))
+		if (child && hasOrderedInterpolation(child)) return true;
+	return false;
+}
+
 /**
  * Parse + type-check one module from source, returning its AST root and
  * top-level symbol scope. Has no knowledge of the standard library; it loads
@@ -192,7 +199,7 @@ function loadModule(
 	extraSymbols?: Record<string, Symbol>,
 	extraTypes?: Record<string, TypeSymbol>,
 	parseOptions?: ParseOptions,
-	skipCheck = false,
+	linkedBorrows?: LinkedBorrows,
 ): Module {
 	const symbolTable = ProgramSymbolTable();
 	const typesTable = TypesSymbolTable();
@@ -205,8 +212,8 @@ function loadModule(
 	const root = parse(api, symbolTable, typesTable, parseOptions);
 	const module = { root, scope, errors: api.errors };
 	rejectGlobalRedefinitions(symbolTable, scope, api.errors);
-	if (!api.errors.length && !skipCheck)
-		checker({ root, errors: api.errors, outputSymbol: extraSymbols?.out }).run();
+	if (!api.errors.length)
+		checker({ root, linkedBorrows, errors: api.errors, outputSymbol: extraSymbols?.out }).run();
 	normalizeErrors(api.errors);
 	typesTable.pop(typeScope);
 	symbolTable.pop(scope);
@@ -297,7 +304,7 @@ export function buildStdlibBundle(
 	return withoutStdlibTypes(() => {
 		const baseSymbols: Record<string, Symbol> = {};
 		const baseTypes: Record<string, TypeSymbol> = {};
-		const { loadLibraryEntry, loadedModules, moduleDefs, sourcePaths } =
+		const { loadLibraryEntry, loadedModules, moduleDefs, linkedBorrows, sourcePaths } =
 			createModuleLoader(
 				sys,
 				dirName(entryPath),
@@ -312,16 +319,12 @@ export function buildStdlibBundle(
 		loadLibraryEntry(testPath);
 		setTraceTypes(BaseTypes.Trace, baseTypes['Frame']?.type);
 		const objects: LibraryObject[] = [];
+		const root: NodeMap['root'] = { kind: 'root', children: moduleDefs, start: 0, end: 0, line: 0, source: '' };
+		const [conflict] = interpolationErrors(root, linkedBorrows);
+		if (conflict) throw new CompilerError(conflict.message, conflict.position);
 		compileWasm({
 			standardState: state,
-			root: {
-				kind: 'root',
-				children: moduleDefs,
-				start: 0,
-				end: 0,
-				line: 0,
-				source: '',
-			},
+			root,
 			sourcePaths,
 			objectSink: objects,
 			standardExternals: externals(loadedModules),
@@ -406,6 +409,7 @@ function createModuleLoader(
 			return registry.get(ref.mod)?.all[ref.name] ?? undefined;
 		return baseSymbols[ref.name] ?? builtinSymbols.get(ref.name);
 	}
+	const linkedBorrows = new LinkedBorrows();
 	const moduleDefs: (NodeMap['def'] | NodeMap['extend'])[] = [];
 	/** Module source text → display path, for error-trace `Frame.file`. */
 	const sourcePaths = new Map<string, string>();
@@ -434,6 +438,11 @@ function createModuleLoader(
 			if (error instanceof InvalidUtf8Error) throw error;
 			throw new Error(`cannot read module "${path}"`);
 		}
+	}
+
+	function recoverInterpolationConflicts(root: Node) {
+		if (hasOrderedInterpolation(root))
+			checker({ root, linkedBorrows, errors: [], outputSymbol: baseSymbols.out }).run();
 	}
 
 	function loadPath(
@@ -490,6 +499,7 @@ function createModuleLoader(
 					throw new Error(`bundle module "${path}" is not a root`);
 				src = root.source;
 				mod = { root, scope: new Map(), errors: [] };
+				recoverInterpolationConflicts(root);
 			} else {
 				src = readSource(path);
 				ctxStack.push(childCtx);
@@ -497,7 +507,7 @@ function createModuleLoader(
 					mod = loadModule(src, baseSymbols, baseTypes, {
 						loader,
 						module: true,
-					});
+					}, linkedBorrows);
 				} finally {
 					ctxStack.pop();
 				}
@@ -631,6 +641,7 @@ function createModuleLoader(
 
 	return {
 		loader,
+		linkedBorrows,
 		moduleDefs,
 		loadLibraryEntry,
 		loadedModules,
@@ -1045,12 +1056,19 @@ export function Program(options?: ProgramOptions) {
 		return { root, scope, errors: api.errors };
 	}
 
+	function checkProgram(parsed: ReturnType<typeof parser>, linkedBorrows = new LinkedBorrows()) {
+		const checked = checker({ ...parsed, linkedBorrows, outputSymbol: stdlibEntrySymbols.out });
+		checked.run();
+		return { semantic: checked.semantic, linkedBorrows };
+	}
+
 	function compileMode(
 		src: string,
 		testMode = false,
 		modeOptions: CompileOptions & {
 			requireMain?: boolean;
 			loader?: ModuleLoader;
+			linkedBorrows?: LinkedBorrows;
 			moduleDefs?: (NodeMap['def'] | NodeMap['extend'])[];
 			sourcePaths?: Map<string, string>;
 			splice?: () => SpliceInput | undefined;
@@ -1061,8 +1079,9 @@ export function Program(options?: ProgramOptions) {
 		const debugBuild = !!options?.debug;
 		const parsed = parser(src, { loader: modeOptions.loader });
 		rejectGlobalRedefinitions(symbolTable, parsed.scope, parsed.errors);
-		const checked = checker({ ...parsed, outputSymbol: stdlibEntrySymbols.out });
-		checked.run();
+		const checked = checkProgram(parsed, modeOptions.linkedBorrows);
+		const prepared = prepareAst(parsed.root, testMode, modeOptions.moduleDefs);
+		parsed.errors.push(...interpolationErrors(prepared.linkedRoot, checked.linkedBorrows));
 		const hasMain = parsed.root.children.some(c => c.kind === 'main');
 		if (!testMode && requireMain && !hasMain && parsed.errors.length === 0)
 			parsed.errors.push(
@@ -1089,7 +1108,7 @@ export function Program(options?: ProgramOptions) {
 					ir = compileLlvm(parsed.root, undefined, llvmTarget, modeOptions.nativeOS);
 				} else bytes = compileWasm({
 					standardExternals, standardState,
-					prepared: prepareAst(parsed.root, testMode, modeOptions.moduleDefs),
+					prepared,
 					testMode,
 					debugBuild,
 					hostExports,
@@ -1159,7 +1178,7 @@ export function Program(options?: ProgramOptions) {
 	function buildLibrary(path: string) {
 		const sys = options?.sys;
 		if (!sys) throw new Error('buildLibrary requires ProgramOptions.sys');
-		const { loadLibraryEntry, loadedModules, moduleDefs, sourcePaths } =
+		const { loadLibraryEntry, loadedModules, moduleDefs, linkedBorrows, sourcePaths } =
 			createModuleLoader(sys, dirName(path));
 		try {
 			loadLibraryEntry(path);
@@ -1200,7 +1219,10 @@ export function Program(options?: ProgramOptions) {
 				line: 0,
 				source: '',
 			};
-			collectObjects(prepareAst(emptyRoot, false, moduleDefs));
+			const prepared = prepareAst(emptyRoot, false, moduleDefs);
+			const errors = interpolationErrors(prepared.linkedRoot, linkedBorrows);
+			if (errors.length) return { bundle: undefined, errors };
+			collectObjects(prepared);
 		} catch {
 			objects.length = 0;
 			try {
@@ -1242,7 +1264,7 @@ export function Program(options?: ProgramOptions) {
 		const sys = options?.sys;
 		if (!sys) throw new Error('compileFile requires ProgramOptions.sys');
 		const src = sys.readFile(path);
-		const { loader, moduleDefs, sourcePaths, displayPath, spliceInput } =
+		const { loader, linkedBorrows, moduleDefs, sourcePaths, displayPath, spliceInput } =
 			createModuleLoader(sys, dirName(path));
 		sourcePaths.set(src, displayPath(path));
 		return compileMode(src, fileOptions.testMode ?? false, {
@@ -1250,6 +1272,7 @@ export function Program(options?: ProgramOptions) {
 			nativeOS: fileOptions.nativeOS,
 			requireMain: fileOptions.target === 'llvm-wasm' || !!fileOptions.requireMain,
 			loader,
+			linkedBorrows,
 			moduleDefs,
 			sourcePaths,
 			splice: spliceInput,

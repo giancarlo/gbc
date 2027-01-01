@@ -26,9 +26,6 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 	function resolvedEmissionType(symbol: SymbolMap['function'], context: ExpressionContext) {
 		return emissionType(symbol, context.environment.typeArguments);
 	}
-	function identifierName(node: NodeMap['ident']): string {
-		return node.symbol.name ?? text(node);
-	}
 	function directEmissionOwnership(
 		sym: SymbolMap['function'],
 		context: ExpressionContext,
@@ -549,6 +546,29 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		return ownableExpr(node, context);
 	}
 
+	const lookupCtor = createCtorLookup(root);
+	function findCtorArm(typeName: string, at: Type, context: ExpressionContext): NodeMap['fn'] | undefined {
+		return lookupCtor(typeName, at, symbol => typeOf(symbol, context.environment));
+	}
+
+	function returnedBorrowArguments(call: NodeMap['call'], context: ExpressionContext): readonly Node[] | undefined {
+		const target = threadResolution(call, context)?.target;
+		return target ? resolution.returnedArguments(target, call.children[1], context) : undefined;
+	}
+
+	function ownedParameters(symbol: Symbol, environment: SpecializationEnvironment): readonly boolean[] | undefined {
+		for (let scope: SpecializationEnvironment | undefined = environment; scope; scope = scope.parent) {
+			const flags = scope.ownedInputs.get(symbol);
+			if (flags) return flags;
+		}
+	}
+	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, returnedBorrowArguments, ctorAllocsFresh, findCtorArm };
+}
+
+export function createCtorLookup(root: Node) {
+	function identifierName(node: NodeMap['ident']): string {
+		return node.symbol.name ?? text(node);
+	}
 	const typeCtorArms = new Map<string, NodeMap['fn'][]>();
 	if (root.kind === 'root')
 		for (const c of root.children)
@@ -562,16 +582,16 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 				typeCtorArms.set(nm, arms);
 			}
 
-	function findCtorArm(
+	return function findCtorArm(
 		typeName: string,
 		at: Type,
-		context: ExpressionContext,
+		typeOf: (symbol: SymbolMap['variable']) => Type,
 	): NodeMap['fn'] | undefined {
 		const arms = typeCtorArms.get(typeName);
 		if (!arms || at.kind !== 'type') return undefined;
 		const paramType = (arm: NodeMap['fn']) => {
 			const p = arm.parameters?.[0];
-			return p ? typeOf(p.symbol, context.environment) : BaseTypes.Unknown;
+			return p ? typeOf(p.symbol) : BaseTypes.Unknown;
 		};
 		for (const arm of arms) {
 			const pt = paramType(arm);
@@ -593,18 +613,5 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			if (pt.kind === 'type' && composes(at, pt)) return arm;
 		}
 		return undefined;
-	}
-
-	function returnedBorrowArguments(call: NodeMap['call'], context: ExpressionContext): readonly Node[] | undefined {
-		const target = threadResolution(call, context)?.target;
-		return target ? resolution.returnedArguments(target, call.children[1], context) : undefined;
-	}
-
-	function ownedParameters(symbol: Symbol, environment: SpecializationEnvironment): readonly boolean[] | undefined {
-		for (let scope: SpecializationEnvironment | undefined = environment; scope; scope = scope.parent) {
-			const flags = scope.ownedInputs.get(symbol);
-			if (flags) return flags;
-		}
-	}
-	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, returnedBorrowArguments, ctorAllocsFresh, findCtorArm };
+	};
 }

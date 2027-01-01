@@ -9443,6 +9443,85 @@ export target = (): Int32 {
 }`,
 			out: [],
 		});
+		p('Later interpolation holes cannot invalidate an earlier borrowed String.', a => {
+			const source = (mutation: string) => `change = (b: var Buffer<String>): own String { set(b, 0, 'new'); next 'changed!\${1}' };
+main {
+	b = Buffer<String>(1); set(b, 0, 'original\${1}');
+	other = Buffer<String>(1); set(other, 0, 'old');
+	('\${get(b, 0)}:\${${mutation}}') >> out
+}`;
+			for (const [same, other] of [['change(b)', 'change(other)'], ['b >> change', 'other >> change']] as const) {
+				const invalid = source(same);
+				const result = Program().compile(invalid);
+				a.equal(result.bytes, undefined);
+				a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps interpolation hole 1']);
+				a.equal(result.errors[0]?.position.start, invalid.lastIndexOf('change'));
+				checkBorrowedCall(a, source(other), ['original1:changed!1']);
+				checkBorrowedCall(a, `change = (b: var Buffer<Int32>): own String { set(b, 0, 99); next 'changed!\${1}' };
+main { b = Buffer<Int32>(1); set(b, 0, 42); ('\${get(b, 0)}:\${${same}}') >> out }`, ['42:changed!1']);
+			}
+		});
+		p('An owned interpolation conversion releases its input before the next hole.', a => {
+			checkBorrowedCall(a, `extend String (b: Buffer<Int32>): own String { 'n\${capacity(b)}' };
+change = (b: var Buffer<Int32>): Int32 { set(b, 0, 99); next 1 };
+main { b = Buffer<Int32>(1); ('\${b}:\${change(b)}') >> out }`, ['n1:1']);
+		});
+		p('Interpolation retains a conversion result only when it borrows the input.', a => {
+			const source = (body: string) => `extend String (b: Buffer<String>): String { ${body} };
+change = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ('\${b}:\${change(b)}') >> out }`;
+			const result = Program().compile(source('get(b, 0)'));
+			a.equal(result.bytes, undefined);
+			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps interpolation hole 1']);
+			checkBorrowedCall(a, source("'safe'"), ['safe:1']);
+		});
+		p('Interpolation uses the linked String constructor in source and bundled modules.', a => {
+			const caller = `change = (b: var Buffer<String>): own String { set(b, 0, 'new'); next 'changed!\${1}' };
+export show = (b: var Buffer<String>): own String { '\${b}:\${change(b)}' }`;
+			for (const bundled of [false, true]) {
+				for (const borrowed of [false, true]) {
+					const conversion = `extend String (b: Buffer<String>): String { ${borrowed ? 'get(b, 0)' : "'safe'"} };`;
+					for (const [library, entry] of [
+						[caller, `${conversion}
+main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); m.show(b) >> out }`],
+						[`${conversion}
+export x = (): Int32 { 1 }`, `change = (b: var Buffer<String>): own String { set(b, 0, 'new'); next 'changed!\${m.x()}' };
+main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ('\${b}:\${change(b)}') >> out }`],
+					] as const) {
+						a.modules({
+							bundles: bundled ? { '/lib.gbm': { entry: '/lib.gb', files: { '/lib.gb': library } } } : undefined,
+							files: {
+								'/lib.gb': library,
+								'/main.gb': `#importmap { @lib = '${bundled ? './lib.gbm' : './lib.gb'}'; }
+m = @lib;
+${entry}`,
+							},
+							entry: '/main.gb',
+							...(borrowed ? { errors: 'mutable borrow of "b" overlaps interpolation hole 1' } : { out: ['safe:changed!1'] }),
+						});
+					}
+				}
+			}
+		});
+		p('Imported generic interpolation checks the concrete borrowed element type.', a => {
+			for (const mutation of ['replace(b, x)', 'b -> replace(x)', '0 >> { replace(b, x) }', 'b >> { replace($, x) }']) {
+				const library = `replace = <T>(b: var Buffer<T>, x: T): Int32 { set(b, 0, x); next 1 };
+export wrap = <T>(b: var Buffer<T>, x: T): own String { '\${get(b, 0)}:\${${mutation}}' }`;
+				for (const bundled of [false, true])
+					for (const copy of [false, true])
+						a.modules({
+							bundles: bundled ? { '/lib.gbm': { entry: '/lib.gb', files: { '/lib.gb': library } } } : undefined,
+							files: {
+								'/lib.gb': library,
+								'/main.gb': `#importmap { @lib = '${bundled ? './lib.gbm' : './lib.gb'}'; }
+m = @lib;
+main { b = Buffer<${copy ? 'Int32' : 'String'}>(1); set(b, 0, ${copy ? '42' : "'original${1}'"}); m.wrap(b, ${copy ? '99' : "'new'"}) >> out }`,
+							},
+							entry: '/main.gb',
+							...(copy ? { out: ['42:1'] } : { errors: 'mutable borrow of "b" overlaps interpolation hole 1' }),
+						});
+			}
+		});
 		p('Later arguments cannot mutate the owner of an earlier borrowed result.', a => {
 			const allocate = "t = 'changed!${n}'; s >> out; t >> out";
 			const source = (call: string, body = allocate) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
