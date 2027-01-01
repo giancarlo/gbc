@@ -86,6 +86,7 @@ export function checker({
 }) {
 	const borrows = linkedBorrows ?? new LinkedBorrows();
 	const { conflicts, stages, stageSources, stageInputs } = borrows;
+	const nestedStageInputs = new Map<NodeMap['fn'], NodeMap['$']>();
 	const semantic = createSemanticContext(false, undefined, stageInputs);
 	const {
 		borrowOrigins,
@@ -1182,7 +1183,7 @@ export function checker({
 			});
 		return (arg.kind === '$' || arg.kind === 'ident' || arg.kind === '.' || arg.kind === '?' || isCallSite(arg)) &&
 			origins(arg).some(origin => origin === symbol || (origin.kind === 'variable' &&
-				(stageSources.get(origin) === symbol || stageSources.get(symbol) === origin)));
+				(stageSources.get(origin) ?? origin) === (stageSources.get(symbol) ?? symbol)));
 	}
 
 	function checkArgumentOverlap(args: readonly (Node | undefined)[], symbol: Symbol, mutableIndex: number, resolve: typeof resolver) {
@@ -3078,7 +3079,8 @@ export function checker({
 		if (stage.kind === 'fn') {
 			for (const statement of stage.statements ?? []) checkStageBodyOwnership(statement, stage, mode === 'borrow');
 			const root = stageInputs.get(stage);
-			if (root && source?.kind === 'ident') stageSources.set(root, source.symbol);
+			const owner = source?.kind === 'ident' ? source.symbol : source?.kind === '$' ? stageInputs.get(source) : undefined;
+			if (root && owner) stageSources.set(root, stageSources.get(owner) ?? owner);
 		}
 	}
 
@@ -3484,7 +3486,9 @@ export function checker({
 					} else inferPipeStage(n, input);
 				};
 				collect(stage);
-			} else inferPipeStage(stage, input);
+			} else if (stage.kind === 'fn' && input.kind === '$' && !stage.parameters?.length && resolver(input) === BT.Unknown)
+				nestedStageInputs.set(stage, input);
+			else inferPipeStage(stage, input);
 		}
 	}
 
@@ -3596,6 +3600,7 @@ export function checker({
 		run: () => {
 			walkPipes(root);
 			check(root);
+			for (const [stage, source] of nestedStageInputs) inferPipeStage(stage, source);
 			finalizeSemantics(root);
 			for (const node of orderedValues.keys())
 				if (node.kind === 'data') checkArgumentOperands(node);

@@ -9602,6 +9602,27 @@ main {
 			checker(parsed).run();
 			a.equalValues(parsed.errors, []);
 		});
+		p('Nested inline pipe inputs preserve the buffer owner across arguments.', a => {
+			for (const [read, write] of [['b', '$'], ['$', 'b']] as const) {
+				const source = (input: string, type = 'String') => {
+					const copy = type === 'Int32';
+					return `replace = (b: var Buffer<${type}>): Int32 { set(b, 0, ${copy ? 9 : "'new'"}); next 1 };
+show = (s: ${type}, n: Int32) { t = 'changed!\${n}'; s >> out; t >> out };
+f = (b: var Buffer<${type}>) {
+	other = Buffer<${type}>(1); set(other, 0, ${copy ? 8 : "'other'"});
+	${input} >> { $ >> { show(get(${read}, 0), replace(${write})); done }; done }
+};
+main { b = Buffer<${type}>(1); set(b, 0, ${copy ? 7 : "'original${1}'"}); f(b); get(b, 0) >> out }`;
+				};
+				const result = Program().compile(source('b'));
+				a.equal(result.bytes, undefined);
+				a.equalValues(result.errors.map(e => e.message), [`mutable borrow of "${write}" overlaps argument 1 of the outer call`]);
+				checkBorrowedCall(a, source('other'), read === 'b'
+					? ['original1', 'changed!1', 'original1']
+					: ['other', 'changed!1', 'new']);
+				checkBorrowedCall(a, source('b', 'Int32'), ['7', 'changed!1', '9']);
+			}
+		});
 		p('A later argument cannot invalidate a borrowed thread-first carrier.', a => {
 			const source = (owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
 show = (s: String, n: Int32): String { t = 'changed!\${n}'; s >> out; next t };
