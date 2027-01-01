@@ -1077,6 +1077,15 @@ function canAssignData(to: ResolvedType, a: ResolvedType): boolean {
 
 type RecordShape = Extract<ResolvedType, { family: 'data' }>;
 
+function adoptsRecordType(declared: Type, value: Type | undefined): boolean {
+	return (
+		declared.kind === 'type' && declared.family === 'data' && declared.name !== '__data' &&
+		value?.kind === 'type' && value.family === 'data' && value.name === '__data' &&
+		(Object.keys(declared.members).length > 0 || !Object.keys(value.members).length) &&
+		canAssign(declared, value)
+	);
+}
+
 function incompatibleField(to: RecordShape, a: RecordShape) {
 	for (const key of Object.keys(to.members)) {
 		// The hidden trace slot is compiler-filled at construction,
@@ -1814,7 +1823,10 @@ export function createSemanticContext(
 		const value = resolveType(node.value);
 		resolving.delete(sym);
 		let t = value ?? declared;
-		if (declared && t !== declared && literalFits(node.value, declared))
+		if (
+			declared && t !== declared &&
+			(literalFits(node.value, declared) || adoptsRecordType(declared, value))
+		)
 			t = declared;
 		if (!readOnly && t && !hasUnresolvedType(t)) sym.type = t;
 		return t;

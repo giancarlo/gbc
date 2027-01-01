@@ -1660,6 +1660,62 @@ main {
 		}
 	});
 
+	s.test('module record initializers preserve labels when adopting declaration order', (a: TestApi) => {
+		for (const debug of [false, true]) for (const binding of ['p: Point=[y=1,x=42]', 'r=[y=1,x=42]; p: Point=r']) {
+			const src = `type Point=[x:Int32,y:Int32]; ${binding}; main { p.x >> out; p.y >> out }`;
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['42', '1']);
+		}
+	});
+
+	s.test('module records project wider nested fields before reading later fields', (a: TestApi) => {
+		for (const debug of [false, true]) for (const binding of ['p:Outer=[i=[x=1,z=2],y=42]', 'r=[i=[x=1,z=2],y=42]; p:Outer=r']) {
+			const src = `type Inner=[x:Int32]; type Outer=[i:Inner,y:Int32]; ${binding}; main { p.i.x >> out; p.y >> out }`;
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '42']);
+		}
+	});
+
+	s.test('projected module aliases stay live across indirect reads', (a: TestApi) => {
+		const src = `type Point=[x:Int32,y:Int32]; r=[y=1,x=42]; p:Point=r;
+			read=():Int32 { p.y }; main { 0 >> out; read() >> out }`;
+		for (const debug of [false, true])
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['0', '1']);
+	});
+
+	s.test('module alias projections retain nested union payloads', (a: TestApi) => {
+		const src = `type Point=[x:Int32,y:Int32]; type Item=[value:Int32|Point];
+			r=[value=[y=1,x=42]]; p:Item=r;
+			read=():Int32 { p.value >> Int32 { $ } | Point { $.y } };
+			main { 0 >> out; read() >> out }`;
+		for (const debug of [false, true])
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['0', '1']);
+	});
+
+	s.test('annotated records retain declaration identity after structural initialization', (a: TestApi) => {
+		const types = 'type Point=[x:Int32,y:Int32]; type Other=[x:Int32,y:Int32];';
+		for (const debug of [false, true]) for (const test of [false, true]) for (const local of [false, true]) {
+			const program = Program({ debug });
+			const compile = test ? program.compileTest : program.compile;
+			const source = (binding: string) => `${types}
+				${local ? '' : 'export ' + binding}
+				${test ? '#test' : 'main'} {
+					${local ? binding : ''}
+					p: Point=r; p.x >> out; p.y >> out
+				}
+				${test ? 'export target = (): Int32 { 1 };' : ''}`;
+			for (const binding of ['r: Other=[x=42,y=1];', 'r=Other([x=42,y=1]);']) {
+				const result = compile(source(binding));
+				a.ok(result.errors.some(e => /Other.*not assignable.*Point/.test(e.message)));
+				a.equal(result.bytes, undefined);
+			}
+			const valid = compile(source('r=[x=42,y=1];'));
+			a.equalValues(valid.errors, []);
+			a.assert(valid.bytes);
+			const output: string[] = [];
+			a.equal(runWasm(valid.bytes, text => output.push(text)).exitCode, 0);
+			a.equalValues(output, ['42', '1']);
+		}
+	});
+
 	s.test('local record returns check each concrete field specialization', (a: TestApi) => {
 		const make = 'make=<T>(v:T):[x:Int32,y:Int32] { r=[y=7,x=v]; next r };';
 		for (const debug of [false, true]) {

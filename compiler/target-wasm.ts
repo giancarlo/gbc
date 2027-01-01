@@ -7727,7 +7727,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const selected = isUnionType(want) ? projectedMember(want, have) : want;
 			if (have.kind === 'type' && have.family === 'data' &&
 				selected.kind === 'type' && selected.family === 'data')
-				projectRecordArgument(node, have, selected, fn, move, cleanup, from === undefined ? undefined : { from, omitted });
+				projectRecordArgument(node, have, selected, fn, move, cleanup, from === undefined ? undefined : { from, omitted }, viewOwner);
 			if (isUnionType(want)) {
 				coerceToUnion(selected, want, fn);
 				storeUnionField(want, to, view, fn);
@@ -7792,7 +7792,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				emitLoadLocal(view, fn);
 				emitFixedCall(fn, freeBuilderIdx);
 			});
-		} else {
+		} else if (!viewOwner || !globalIdx.has(viewOwner)) {
 			const owner = {
 				sym: fn.bindingSym ?? { kind: 'variable' as const, name: '', flags: 0 },
 				temp: !fn.bindingSym,
@@ -8888,6 +8888,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileRuntimeInits(mainBuilder: FuncBuilder) {
 		for (const init of runtimeInits) {
 			const t = compileExpr(init.value, mainBuilder);
+			const target = init.expectedType;
+			if (target.kind === 'type' && target.family === 'data' && namedData(target) &&
+				t.kind === 'type' && t.family === 'data' && !namedData(t))
+				projectRecordArgument(init.value, t, target, mainBuilder, ownableExpr(init.value, mainBuilder), undefined, undefined, init.sym);
 			if (
 				isFloatType(init.expectedType) &&
 				!isFloatType(t) &&
