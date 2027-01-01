@@ -2002,6 +2002,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 						: OP_I32_SHR_S;
 	}
 
+	function needsIntegerValueOperand(type: Type) {
+		return type === BaseTypes.Int32 || type === BaseTypes.Int64;
+	}
+
 	function compileBitwise(
 		node: NodeMap['|' | '&' | '^' | '<:' | ':>'],
 		fn: FuncBuilder,
@@ -2010,7 +2014,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const rhs = node.children[1];
 		const type = inferType(node, fn);
 		const useWide = isInt64Type(type);
-		const compileOperand = type === BaseTypes.Int32 ? compileValueExpr : compileExpr;
+		const compileOperand = needsIntegerValueOperand(type) ? compileValueExpr : compileExpr;
 		const actualLt = compileOperand(lhs, fn);
 		if (useWide) coerceToInt64(actualLt, fn);
 		const actualRt = compileOperand(rhs, fn);
@@ -2757,7 +2761,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (checked) return checked;
 		}
 
-		const compileOperand = floatType === BaseTypes.Float64 || (intType === BaseTypes.Int32 && !divisor)
+		const compileOperand = floatType === BaseTypes.Float64 || (!divisor && needsIntegerValueOperand(intType))
 			? compileValueExpr
 			: compileExpr;
 		const actualLt = compileOperand(lhs, fn);

@@ -2108,6 +2108,21 @@ main {
 		check('(1.5 >> { 7 >> out; next $ + 1.0 }) + (3.0 >> { 8 >> out; next $ })', '7', '8', '5.5');
 	});
 
+	s.test('Int64 arithmetic and bitwise operands consume inline pipe values once in order', (a: TestApi) => {
+		for (const [op, result] of [
+			['+', '13'], ['-', '7'], ['*', '30'], ['&', '2'],
+			['^', '9'], ['|', '11'], ['<:', '80'], [':>', '1'],
+		] as const) {
+			checkBorrowedCall(a, `main {
+				(Int64(10) ${op} Int64(3)) >> out;
+				((Int64(10) >> { $ }) ${op} Int64(3)) >> out;
+				(Int64(10) ${op} (Int64(3) >> { $ })) >> out;
+				((Int64(10) >> { 7 >> out; next $ }) ${op} (Int64(3) >> { 8 >> out; next $ })) >> out;
+				9 >> out
+			}`, [result, result, result, '7', '8', result, '9']);
+		}
+	});
+
 	s.test('Int32 bitwise operators consume inline pipe values once in operand order', (a: TestApi) => {
 		const check = (expr: string, ...expected: string[]) =>
 			checkBorrowedCall(a, `main { (${expr}) >> out; 9 >> out }`, [...expected, '9']);
