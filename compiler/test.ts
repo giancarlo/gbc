@@ -7658,6 +7658,31 @@ main {
 		},
 	);
 
+	s.test('inline pipe slots bind reordered record types by label', (a: TestApi) => {
+		const program = Program();
+		const source = (params: string) =>
+			`main { [b = 41, a = 'ok'] >> (${params}) { a >> out; b >> out } }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const bad = program.compile(source('a: Int32, b: String'), { target });
+			a.equalValues(bad.errors.map(e => e.message).sort(), [
+				`stage parameter of type "Int32" is not assignable from "'ok'"`,
+				'stage parameter of type "String" is not assignable from "Int32"',
+			]);
+			a.equal(bad.bytes, undefined);
+			a.equal(bad.ir, undefined);
+
+			for (const params of ['a, b', 'a: String, b: Int32']) {
+				const result = program.compile(source(params), { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+					a.equalValues(output, ['ok', '41']);
+				} else a.assert(result.ir);
+			}
+		}
+	});
 	s.test('fuses rest emission types through Wasm pipelines', (a: TestApi) => {
 		const out = runEmissionProgram(
 			a,

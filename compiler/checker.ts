@@ -3634,7 +3634,13 @@ export function checker({
 							type: inputType,
 						},
 					};
-		const keys = Object.keys(members);
+		let keys = Object.keys(members);
+		if (
+			stage.kind === 'fn' &&
+			keys.length === params.length &&
+			params.every(p => p.name && Object.hasOwn(members, p.name))
+		)
+			keys = params.map(p => p.name ?? '');
 		if (keys.length === 0) return; // unknown arity — leave slots uninferred
 		const headCount = params.length - 1;
 		if (keys.length < headCount) {
