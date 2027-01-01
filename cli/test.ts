@@ -2169,45 +2169,12 @@ require('node:module').syncBuiltinESMExports();
 		}
 	});
 
-	s.test('resource union slots distinguish an unset tag from an initialized false payload', async (a: TestApi) => {
-		const cwd = mkdtempSync(join(process.cwd(), '.gbc-union-'));
-		const options = { cwd, encoding: 'utf8', timeout: 5000 } as const;
-		try {
-			for (const [type, value, field] of [['Maybe', 'false', ''], ['Holder', 'Holder([key = 1,item = false])', '.item']]) {
-				for (const initialized of [false, true]) {
-					writeFileSync(join(cwd, 'slots.gb'), `type Row = [handle: NativeHandle, key: Int32];
-						type Maybe = Row | Bool;
-						type Holder = [key: Int32,item: Maybe];
-						main {
-							b = Buffer<${type}>(1);
-							${initialized ? 'set(b,0,' + value + ');' : ''}
-							get(b,0)${field} >> Row { $.key >> out } | Bool { $ >> out }
-						}`);
-					const check = (file: string) => {
-						const result = spawnSync(process.execPath, [executable, 'run', file], options);
-						if (initialized) a.equal(result.stdout, 'false');
-						else a.ok(result.stderr.includes('unreachable'), result.stderr);
-					};
-					check('slots.gb');
-					if (hasLinker) {
-						await execute(process.execPath, [executable, 'build', '--llvm-wasm', 'slots.gb'], options);
-						check('slots.wasm');
-					}
-					await execute(process.execPath, [executable, 'build', '--native', 'slots.gb'], options);
-					const result = spawnSync(join(cwd, 'slots'), [], options);
-					if (initialized) a.equal(result.stdout, 'false');
-					else a.ok(result.signal === 'SIGTRAP' || result.signal === 'SIGILL');
-				}
-			}
-		} finally {
-			rmSync(cwd, { recursive: true, force: true });
-		}
-	});
+	resourceSlotTests(s, hasLinker);
 
 	s.test('stored locks survive moves and release on replacement, close, error and break', async (a: TestApi) => {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-owned-'));
 		const options = { cwd: directory, encoding: 'utf8', timeout: 5000 } as const;
-		const disabled = 'disabled33|x3|x3|x3|badbad|badbadbadbad';
+		const disabled = 'disabled33|x3|x3|x3|xbadbad|badbadbadbad';
 		try {
 			writeFileSync(join(directory, 'owned.gb'), `
 			type Row = [handle: NativeHandle, key: Int32, mask: Int32];
@@ -2315,6 +2282,15 @@ require('node:module').syncBuiltinESMExports();
 				};
 				probe('held') >> out;
 				'|' >> out;
+				@fs.tryLock('held') >> (h: own NativeHandle) {
+					rows = Buffer<Row>(1);
+					set(rows,0,[handle=h,key=4,mask=5]);
+					probe('held') >> out;
+					unset(rows,0);
+					probe('held') >> out;
+					unset(rows,0);
+					done
+				} | Error { 'x' >> out };
 				selectLock(true);
 				selectLock(false);
 				'|' >> out;
@@ -2330,7 +2306,7 @@ require('node:module').syncBuiltinESMExports();
 			for (const flags of [[], ['--debug']]) {
 				await execute(process.execPath, [executable, 'build', '--native', ...flags, 'owned.gb'], options);
 				a.equal(execFileSync(join(directory, 'owned'), [], options),
-					process.platform === 'linux' ? '24120closed2011|261|251|231|120210|1027' : disabled);
+					process.platform === 'linux' ? '24120closed2011|261|251|231|21120210|1027' : disabled);
 			}
 		} finally {
 			rmSync(directory, { recursive: true, force: true });
@@ -2419,6 +2395,76 @@ require('node:module').syncBuiltinESMExports();
 		}
 	});
 });
+
+function resourceSlotTests(s: TestApi, hasLinker: boolean) {
+	function slotCase(title: string, source: string, expected?: string) {
+		s.test(title, async (a: TestApi) => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-union-'));
+			const options = { cwd, encoding: 'utf8', timeout: 5000 } as const;
+			try {
+				writeFileSync(join(cwd, 'slots.gb'), source);
+				const check = (file: string) => {
+					const result = spawnSync(process.execPath, [executable, 'run', file], options);
+					if (expected !== undefined) a.equal(result.stdout, expected);
+					else a.ok(result.stderr.includes('unreachable'), result.stderr);
+				};
+				check('slots.gb');
+				if (hasLinker) {
+					await execute(process.execPath, [executable, 'build', '--llvm-wasm', 'slots.gb'], options);
+					check('slots.wasm');
+				}
+				await execute(process.execPath, [executable, 'build', '--native', 'slots.gb'], options);
+				const result = spawnSync(join(cwd, 'slots'), [], options);
+				if (expected !== undefined) a.equal(result.stdout, expected);
+				else a.ok(result.signal === 'SIGTRAP' || result.signal === 'SIGILL');
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
+	}
+
+	slotCase('unset preserves adjacent owners and allows nested and union refill', `
+		type Row = [items: Buffer<NativeHandle>,key: Int32];
+		type Maybe = Row | Bool;
+		extend unset (s: String,i: Int32): Void { i >> out };
+		clear = <T>(b: var Buffer<T>, i: Int32): Void { i == 0 ? unset(b,i) : clear(b,i - 1) };
+		main {
+			b = Array<Row>(3);
+			i = length(b);
+			b -> set(i,[items=Buffer<NativeHandle>(2),key=0]) -> unset(i) >> length >> out;
+			set(b,0,[items=Buffer<NativeHandle>(4),key=1]);
+			set(b,1,[items=Buffer<NativeHandle>(5),key=2]);
+			clear(b,1);
+			unset(b,0);
+			length(b) >> out; capacity(b) >> out; capacity(get(b,1).items) >> out;
+			set(b,0,[items=Buffer<NativeHandle>(6),key=3]);
+			capacity(get(b,0).items) >> out;
+			m = Buffer<Maybe>(1);
+			set(m,0,false);
+			m -> unset(0) >> length >> out;
+			set(m,0,false);
+			get(m,0) >> Row { $.key >> out } | Bool { $ >> out };
+			unset('x',7)
+		}`, '123561false7');
+
+	for (const [ctor, index] of [['Buffer', -1], ['Buffer', 1], ['Array', 0]] as const)
+		slotCase(`unset traps at dynamic index ${index} in ${ctor}(1)`, `
+			clear = (b: var Buffer<NativeHandle>,i: Int32) { unset(b,i) };
+			main { b = ${ctor}<NativeHandle>(1); clear(b,${index}) }`);
+
+	for (const [type, value, field] of [['Maybe', 'false', ''], ['Holder', 'Holder([key = 1,item = false])', '.item']])
+		for (const state of ['fresh', 'set', 'cleared'])
+			slotCase(`resource union ${type}: get on a ${state} slot`, `
+				type Row = [handle: NativeHandle, key: Int32];
+				type Maybe = Row | Bool;
+				type Holder = [key: Int32,item: Maybe];
+				main {
+					b = Buffer<${type}>(1);
+					${state === 'fresh' ? '' : 'set(b,0,' + value + ');'}
+					${state === 'cleared' ? 'unset(b,0);' : ''}
+					get(b,0)${field} >> Row { $.key >> out } | Bool { $ >> out }
+				}`, state === 'set' ? 'false' : undefined);
+}
 
 function nativeExecutionTests(s: TestApi) {
 	s.test('guards loop exits by buffer length on native and Node Wasm', async (a: TestApi) => {

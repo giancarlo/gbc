@@ -22,6 +22,10 @@ main {
 	expect(wait(b,2) == 0);
 	expect(get(b,0).ready == 0);
 	put(b,2,'ready',PollRead | PollWrite);
+	put(b,1,'temporary',PollRead);
+	expect(wait(b,0) == 2);
+	unset(b,1);
+	unset(b,1);
 	expect(wait(b,0) == 1);
 	expect(wait(b,83) == 1);
 	expect(get(b,2).ready == (PollRead | PollHangup));
@@ -69,6 +73,9 @@ main {
 	put(b,0,'replacement',PollRead);
 	expect(wait(c,99) == -2);
 	expect(get(c,0).ready == 0);
+	unset(c,0);
+	expect(wait(c,0) == 0);
+	expect(wait(b,0) > 0);
 	put(c,0,'live',PollRead);
 	expect(wait(c,0) == 1);
 	expect(close(get(c,0).handle) >> Int32 { true } | Error { false });

@@ -1171,6 +1171,15 @@ ${members.join('\n')}
 			return expr(input);
 		}
 
+		function checkBufferIndex(first: Value, index: string, len: string, op: string | undefined): void {
+			if (op !== 'set') trapIf(register(`icmp uge i32 ${index}, ${len}`));
+			else {
+				const past = register(`icmp ugt i32 ${index}, ${len}`);
+				const full = register(`icmp uge i32 ${index}, ${length(first, true)}`);
+				trapIf(register(`or i1 ${past}, ${full}`));
+			}
+		}
+
 		function bufferOperation(node: Node, bound: CheckedCall<Node>, args: readonly Value[], assigned?: Node): Value | undefined {
 			const [first, second, third] = args;
 			if (!first) return unsupported(node);
@@ -1200,19 +1209,16 @@ ${members.join('\n')}
 				return second;
 			}
 			const index = scalarArgument(second, 'i32', node);
-			if (op === 'get') trapIf(register(`icmp uge i32 ${index}, ${len}`));
-			else {
-				const past = register(`icmp ugt i32 ${index}, ${len}`);
-				const full = register(`icmp uge i32 ${index}, ${length(first, true)}`);
-				trapIf(register(`or i1 ${past}, ${full}`));
-			}
+			checkBufferIndex(first, index, len, op);
 			const slot = register(`getelementptr ${ir}, ptr ${payload(pointer)}, i32 ${index}`);
 			if (op === 'get') return readElement(elem, slot);
 			const input = assigned ? storedElement(assigned, elem) : third;
-			if (!input || op !== 'set') return unsupported(node);
 			const previous = hasHeap(elem) ? heapPointer(loadMember(elem, slot)) : undefined;
-			storeMember(input, elem, slot, node);
+			if (op === 'unset') instruction(`store ${ir} zeroinitializer, ptr ${slot}${memberAlignment(elem)}`);
+			else if (op === 'set' && input) storeMember(input, elem, slot, node);
+			else return unsupported(node);
 			if (previous !== undefined) instruction(`call void @gb.release(ptr ${previous})`);
+			if (op === 'unset') return;
 			const append = register(`icmp eq i32 ${index}, ${len}`);
 			const next = register(`add i32 ${len}, ${register(`zext i1 ${append} to i32`)}`);
 			instruction(`store i32 ${next}, ptr ${header(pointer)}`);
@@ -1872,7 +1878,7 @@ ${members.join('\n')}
 					return args[0] ? vectorSum(args[0], node) : unsupported(node);
 				case 'simd.store':
 					return vectorStore(args, node, delayed);
-				case 'length': case 'capacity': case 'get': case 'set': case 'transfer':
+				case 'length': case 'capacity': case 'get': case 'set': case 'unset': case 'transfer':
 					return bufferOperation(node, bound, args, delayed);
 				default:
 					return intrinsic(node, args, bound.intrinsic) ?? unsupported(node);

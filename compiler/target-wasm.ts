@@ -3420,7 +3420,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				return compileIntMinMax(args, fn, BaseTypes.Uint64, 'max');
 		}
 		if (name === 'length') return compileLength(args, fn);
-		if (name === 'get') return compileBufferGet(args, fn);
+		if (name === 'get' || name === 'unset') return compileBufferSlot(name, args, fn);
 		if (name === 'set') return compileBufferSet(args, fn);
 		if (name === 'capacity') return compileBufferCap(args, fn);
 		if (name === 'transfer') return compileBufferTransfer(args, fn);
@@ -4405,12 +4405,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	// `get(b, i): T` — bounds-checked (`i < len`) typed read. Scalar/String
-	// elements load by value; record elements yield an interior pointer.
-	function compileBufferGet(args: Node | undefined, fn: FuncBuilder): Type {
+	function compileBufferSlot(op: 'get' | 'unset', args: Node | undefined, fn: FuncBuilder): Type {
 		const [bNode, iNode] = bufArgList(args);
 		if (!bNode || !iNode)
-			throw new Error('get(buffer, i) requires two arguments');
+			throw new Error(`${op}(buffer, i) requires two arguments`);
 		const elem = bufElemOf(bNode, fn);
 		const stride = fieldBytes(elem);
 		const byValue = !(
@@ -4437,6 +4435,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_LOCAL_TEE);
 			uleb128(base, fn.body);
 			emitFieldLoad(BaseTypes.Int32, offset, fn);
+			if (op === 'unset') {
+				fn.body.push(OP_IF, 0x40);
+				freeMemberAt(() => emitLoadLocal(base, fn), undefined, elem, 0, fn);
+				emitLoadLocal(base, fn);
+				fn.body.push(OP_I32_CONST, 0, OP_I32_CONST);
+				sleb128(stride, fn.body);
+				fn.body.push(0xfc, 0x0b, 0x00, OP_END);
+				return BaseTypes.Void;
+			}
 			fn.body.push(OP_I32_EQZ);
 			emitTrapIf(fn);
 			emitLoadLocal(base, fn);

@@ -28,7 +28,8 @@ import type {
 	Type,
 } from './symbol-table.js';
 
-import { isCopyType, argumentNodes, dataItems, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
+import { decodeEscapes } from './literals.js';
+import { collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 function requiresOwner(type: Type) {
@@ -93,6 +94,9 @@ export function checker({
 		setNodeType,
 		isInvalidType,
 		hasUnresolvedType,
+		pipeInput,
+		fieldKey,
+		initializer,
 		literalFits,
 		branchesFit,
 		typeToStr,
@@ -130,6 +134,17 @@ export function checker({
 	const borrowedInputs = new WeakSet<Node>();
 	const embeddedMembers = new Map<Symbol, Symbol[]>();
 	const ownershipBlocks = new Set<NodeMap['fn' | 'main' | 'test']>();
+
+	function markStatement(statement: Node, until: number) {
+		let input = statement.kind === 'def' ? statement.value : statement;
+		while (input.kind === '>>' || input.kind === 'next') {
+			if (input.kind === '>>') unconditional.set(input, until);
+			const source: Node | undefined = input.children?.[0];
+			if (!source) break;
+			input = source;
+		}
+		if (input.kind === 'call' || input.kind === '->') unconditional.set(input, until);
+	}
 
 	function checkEach(node: Node[]) {
 		node.forEach(check);
@@ -311,6 +326,212 @@ export function checker({
 		return value?.kind !== '?' || !hasHandle(target) || branchesFit(value, target);
 	}
 
+	function isUnset(fn: SymbolMap['function']) {
+		return !!(fn.flags & Flags.Intrinsic) && fn.name === 'unset';
+	}
+
+	function slotMeasure(index: Node) {
+		const expr = semantic.explicitThread(index);
+		if (expr.kind === 'call') {
+			const fn = effectiveCallFunction(expr);
+			if (fn && (fn.flags & Flags.Intrinsic))
+				return { op: fn.name, buffer: argumentNodes(expr.children[1])[0] };
+		}
+		if (expr.kind === '>>' && expr.children.length === 2) {
+			const [buffer, stage] = expr.children;
+			const fn = stage && pipeStageFn(stage);
+			if (fn && (fn.flags & Flags.Intrinsic)) return { op: fn.name, buffer };
+		}
+	}
+
+	function bufferPath(node: Node): { root: Node | Symbol; path: string; start: number } {
+		const fields: string[] = [];
+		let receiver = collapsedValue(node);
+		while (receiver.kind === '.') {
+			const [owner, field] = receiver.children;
+			fields.unshift(fieldKey(owner, field));
+			receiver = collapsedValue(owner);
+		}
+		const input = pipeInput(receiver);
+		if (input) {
+			const origin = bufferPath(semantic.explicitThread(input));
+			return { root: origin.root, path: [origin.path, ...fields].filter(Boolean).join('.'), start: receiver.start };
+		}
+		const binding = receiver.kind === 'ident' ? bindingRoot(receiver.symbol) : undefined;
+		return { root: binding ?? receiver, path: fields.join('.'), start: receiver.start };
+	}
+
+	function samePath(left: Node, right: Node) {
+		const a = bufferPath(initializer(left) ?? left), b = bufferPath(initializer(right) ?? right);
+		return a.root === b.root && a.path === b.path;
+	}
+
+	function constantLength(value: Node, source: Node | undefined) {
+		if (source?.kind === 'string') {
+			const raw = source.value ?? text(source);
+			return new TextEncoder().encode(decodeEscapes(raw.slice(1, -1), source)).length;
+		}
+		const type = resolver(value);
+		if (!isTypeParam(type) && !hasUnresolvedType(type)) return staticLength(type);
+	}
+
+	const maxInt32 = 2147483647;
+
+	function measureBounds(node: Node, seen: Set<Node>): Bounds | undefined {
+		const measure = slotMeasure(node);
+		if (!measure?.buffer || (measure.op !== 'length' && measure.op !== 'capacity')) return;
+		const buffer = semantic.explicitThread(itemValue(measure.buffer));
+		const ctor = initializer(buffer);
+		if (measure.op === 'length') {
+			const size = constantLength(buffer, ctor);
+			if (size !== undefined) return { minimum: size, limit: size };
+		}
+		const dynamic = { minimum: 0, limit: maxInt32 };
+		if (ctor?.kind !== 'call' || ctor.children[0].kind !== 'typeident') return dynamic;
+		const target = resolveType(ctor.children[0]);
+		if (target?.kind !== 'type' || target.family !== 'buffer') return dynamic;
+		const size = indexBounds(ctor.children[1], new Set(seen)) ?? dynamic;
+		const bounds = measure.op === 'capacity' || !target.components?.length ? size : arrayBounds(buffer, node.end);
+		return { minimum: Math.max(0, bounds.minimum), limit: Math.min(bounds.limit, size.limit, dynamic.limit) };
+	}
+
+	function unaryBounds(node: NodeMap['negate'] | NodeMap['~'], seen: Set<Node>): Bounds | undefined {
+		const type = resolver(node);
+		if (type.kind !== 'type' || type.family !== 'int' || type.size !== 4) return;
+		const bounds = indexBounds(node.children[0], seen);
+		if (!bounds || bounds.minimum < ~maxInt32 || bounds.limit > maxInt32) return;
+		const base = node.kind === '~' ? -1 : 0;
+		if (base - bounds.minimum > maxInt32) return;
+		return { minimum: base - bounds.limit, limit: base - bounds.minimum };
+	}
+
+	function arithmeticBounds(node: Node, seen: Set<Node>): Bounds | undefined {
+		if (node.kind !== '+' && node.kind !== '-' && node.kind !== '*' && node.kind !== '/') return;
+		const type = resolver(node);
+		if (type.kind !== 'type' || type.family !== 'int' || type.size !== 4) return;
+		const left = indexBounds(node.children[0], new Set(seen));
+		const right = indexBounds(node.children[1], new Set(seen));
+		if (!left || !right || (node.kind === '/' && right.minimum <= 0 && right.limit >= 0)) return;
+		const values: number[] = [];
+		for (const a of [left.minimum, left.limit])
+			for (const b of [right.minimum, right.limit]) {
+				if (!Number.isFinite(a) || !Number.isFinite(b)) return;
+				const result = semantic.fold(node.kind, BigInt(a), BigInt(b), 31n);
+				if (result === undefined || BigInt.asIntN(32, result) !== result) return;
+				values.push(Number(result));
+			}
+		return { minimum: Math.min(...values), limit: Math.max(...values) };
+	}
+
+	function indexBounds(index: Node | undefined, seen = new Set<Node>()): Bounds | undefined {
+		if (!index || seen.has(index)) return;
+		seen.add(index);
+		const source = initializer(index) ?? index;
+		const measured = measureBounds(source, seen);
+		if (measured) return measured;
+		const constant = semantic.knownInt(index, node => {
+			const bounds = measureBounds(node, seen);
+			if (bounds && bounds.limit === bounds.minimum && Number.isFinite(bounds.limit)) return bounds.limit;
+		});
+		if (constant !== undefined) return { minimum: constant, limit: constant };
+		if (source.kind === 'negate' || source.kind === '~') return unaryBounds(source, seen);
+		return arithmeticBounds(source, seen);
+	}
+
+	function isSlotLimit(buffer: Node, index: Node, at: number) {
+		const source = initializer(index) ?? index;
+		const measure = slotMeasure(source);
+		if (!measure?.buffer) return false;
+		const measured = semantic.explicitThread(itemValue(measure.buffer));
+		if (!samePath(buffer, measured)) return false;
+		if (measure.op === 'capacity') return true;
+		return measure.op === 'length' && (source === index || arrayBounds(buffer, at, source.end).limit <= arrayBounds(measured, source.end).minimum);
+	}
+
+	function checkUnset(type: Type | undefined, buffer: Node | undefined, index: Node | undefined, node: Node) {
+		if (type?.kind !== 'type' || type.family !== 'buffer' || semantic.someType(type.elem, isTypeParam)) return;
+		if (!hasHandle(type.elem)) {
+			error(`unset requires a buffer element containing NativeHandle, got ${typeToStr(type.elem)}`, buffer ?? node);
+			return;
+		}
+		if (!index) return;
+		pendingBounds.push(() => {
+			const bounds = indexBounds(index);
+			if (bounds && bounds.limit < 0) return error('unset index must be non-negative', index);
+			if (bounds && bounds.minimum >= maxInt32) return error('unset index must be less than buffer length', index);
+			if (buffer) checkUnsetLength(buffer, index, bounds?.minimum, node.end);
+		});
+	}
+
+	type Bounds = { limit: number; minimum: number };
+	type Growth = { single: boolean; path: string; start: number; until: number; index?: Node; bounds?: Bounds };
+	const pendingBounds: (() => void)[] = [];
+	const unconditional = new WeakMap<Node, number>();
+	const slotGrowth = new Map<Symbol | Node, Growth[]>();
+
+	function recordGrowth(fn: SymbolMap['function'], buffer: Node | undefined, position: number, index?: Node, call?: Node) {
+		if (!buffer || fn.parameters?.[position]?.ownership !== 'var' || isUnset(fn)) return;
+		const { root, path, start } = bufferPath(semantic.explicitThread(buffer));
+		const writes = slotGrowth.get(root) ?? [];
+		const set = fn.flags & Flags.Intrinsic && fn.name === 'set';
+		writes.push({ single: !!set && !repeated.has(buffer) && !(call && repeated.has(call)), path, start: call?.end ?? start, until: call && unconditional.get(call) || 0, index: set ? index : undefined });
+		slotGrowth.set(root, writes);
+	}
+
+	function growthBounds(write: Growth): Bounds {
+		if (write.bounds) return write.bounds;
+		write.bounds = { limit: Infinity, minimum: write.index ? 1 : 0 };
+		const index = indexBounds(write.index);
+		if (index) write.bounds = { limit: index.limit + 1, minimum: Math.max(1, index.minimum + 1) };
+		return write.bounds;
+	}
+
+	function arrayBounds(buffer: Node, at: number, since = 0) {
+		let minimum = 0;
+		const writes = new Map<number, Growth>();
+		initializer(buffer, (owner, suffix) => {
+			const { root, path, start: origin } = bufferPath(owner);
+			const start = owner === buffer ? at : origin;
+			const definition = 'definition' in root ? root.definition : undefined;
+			const scope = definition && repeated.get(owner)?.find(pipe => definition.start < pipe.start);
+			const end = scope?.end ?? start;
+			const full = path ? path + suffix : suffix.slice(1);
+			for (const write of slotGrowth.get(root) ?? []) {
+				if (write.start < since || write.start > end) continue;
+				if (!write.path || write.path === full || full.startsWith(write.path + '.')) {
+					const bounds = growthBounds(write);
+					writes.set(write.start, write);
+					if (write.start <= start && start <= write.until) minimum = Math.max(minimum, bounds.minimum);
+				}
+			}
+		});
+		let limit = 0;
+		for (const write of [...writes.values()].sort((a, b) => a.start - b.start)) {
+			const upper = growthBounds(write).limit;
+			limit = Math.max(limit, write.single && !since ? Math.min(upper, limit + 1) : upper);
+		}
+		return { limit, minimum };
+	}
+
+	function checkUnsetLength(buffer: Node, index: Node, i: number | undefined, at: number) {
+		if (isSlotLimit(buffer, index, at)) return error('unset index must be less than buffer length', index);
+		const ctor = initializer(buffer);
+		if (ctor?.kind !== 'call' || ctor.children[0].kind !== 'typeident') return;
+		const target = resolveType(ctor.children[0]);
+		if (target?.kind !== 'type' || target.family !== 'buffer') return;
+		const size = ctor.children[1];
+		if (size && samePath(size, index)) return error('unset index must be less than buffer length', index);
+		if (target.components?.length) {
+			const limit = arrayBounds(buffer, at).limit;
+			if (!limit) return error('cannot unset an empty buffer; initialize an element with set first', index);
+			if (i !== undefined && i >= limit) return error(`unset index must be less than buffer length (at most ${limit})`, index);
+		} else if (isSlotLimit(buffer, initializer(index) ?? index, at))
+			return error('unset index must be less than buffer length', index);
+		const capacity = indexBounds(size)?.limit;
+		if (capacity === 0 || capacity !== undefined && i !== undefined && i >= capacity)
+			error(`unset index must be less than buffer capacity ${capacity}`, index);
+	}
+
 	function checkCallArgs(
 		chosen: SymbolMap['function'],
 		argTypes: Type[],
@@ -321,6 +542,9 @@ export function checker({
 	) {
 		const params = chosen.parameters;
 		if (!params?.length) return;
+		argTypes.forEach((_, i) => recordGrowth(chosen, argNodes[i], i, argNodes[1], node));
+		if (isUnset(chosen))
+			checkUnset(argTypes[0], argNodes[0], argNodes[1], node);
 		const bindings = callTypeBindings(chosen, argTypes);
 		checkTypeArgConstraints(chosen, bindings, node);
 
@@ -656,6 +880,10 @@ export function checker({
 		return genericFunction(fn) || (fn?.kind === 'function' && fn.overloads?.some(genericFunction));
 	}
 
+	function requiresSpecialization(fn: SymbolMap['function']) {
+		return genericFunction(fn) || isUnset(fn);
+	}
+
 	function skipOrdinaryCall(fn: SymbolMap['function'], intrinsic: boolean, resolve: typeof resolver) {
 		return resolve === resolver || (intrinsic && !fn.parameters?.some(parameter => parameter.ownership === 'var'));
 	}
@@ -673,7 +901,7 @@ export function checker({
 		const chosen = selectCallFunction(fn, actual, resolveArg);
 		if (!chosen) return;
 		if (resolveThreadArg && rejectZeroArityArguments(chosen, actual)) return 'rejected' as const;
-		const ordinaryCall = !resolveThreadArg && !genericFunction(chosen);
+		const ordinaryCall = !resolveThreadArg && !requiresSpecialization(chosen);
 		const intrinsic = ordinaryCall && !fn.overloads && chosen.definition?.kind !== 'fn';
 		if (ordinaryCall && skipOrdinaryCall(chosen, intrinsic, resolve)) return;
 		let argTypes: Type[];
@@ -881,8 +1109,9 @@ export function checker({
 			if (!stage || stage.kind !== 'call') continue;
 			const spreadCarrier = i === 1;
 			const call = checkedThreadCall(stage, carrier, spreadCarrier, resolve, deferredOwnership);
-			const threadArgCount =
-				spreadCarrier && carrier.kind === ',' ? carrier.children.length : 1;
+			const until = unconditional.get(node);
+			if (until) unconditional.set(call, until);
+			const threadArgCount = spreadCarrier ? input.modes.length : 1;
 			const resolved = resolve
 				? specializeCall(call, resolve, arg => arg === carrier && carrierType ? carrierType : resolve(arg), threadArgCount)
 				: checkCall(call, threadArgCount);
@@ -1603,15 +1832,6 @@ export function checker({
 				if (k) flagMovedUses(k, moved, borrowed);
 		}
 	}
-	function collapsedValue(node: Node): Node {
-		while (node.kind === 'data' && !node.nominal) {
-			const [first, second] = dataItems(node);
-			if (!first || second || first.kind === 'propdef') break;
-			node = first;
-		}
-		return node;
-	}
-
 	function walkEmbeds(
 		value: Node,
 		owned: ReadonlySet<Symbol>,
@@ -2028,13 +2248,6 @@ export function checker({
 				if (!first) return;
 				if (outputs.every(output => output.fresh)) return first;
 				return { type: first.type, roots: [...new Set(outputs.flatMap(output => output.roots))] };
-			}
-
-			function multiple(source: Node) {
-				if (source.kind === 'loop') return true;
-				const emission = source.kind === 'call' ? callEmissionType(source)
-					: source.kind === 'fn' ? inferFnEmission(source) : pipeStageFn(source)?.emissionType;
-				return !!emission && classifyEmission(emission).cardinality === 'many';
 			}
 
 			function pipeline(node: NodeMap['>>' | '->'], state: State) {
@@ -2660,20 +2873,35 @@ export function checker({
 		if (stmts)
 			for (const s of stmts) {
 				checkStageConditions(s);
-				rejectAssignments(s);
+				checkStageEffects(s);
 			}
 		checkStageReturnType(c);
 		checkStageTail(c);
 	}
 
-	function rejectAssignments(node: Node): void {
+	function checkStageEffects(node: Node, threadStage = false): void {
 		if (node.kind === '=')
 			error(`Cannot reassign binding "${text(node.children[0])}"`, node.children[0]);
 		for (const child of childNodes(node)) {
-				if (child) rejectAssignments(child);
+			if (child) checkStageEffects(child, isThreadStage(node, child));
 		}
 		if (node.kind === 'fn' && node.statements)
-			for (const statement of node.statements) rejectAssignments(statement);
+			for (const statement of node.statements) checkStageEffects(statement);
+		if (node.kind === '->') checkThread(node);
+		if (node.kind === '>>') {
+			const [source, stage] = node.children;
+			if (source && stage) recordPipeGrowth(stage, pipeSourceType(source, resolver(source)), source);
+		}
+		if (node.kind !== 'call' || threadStage) return;
+		const fn = effectiveCallFunction(node);
+		if (!fn?.parameters?.some(param => param.ownership === 'var')) return;
+		const args = node.children[1];
+		const bound = bindCallArguments(fn.parameters, argumentNodes(args));
+		if (isUnset(fn)) {
+			for (const diagnostic of bound.errors) error(diagnostic.message, diagnostic.position ?? node);
+			if (!bound.errors.length) checkCallArgs(fn, callArgumentTypes(fn, args), node, bound.arguments);
+		} else if (!bound.errors.length)
+			bound.arguments.forEach((arg, i) => recordGrowth(fn, arg, i, bound.arguments[1], node));
 	}
 
 	function stageAcceptType(stage: Node): Type | undefined {
@@ -2894,8 +3122,16 @@ export function checker({
 			checkCallArgs(fn, types, stage, bound?.arguments ?? [], false, overloads ? bound?.defaulted : undefined);
 	}
 
+	function recordPipeGrowth(stage: Node, emit: Type, source: Node) {
+		if (emit.kind !== 'type' || (emit.family !== 'buffer' && emit.family !== 'data')) return;
+		const target = pipeStageFn(stage);
+		const arm = target?.overloads ? semantic.selectPipeOverload(target.overloads, emit) : target;
+		if (arm) recordGrowth(arm, source, 0);
+	}
+
 	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node, resolve = resolver) {
 		if (emit?.kind !== 'type' || emit.family === 'unknown' || emit.family === 'void') return;
+		if (source) recordPipeGrowth(stage, emit, source);
 		const fn = stage.kind === 'ident' ? pipeStageFn(stage) : undefined;
 		const members = emit.family === 'union' ? emit.members : [emit];
 		if (fn) {
@@ -3464,7 +3700,7 @@ export function checker({
 			const dollarT = single
 				? (paramDeclaredType(stage, 0) ?? p0.type ?? inputType)
 				: inputType;
-			for (const s of stage.statements) annotateDollar(s, dollarT);
+			semantic.annotateStage(stage.statements, dollarT, input, params);
 		}
 		if (!params?.length) return;
 		if (inputType.kind !== 'type' || inputType.family === 'unknown')
@@ -3477,11 +3713,21 @@ export function checker({
 		inferMultiParamStage(stage, params, inputType);
 	}
 
+	function stageInput(children: Node[], position: number): Node | undefined {
+		const stage = children[position - 1];
+		const buffer = children[position - 2];
+		if (!buffer || !stage) return stage;
+		const fn = pipeStageFn(stage);
+		if (fn && (fn.flags & Flags.Intrinsic) && (fn.name === 'length' || fn.name === 'capacity'))
+			return { ...stage, kind: '>>', start: buffer.start, children: [buffer, stage] };
+		return stage;
+	}
+
 	function inferPipeStageParams(children: Node[]) {
 		if (stagedLoop(children)) return;
 		for (let i = 1; i < children.length; i++) {
 			const stage = children[i];
-			const input = children[i - 1];
+			const input = stageInput(children, i);
 			if (!stage || !input) continue;
 			if (stage.kind === '|') {
 				// Each dispatch arm infers `$` from its own declared type.
@@ -3516,7 +3762,59 @@ export function checker({
 		}
 	}
 
-	function walkPipes(node: Node) {
+	function multiple(source: Node) {
+		if (source.kind === 'loop') return true;
+		const emission = source.kind === 'call' ? callEmissionType(source)
+			: source.kind === 'fn' ? inferFnEmission(source) : pipeStageFn(source)?.emissionType;
+		return !!emission && classifyEmission(emission).cardinality === 'many';
+	}
+
+	function exitsStage(node: Node): boolean {
+		if (node.kind === 'fn') return false;
+		if (node.kind === 'break' || node.kind === 'done') return true;
+		return childNodes(node).some(child => child && exitsStage(child));
+	}
+
+	function walkStatements(block: NodeMap['fn' | 'main' | 'test'], repeating?: readonly Node[]) {
+		let until = unconditional.get(block) ?? block.end;
+		for (const statement of block.statements ?? []) {
+			markStatement(statement, until);
+			walkPipes(statement, repeating);
+			if (until !== block.end && exitsStage(statement)) until = block.end;
+		}
+	}
+
+	const repeated = new WeakMap<Node, readonly Node[]>();
+
+	function stageFlow(child: Node, first: boolean) {
+		const emission = first ? semantic.valueEmissionType(child, true) : semantic.stageEmissionType(child, true);
+		const shape = emission && classifyEmission(emission);
+		return {
+			guaranteed: emission?.elements.length && !shape?.mayEmitVoid,
+			many: child.kind === 'loop' || child.kind === ',' || (shape ? shape.cardinality === 'many' : multiple(child)),
+		};
+	}
+
+	function walkPipeChildren(node: Node, repeating?: readonly Node[]) {
+		if (!('children' in node)) return;
+		const children = node.children;
+		if (!children) return;
+		let until = unconditional.get(node);
+		for (let i = 0; i < children.length; i++) {
+			const child = children[i];
+			if (!child) continue;
+			if (node.kind === '>>' && i && until && child.kind === 'fn') unconditional.set(child, until);
+			walkPipes(child, repeating);
+			if (node.kind !== '>>' || i + 1 === children.length) continue;
+			const flow = stageFlow(child, i === 0);
+			if (!flow.guaranteed) until = undefined;
+			if (flow.many && repeating?.at(-1) !== node)
+				repeating = [...(repeating ?? []), node];
+		}
+	}
+
+	function walkPipes(node: Node, repeating?: readonly Node[]) {
+		if (repeating) repeated.set(node, repeating);
 		if (node.kind === '>>') {
 			inferPipeStageParams(node.children);
 			checkPipeStageOwnership(node.children);
@@ -3536,17 +3834,8 @@ export function checker({
 			case 'typeident':
 				return;
 			default: {
-				const children = node.children;
-				if (children)
-					for (let i = 0; i < children.length; i++) {
-						const c = children[i];
-						if (c && c.kind !== 'ident') walkPipes(c);
-					}
-				const statements =
-					node.kind === 'fn' || node.kind === 'main'
-						? node.statements
-						: undefined;
-				if (statements) for (const s of statements) walkPipes(s);
+				walkPipeChildren(node, repeating);
+				if (node.kind === 'fn' || node.kind === 'main' || node.kind === 'test') walkStatements(node, repeating);
 			}
 		}
 		if (node.kind === 'fn') resolveFnType(node);
@@ -3622,6 +3911,7 @@ export function checker({
 			if (!linkedBorrows) errors.push(...interpolationErrors(root, borrows));
 			for (const block of ownershipBlocks) checkMoves(block);
 			if (handles) checkHandleOwnership();
+			for (const validate of pendingBounds) validate();
 		},
 		resolver,
 		semantic,

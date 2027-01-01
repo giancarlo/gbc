@@ -526,6 +526,7 @@ export function ProgramSymbolTable() {
 	});
 	const getType = typeParam();
 	const setType = typeParam();
+	const unsetType = typeParam();
 	const capacityType = typeParam();
 	const transferType = typeParam();
 	const simdType = typeParam();
@@ -619,6 +620,17 @@ export function ProgramSymbolTable() {
 				param('b', bufferTypeOf(setType), 'var'),
 				param('i', BaseTypes.Int32),
 				param('x', setType, 'own'),
+			],
+			returnType: BaseTypes.Void,
+		},
+		unset: {
+			kind: 'function',
+			name: 'unset',
+			flags: Flags.Intrinsic,
+			typeParams: [unsetType],
+			parameters: [
+				param('b', bufferTypeOf(unsetType), 'var'),
+				param('i', BaseTypes.Int32),
 			],
 			returnType: BaseTypes.Void,
 		},

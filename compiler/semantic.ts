@@ -56,6 +56,15 @@ export function itemValue(node: Node): Node {
 	return node.kind === 'propdef' && node.value ? node.value : node;
 }
 
+export function collapsedValue(node: Node): Node {
+	while (node.kind === 'data' && !node.nominal) {
+		const [first, second] = dataItems(node);
+		if (!first || second || first.kind === 'propdef') break;
+		node = first;
+	}
+	return node;
+}
+
 export function dataItems(node: Node): Node[] {
 	return node.kind === 'data' ? argumentNodes(node.children[0]) : [];
 }
@@ -1217,6 +1226,41 @@ export function createSemanticContext(
 	stageInputs?: WeakMap<Node, SymbolMap['variable']>,
 ) {
 	const nodeTypes = new WeakMap<Node, Type>();
+	const pipeInputs = new WeakMap<Node | Symbol, Node>();
+
+	function pipeInput(node: Node) {
+		let input = pipeInputs.get(node.kind === 'ident' ? node.symbol : node);
+		if (!input) return;
+		const seen = new Set<Node>([node]);
+		while (!seen.has(input)) {
+			seen.add(input);
+			const next = pipeInputs.get(input.kind === 'ident' ? input.symbol : input);
+			if (!next) return input;
+			input = next;
+		}
+	}
+
+	function stageBindings(input: Node, parameters: Symbol[]) {
+		const source = recordInitializer(initializer(input));
+		const items = source?.kind === 'data' ? dataItems(source) : [input];
+		parameters.forEach((parameter, i) => {
+			if (i === parameters.length - 1 && items.length > parameters.length && source?.kind === 'data') {
+				const list = source.children[0];
+				if (list?.kind === ',')
+					pipeInputs.set(parameter, { ...source, children: [{ ...list, children: items.slice(i).map(itemValue) }] });
+				return;
+			}
+			const named = items.find(item => item.kind === 'propdef' && item.symbol.name === parameter.name);
+			const item = named ?? items[i];
+			if (item) pipeInputs.set(parameter, itemValue(item));
+		});
+	}
+
+	function annotateStage(statements: Node[], type: Type, input: Node, parameters: Symbol[] = []) {
+		if (parameters.length > 1) stageBindings(input, parameters);
+		else if (parameters[0]) pipeInputs.set(parameters[0], input);
+		for (const statement of statements) annotateDollar(statement, type, input);
+	}
 
 	function setNodeType(node: Node, type: Type): void {
 		nodeTypes.set(node, type);
@@ -1565,6 +1609,137 @@ export function createSemanticContext(
 		};
 	}
 
+	function explicitThread(node: Node): Node {
+		return node.kind === '->' ? resolveThread(node)?.carrier ?? node : node;
+	}
+
+	function fieldKey(owner: Node, field: Node) {
+		const type = resolver(owner);
+		const key = field.kind === 'number' && type.kind === 'type' && type.family === 'data'
+			? dataMemberKeys(type.members)[Number(field.value)] : undefined;
+		return key ?? text(field);
+	}
+
+	function recordInitializer(source: Node | undefined, visit?: (owner: Node, suffix: string) => void, seen = new Set<Node>(), suffix = ''): Node | undefined {
+		while (source?.kind === 'call' && source.children[0].kind === 'typeident') {
+			const type = resolver(source);
+			if (type.kind !== 'type' || type.family !== 'data') break;
+			const value: Node | undefined = source.children[1];
+			source = value && initializer(value, visit, seen, suffix);
+		}
+		return source;
+	}
+
+	function initializer(node: Node, visit?: (owner: Node, suffix: string) => void, seen = new Set<Node>(), suffix = ''): Node | undefined {
+		if (seen.has(node)) return;
+		seen.add(node);
+		visit?.(node, suffix);
+		const value = collapsedValue(pipeInput(node) ?? (node.kind === 'ident' && node.symbol.definition?.kind === 'def' ? node.symbol.definition.value : node));
+		if (value !== node) return initializer(explicitThread(value), visit, seen, suffix);
+		if (node.kind !== '.') return node;
+		const [owner, field] = node.children;
+		const record = initializer(owner, visit, seen, '.' + fieldKey(owner, field) + suffix);
+		const data = recordInitializer(record, visit, seen, suffix);
+		const member = data?.kind === 'data' && dataMemberValue(data, field);
+		if (member) return initializer(member, visit, seen, suffix);
+	}
+
+	function knownInt(node: Node | undefined, measureSize: (node: Node) => Node | number | undefined): number | undefined {
+		if (!node) return;
+		const values = new Map<Symbol, bigint | undefined>();
+
+		function constantSource(input: Node): Node | undefined {
+			const seen = new Set<Node>();
+			let expr: Node | undefined = input;
+			while (expr && !seen.has(expr)) {
+				seen.add(expr);
+				const source = explicitThread(collapsedValue(pipeInput(expr) ?? expr));
+				if (source.kind !== '.') return source;
+				expr = initializer(source);
+			}
+		}
+
+		function integer(input: Node): bigint | undefined {
+			const expr = constantSource(input);
+			if (!expr) return;
+			if (expr.kind === 'ident' && expr.symbol.definition?.kind === 'def') {
+				const symbol = expr.symbol;
+				if (values.has(symbol)) return values.get(symbol);
+				values.set(symbol, undefined);
+				const value = integer(expr.symbol.definition.value);
+				values.set(symbol, value);
+				return value;
+			}
+			if (expr.kind === 'call' || expr.kind === '>>') {
+				const size = measureSize(expr);
+				if (typeof size === 'number') return BigInt(size);
+				if (size) return integer(size);
+			}
+			const type = resolver(expr);
+			if (type.kind !== 'type' || !isIntType(type)) return;
+			const bits = type.size * 8;
+			const narrow = isUintType(type) ? BigInt.asUintN : BigInt.asIntN;
+			const value = evaluate(expr, type, input => narrow(bits, input));
+			if (value !== undefined) return narrow(bits, value);
+		}
+
+		function floating(input: Node): number | undefined {
+			const expr = constantSource(input);
+			if (!expr) return;
+			if (expr.kind === 'number') return Number(expr.value);
+			if (expr.kind !== 'call') return;
+			const [callee, arg] = expr.children;
+			if (callee.kind !== 'typeident' || !arg) return;
+			const value = isFloatType(resolver(arg)) ? floating(arg) : integer(arg);
+			if (value !== undefined) return resolver(expr) === BT.Float32 ? Math.fround(Number(value)) : Number(value);
+		}
+
+		function evaluate(expr: Node, type: ResolvedType, narrow: (input: bigint) => bigint): bigint | undefined {
+			switch (expr.kind) {
+				case 'number': return BigInt(expr.value);
+				case 'call': {
+					const [callee, arg] = expr.children;
+					if (callee.kind !== 'typeident' || !arg) return;
+					const source = resolver(arg);
+					if (!isFloatType(source)) return integer(arg);
+					const value = floating(arg);
+					if (value !== undefined && floatFitsInteger(value, type)) return BigInt(Math.trunc(value));
+					return;
+				}
+				case 'negate': case '~': {
+					const value = integer(expr.children[0]);
+					if (value === undefined) return;
+					return expr.kind === '~' ? ~value : -value;
+				}
+				case '+': case '-': case '*': case '/': case '%':
+				case '|': case '&': case '^': case '<:': case ':>': {
+					const left = integer(expr.children[0]), right = integer(expr.children[1]);
+					if (left === undefined || right === undefined) return;
+					return fold(expr.kind, narrow(left), narrow(right), BigInt(type.size * 8 - 1));
+				}
+				default: return;
+			}
+		}
+
+		const result = integer(node);
+		if (result !== undefined) return Number(result);
+	}
+
+	function fold(op: ArithmeticNode['kind'] | '|' | '&' | '^' | '<:' | ':>', left: bigint, right: bigint, mask: bigint) {
+		switch (op) {
+			case '+': return left + right;
+			case '-': return left - right;
+			case '*': return left * right;
+			case '/': return right ? left / right : undefined;
+			case '%': return right ? left % right : undefined;
+			case '|': return left | right;
+			case '&': return left & right;
+			case '^': return left ^ right;
+			case '<:': return left << (right & mask);
+			case ':>': return left >> (right & mask);
+		}
+	}
+
 	function resolveNumericOp(node: ArithmeticNode): Type {
 		const lType = resolver(node.children[0]);
 		const rType = resolver(node.children[1]);
@@ -1750,7 +1925,7 @@ export function createSemanticContext(
 		if (node.kind === 'call') return callEmissionType(node);
 		if (node.kind === '>>') return pipeEmissionType(node);
 		if (node.kind === '->') {
-			const type = resolveThreadType(node);
+			const type = resolveThread(node)?.type ?? BT.Unknown;
 			return type.kind === 'type' && type.family === 'void'
 				? fixedEmissionShape([])
 				: fixedEmissionShape([type]);
@@ -1968,7 +2143,7 @@ export function createSemanticContext(
 			case '>>':
 				return resolvePipeType(node);
 			case '->':
-				return resolveThreadType(node);
+				return resolveThread(node)?.type ?? BT.Unknown;
 			case '~': {
 				const operand = resolver(node.children[0]);
 				return isIntType(operand) ? operand : BT.Unknown;
@@ -2065,7 +2240,7 @@ export function createSemanticContext(
 		return resolver(last);
 	}
 
-	function resolveThreadType(node: NodeMap['->']): Type {
+	function resolveThread(node: NodeMap['->']): { type: Type; carrier: Node } | undefined {
 		let carrier: Node = node.children[0];
 		let carrierType: Type | undefined =
 			carrier.kind === ',' ? undefined : resolver(carrier);
@@ -2074,11 +2249,11 @@ export function createSemanticContext(
 			if (!stage || stage.kind !== 'call') continue;
 			const call = threadCall(stage, carrier, i === 1);
 			const emission = callEmissionType(call);
-			if (!emission) return BT.Unknown;
+			if (!emission) return;
 			const classification = classifyEmission(emission);
-			if (classification.cardinality === 'many') return BT.Unknown;
+			if (classification.cardinality === 'many') return;
 			if (classification.cardinality === 'zero') {
-				if (!carrierType) return BT.Unknown;
+				if (!carrierType) return;
 				continue;
 			}
 			const output = callReturnType(call) ?? BT.Unknown;
@@ -2089,7 +2264,7 @@ export function createSemanticContext(
 			carrier = call;
 			setNodeType(carrier, carrierType);
 		}
-		return carrierType ?? BT.Unknown;
+		return { type: carrierType ?? BT.Unknown, carrier };
 	}
 
 	function resolveDispatchType(node: NodeMap['|']): Type {
@@ -2134,8 +2309,9 @@ export function createSemanticContext(
 		return t;
 	}
 
-	function annotateDollar(node: Node, type: Type): void {
+	function annotateDollar(node: Node, type: Type, input?: Node): void {
 		if (node.kind === '$') {
+			if (input) pipeInputs.set(node, input);
 			nodeTypes.set(node, type);
 			return;
 		}
@@ -2143,7 +2319,7 @@ export function createSemanticContext(
 		const kids = childNodes(node);
 		for (let i = 0; i < kids.length; i++) {
 			const k = kids[i];
-			if (k) annotateDollar(k, type);
+			if (k) annotateDollar(k, type, input);
 		}
 	}
 
@@ -2311,6 +2487,14 @@ export function createSemanticContext(
 		setNodeType,
 		isInvalidType,
 		hasUnresolvedType,
+		pipeInput,
+		annotateStage,
+		valueEmissionType,
+		fold,
+		knownInt,
+		fieldKey,
+		initializer,
+		explicitThread,
 		literalFits,
 		branchesFit,
 		typeToStr,
