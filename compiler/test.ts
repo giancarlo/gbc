@@ -147,8 +147,8 @@ declare const WebAssembly: {
 	};
 };
 
-function runBorrowedCall(a: TestApi, src: string) {
-	const result = Program().compile(src);
+function runBorrowedCall(a: TestApi, src: string, options?: { debug: boolean }) {
+	const result = Program(options).compile(src);
 	a.equalValues(result.errors, []);
 	a.assert(result.bytes);
 	a.ok(WebAssembly.validate(result.bytes));
@@ -637,6 +637,26 @@ check = (n: Int32) {
 };
 main { check(4) }`, [String(3 + size), 'ab4', String(size)]);
 		});
+	}
+	for (const debug of [false, true]) {
+		s.test(`tail transfers keep reordered borrowed arguments live (debug=${debug})`, (a: TestApi) => {
+			for (const call of ['read(r)', 'r >> read']) {
+				const src = `read = (p: [x: Int32, y: Int32, z: Int32]): Int32 { p.x >> out; next p.y };
+forward = (r: [z: Int32, y: Int32, x: Int32]): Int32 { r.z >> out; next ${call} };
+main { s = [z = 1, y = 7, x = 42]; forward(s) >> out; s.y >> out }`;
+				a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '42', '7', '7']);
+			}
+		});
+		for (const type of ['Point', '[x: Int32, y: Int32]']) {
+			s.test(`borrowed ${type} arguments preserve field labels (debug=${debug})`, (a: TestApi) => {
+				for (const call of ['r = [y = 7, x = 42]; show(r)', 'show([y = 7, x = 42])', 'r = [x = 42, y = 7]; show(r)']) {
+					const src = `type Point = [x: Int32, y: Int32];
+show = (p: ${type}) { p.x >> out; p.y >> out };
+main { ${call} }`;
+					a.equalValues(runBorrowedCall(a, src, { debug }), ['42', '7']);
+				}
+			});
+		}
 	}
 	s.test('self-tail calls forward a union alongside a borrowed record', (a: TestApi) => {
 		checkBorrowedCall(a, `type Point = [ x: Int32 ];

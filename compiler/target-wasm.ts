@@ -5633,12 +5633,21 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Fn;
 	}
 
-	function projectBorrowedValue(node: Node, actual: Type, target: Type | undefined, fn: FuncBuilder, drops?: ComparisonDrops): Type {
+	function reorderedArgument(actual: Type, target: Type | undefined): boolean {
+		if (actual === target || target?.kind !== 'type' || target.family !== 'data' ||
+			actual.kind !== 'type' || actual.family !== 'data' || (namedData(actual) && namedData(target))) return false;
+		const keys = dataMemberKeys(actual.members);
+		return dataMemberKeys(target.members).some((key, i) => keys[i] !== key);
+	}
+
+	function projectBorrowedValue(node: Node, actual: Type, target: Type | undefined, fn: FuncBuilder, drops?: ComparisonDrops, boundary?: 'argument'): Type {
 		if (target === actual || target?.kind !== 'type') return actual;
 		if (target.family === 'union' && isUnionType(actual) && hasHandle(target))
 			return projectUnion(node, actual, target, fn, false, drops);
 		if (target.family !== 'data' || actual.kind !== 'type' || actual.family !== 'data') return actual;
-		if (isNativeHandle(actual) || isNativeHandle(target) || !(hasHandle(actual) || hasHandle(target))) return actual;
+		if (isNativeHandle(actual) || isNativeHandle(target)) return actual;
+		if (!hasHandle(actual) && !hasHandle(target) &&
+			!(boundary === 'argument' && reorderedArgument(actual, target))) return actual;
 		projectRecordArgument(node, actual, target, fn, false, drops);
 		return target;
 	}
@@ -7796,7 +7805,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					trackCallArgOwned(a, at, takesOwnership(i), ownArgs, noArgFrees, fn);
 				if (record && at.kind === 'type' && at.family === 'data' && at.name === '__data')
 					projectRecordArgument(a, at, record, fn, !!takesOwnership(i), ownArgs ? drops : undefined);
-				else if (!takesOwnership(i)) projectBorrowedValue(a, at, p.type, fn, cleanup);
+				else if (!takesOwnership(i)) projectBorrowedValue(a, at, p.type, fn, cleanup, 'argument');
 				if (calleeSym.flags & Flags.External && p.type && isUnionType(p.type) && isNativeHandle(at))
 					coerceToUnion(at, p.type, fn);
 				else coerceIntWidth(at, p.type, fn);
@@ -8026,6 +8035,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function stableTailLoan(node: Node, expected: Type | undefined, fn: FuncBuilder): boolean {
 		if (node.kind === 'string') return true;
 		const actual = inferType(node, fn);
+		if (reorderedArgument(actual, expected)) return false;
 		if (expected && hasHandle(actual) && !preparation.semantic.sameElementStorage(expected, actual)) return false;
 		if (node.kind === '?')
 			return node.children.slice(1).every(arm => !!arm && stableTailLoan(arm, actual, fn));
@@ -8229,7 +8239,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	// A pipe whose final stage is a direct single-param fn call, in tail
 	// position (`(n - 1) >> f`). Compiles the input to the last stage as a value,
 	// then transfers to the stage fn — so recursion through a pipe stays flat.
-	function tryTailPipe(node: NodeMap['>>'], fn: FuncBuilder): boolean {
+	function tryTailPipe(node: NodeMap['>>'], fn: FuncBuilder): boolean | NodeMap['call'] {
 		const flat = flattenPipe(node.children);
 		if (flat.length !== 2) return false;
 		const source = flat[0];
@@ -8238,17 +8248,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const target = directFnTarget(last.symbol);
 		if (!target) return false;
 		const { builderIdx, fnSym } = target;
-		if (!tailCallOwnedOk(fn, fnSym, [source])) return false;
 		const params = fnSym.parameters ?? [];
 		if (params.length !== 1) return false;
 		if (!sameWasmShape(abiReturnType(fnSym) ?? BaseTypes.Void, fn.returnType))
 			return false;
+		const st = inferType(source, fn);
+		if (params[0]?.ownership !== 'own' && reorderedArgument(st, params[0]?.type))
+			return { ...last, kind: 'call', children: [last, source] };
+		if (!tailCallOwnedOk(fn, fnSym, [source])) return false;
 		if (
 			funcBuilders[builderIdx] === fn &&
 			trySelfLoopArgs([source], params, fnSym, fn)
 		)
 			return true;
-		const st = inferType(source, fn);
 		if (
 			funcBuilders[builderIdx] !== fn &&
 			isHeapType(st) &&
@@ -8338,7 +8350,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (node.kind === '?' && alt && isUnionType(rt))
 			return unionTernaryTail(node.children[0], node.children[1], alt, rt, fn);
 		if (node.kind === 'call' && tryTailCall(node, fn)) return true;
-		if (node.kind === '>>' && tryTailPipe(node, fn)) return true;
+		if (node.kind === '>>') {
+			const transfer = tryTailPipe(node, fn);
+			if (transfer === true) return true;
+			if (transfer) node = transfer;
+		}
 		releaseTailOwned(fn, node);
 		return compileTailValue(node, rt, fn);
 	}
