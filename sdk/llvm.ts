@@ -1,5 +1,5 @@
 import { allocator, debugTrace, dropBuffer, printString, references as referenceRuntime, testOutput } from './llvm-heap.js';
-import { CompilerError, Flags, text } from './frontend.js';
+import { CompilerError, Flags } from './frontend.js';
 import {
 	astDispatchArms,
 	hasHandle,
@@ -895,7 +895,8 @@ ${members.join('\n')}
 			const { result, data, fields, layout } = record;
 			storeTrace(record, type, node);
 			for (const [position, item] of items.entries()) {
-				const key = item.kind === 'propdef' && item.label ? text(item.label) : String(position);
+				const key = item.kind === 'propdef' && item.label ? item.symbol.name : String(position);
+				if (key === undefined) return unsupported(item);
 				const index = fields.findIndex(field => field[0] === key);
 				const target = fields[index]?.[1];
 				const child = item.kind === 'propdef' ? item.value : item;

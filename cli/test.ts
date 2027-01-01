@@ -906,6 +906,18 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('native matrix identity lowers labeled records from the bundled standard library', a => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-matrix-'));
+		try {
+			writeFileSync(join(cwd, 'matrix.gb'), 'main { m = @matrix.identity(3); length(m.values) >> out }');
+			execFileSync(process.execPath, [executable, 'build', '--native', 'matrix.gb'], { cwd });
+			a.equal(execFileSync(join(cwd, 'matrix'), [], { cwd, encoding: 'utf8' }), '9');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+
 	s.test('both Wasm backends evaluate transfer arguments and resume after Unsupported', (a: TestApi) => {
 		const root = new URL('../../compiler/stdlib/', import.meta.url).pathname;
 		const packaged = readFileSync(new URL('./stdlib.gbm', import.meta.url));
@@ -1905,6 +1917,41 @@ require('node:module').syncBuiltinESMExports();
 	});
 
 	if (process.platform === 'linux') {
+		s.test('native PollEntry fields retain their names in source and bundled libraries', a => {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-poll-record-'));
+			const cli = (...args: string[]) => execFileSync(process.execPath, [executable, ...args], { cwd });
+			try {
+				writeFileSync(join(cwd, 'lib.gb'), `
+					export put = (b: var Buffer<PollEntry>, h: own PollHandle) {
+						set(b,0,[handle=h,events=1,ready=0]); done
+					};
+					export reordered = (b: var Buffer<PollEntry>, h: own PollHandle) {
+						set(b,0,[ready=2,events=3,handle=h]); done
+					};`);
+				cli('library', 'lib.gb');
+				for (const library of ['lib.gb', 'lib.gbm']) {
+					writeFileSync(join(cwd, 'probe.gb'), `#importmap { @lib = './${library}'; }
+						show = (b: Buffer<PollEntry>) {
+							get(b,0).events >> out;
+							get(b,0).ready >> out;
+							close(get(b,0).handle) >> Int32 { $ >> out } | Error { 'failed' >> out }
+						};
+						main {
+							b = Buffer<PollEntry>(1);
+							@fs.tryLock('first') >> (h: own NativeHandle) {
+								@lib.put(b,h); show(b)
+							} | Error { 'open failed' >> out };
+							@fs.tryLock('second') >> (h: own NativeHandle) {
+								@lib.reordered(b,h); show(b)
+							} | Error { 'open failed' >> out }
+						}`);
+					cli('build', '--native', 'probe.gb');
+					a.equal(execFileSync(join(cwd, 'probe'), [], { cwd, encoding: 'utf8' }), '100320', library);
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		});
 		s.test('formatted stdout failures terminate programs but explicit writes can recover', (a: TestApi) => {
 			const directory = mkdtempSync(join(process.cwd(), '.gbc-stdout-'));
 			const path = join(directory, 'output.gb');
