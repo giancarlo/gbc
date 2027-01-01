@@ -1311,7 +1311,12 @@ export function checker({
 
 	const stagePaths = new WeakMap<Symbol, string>();
 
-	function walkMutations(value: Node, context: typeof semantic, visit: (access: BufferLocation, node: Node) => void) {
+	function walkMutations(
+		value: Node,
+		context: typeof semantic,
+		visit: (access: BufferLocation, node: Node) => void,
+		visitStage?: (statements: Node[]) => void,
+	) {
 		function stageAccess(root: Symbol, path: string, node: Node) {
 			visit(stageLocation({ root, path }), node);
 		}
@@ -1321,8 +1326,10 @@ export function checker({
 				for (const origin of context.borrowOrigins(source))
 					if (origin.kind === 'variable') stageAccess(origin, fieldPath(source), node);
 			if (node.kind === 'fn') {
-				if (stages.has(node))
-					for (const statement of node.statements ?? []) collect(statement, stageInputs.get(node));
+				if (stages.has(node) && node.statements) {
+					if (visitStage) visitStage(node.statements);
+					else for (const statement of node.statements) collect(statement, stageInputs.get(node));
+				}
 				return;
 			}
 			const roots = mutableCallRoots.get(node);
@@ -2626,13 +2633,26 @@ export function checker({
 	function checkElementBorrows(statements: Node[], context: typeof semantic) {
 		const loans: { location: BufferLocation; alias: Symbol; last: number }[] = [];
 		let uses: ReadonlyMap<BorrowOrigin, number> | undefined;
-		function checkMutation(value: Node, index: number): void {
-			if (!loans.length) return;
+		function checkMutation(value: Node, index: number, active: typeof loans): void {
+			if (!active.length) return;
 			walkMutations(value, context, (mutation, position) => {
 				const access = stageLocation(mutation);
-				const loan = loans.find(l => l.last > index && overlapsBuffer(access, l.location));
+				const loan = active.find(l => l.last > index && overlapsBuffer(access, l.location));
 				if (loan)
 					error(`mutable borrow of "${access.root.name}${access.path}" overlaps live element borrow "${loan.alias.name}"`, position);
+			}, body => {
+				let localUses: ReadonlyMap<BorrowOrigin, number> | undefined;
+				const captured: typeof loans = [];
+				for (const loan of active) {
+					if (loan.last < index) continue;
+					if (loan.last > index) captured.push({ ...loan, last: body.length });
+					else {
+						localUses ??= context.borrowLastUses(body);
+						const last = localUses.get(loan.alias);
+						if (last !== undefined) captured.push({ ...loan, last });
+					}
+				}
+				for (const [i, statement] of body.entries()) checkMutation(statement, i, captured);
 			});
 		}
 		function record(s: NodeMap['def'], index: number): void {
@@ -2646,7 +2666,7 @@ export function checker({
 				for (const location of locations) loans.push({ location, alias: s.symbol, last });
 		}
 		for (const [index, statement] of statements.entries()) {
-			checkMutation(statement, index);
+			checkMutation(statement, index, loans);
 			if (statement.kind === 'def' && !ownedHere(statement, context.effectiveCallFunction)) record(statement, index);
 		}
 	}
