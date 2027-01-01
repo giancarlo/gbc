@@ -5424,10 +5424,15 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const recv = node.children[0];
 		const field = node.children[1];
 		if (recv.kind === 'data') {
-			if (!dataItems(recv).some(item => item.kind === 'propdef') || !isCopyType(inferType(node, fn)))
-				return compileComparisonValue(memberDataTarget(recv, field), fn, drops);
+			const selected = memberDataTarget(recv, field);
+			if (!dataItems(recv).some(item => item.kind === 'propdef'))
+				return compileComparisonValue(selected, fn, drops);
+			const type = inferType(node, fn);
+			const borrowedString = isStringType(type) && !ownableExpr(selected, fn);
+			if (!isCopyType(type) && !borrowedString)
+				return compileComparisonValue(selected, fn, drops);
 			const cleanup = drops ?? [];
-			const result = compileLiteralProjection(recv, field, fn, cleanup);
+			const result = compileLiteralProjection(recv, selected, fn, borrowedString ? drops : cleanup, cleanup);
 			if (!drops) for (const drop of cleanup) drop();
 			return result;
 		}
@@ -5491,21 +5496,22 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function compileLiteralProjection(
 		literal: NodeMap['data'],
-		field: Node,
+		selected: Node,
 		fn: FuncBuilder,
-		drops: ComparisonDrops,
+		selectedDrops: ComparisonDrops | undefined,
+		discardedDrops = selectedDrops,
 	): Type {
-		const selected = memberDataTarget(literal, field);
 		let result: Type = BaseTypes.Unknown;
 		function evaluate(item: Node) {
 			const value = itemValue(item);
-			if (value !== selected) {
-				if (value.kind === ',') return value.children.forEach(evaluate);
-				if (isStaticMember(value)) return;
+			if (value === selected) {
+				result = compileComparisonValue(value, fn, selectedDrops);
+				return;
 			}
-			const type = compileComparisonValue(value, fn, drops);
-			if (value === selected) result = type;
-			else if (hasRuntimeValue(type)) {
+			if (value.kind === ',') return value.children.forEach(evaluate);
+			if (isStaticMember(value)) return;
+			const type = compileComparisonValue(value, fn, discardedDrops);
+			if (hasRuntimeValue(type)) {
 				fn.body.push(OP_DROP);
 				if (isUnionType(type)) fn.body.push(OP_DROP);
 			}
@@ -5526,7 +5532,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (drops && !evaluatedArguments.get(fn)?.has(recv)) {
 			const literal = literalFieldValue(recv);
 			if (literal.kind === 'data' && !nominalOf(literal)) {
-				return compileLiteralProjection(literal, field, fn, drops);
+				return compileLiteralProjection(literal, memberDataTarget(literal, field), fn, drops);
 			}
 		}
 		const layout = fieldLayout(recvType.members);

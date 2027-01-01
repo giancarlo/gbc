@@ -9578,16 +9578,21 @@ main { [s = 7, n = stop()].s >> out }`);
 			a.equalValues(output, []);
 		});
 		p('Projecting a record field still evaluates later initializers.', a => {
-			const source = (owner: string) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
+			const source = (owner: string, direct = false) => {
+				const projection = `[s = get(b, 0), n = replace(${owner})].s`;
+				return `replace = (b: var Buffer<String>): Int32 { ${direct ? "'marker' >> out;" : ''} set(b, 0, 'new'); next 1 };
 main {
 	b = Buffer<String>(1); set(b, 0, 'original\${1}');
 	other = Buffer<String>(1); set(other, 0, 'old');
-	([s = get(b, 0), n = replace(${owner})].s == 'original1') >> out
+	${direct ? projection : `(${projection} == 'original1')`} >> out;
+	get(other, 0) >> out
 }`;
+			};
 			const result = Program().compile(source('b'));
 			a.equal(result.bytes, undefined);
 			a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps record field 1']);
-			checkBorrowedCall(a, source('other'), ['true']);
+			checkBorrowedCall(a, source('other'), ['true', 'new']);
+			checkBorrowedCall(a, source('other', true), ['marker', 'original1', 'new']);
 		});
 		p('A projected initializer still mutates the earlier field’s owner.', a => {
 			const result = Program().compile(`replace = (b: var Buffer<String>): [v: Int32] { set(b, 0, 'new'); next [v = 1] };
