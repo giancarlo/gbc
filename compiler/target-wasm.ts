@@ -3969,7 +3969,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				`${target.name}(…) constructs from a literal block — an existing value has no trace slot`,
 			);
 		const actual = compileExpr(args, fn, target);
-		if (hasHandle(target) || ownableExpr(args, fn))
+		const moveLocal = ownership.returnsLocalRecord(node, expressionContext(fn));
+		if (moveLocal) releaseOwned(fn, args);
+		if (moveLocal || hasHandle(target) || ownableExpr(args, fn))
 			projectOwnedValue(args, actual, target, fn, true);
 		else if (actual !== target && actual.kind === 'type' && actual.family === 'data' && !isNativeHandle(actual) && !isNativeHandle(target))
 			projectRecordArgument(node, actual, target, fn, false, undefined, undefined, fn.bindingSym);

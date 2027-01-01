@@ -496,6 +496,19 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		return fn?.kind === 'fn' && conversionOrigin(returnedValue(fn), fn, context, seen);
 	}
 
+	function returnsLocalRecord(node: Node | undefined, context: ExpressionContext) {
+		if (node?.kind !== 'call') return false;
+		const [callee, args] = node.children;
+		if (callee.kind !== 'typeident' || args?.kind !== 'ident') return false;
+		const def = args.symbol.definition;
+		if (def?.kind !== 'def') return false;
+		const owner = definitionOwners.get(def);
+		if (!owner || returnedValue(owner) !== node) return false;
+		const target = typeOf(callee.symbol, context.environment);
+		return target.kind === 'type' && target.family === 'data' && !hasHandle(target) &&
+			ownableExpr(def.value, context);
+	}
+
 	function fnReturnsOwned(fnNode: NodeMap['fn'], context: ExpressionContext): boolean {
 		const mode = directEmissionOwnership(fnNode.symbol, context) ?? fnNode.symbol.returnOwnership;
 		if (mode === 'own') return true;
@@ -506,7 +519,8 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		const last = returnedValue(fnNode);
 		const type = fnNode.symbol.returnType;
 		const result = mode === 'borrow'
-			? type?.kind === 'type' && type.family === 'union' && conversionOrigin(last, fnNode, context)
+			? returnsLocalRecord(last, context) ||
+				type?.kind === 'type' && type.family === 'union' && conversionOrigin(last, fnNode, context)
 			: !!last && returnPathOwned(last, fnNode, context);
 		context.environment.returnsOwned.set(fnNode, result);
 		return result;
@@ -562,7 +576,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			if (flags) return flags;
 		}
 	}
-	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, returnedBorrowArguments, ctorAllocsFresh, findCtorArm };
+	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, returnsLocalRecord, returnedBorrowArguments, ctorAllocsFresh, findCtorArm };
 }
 
 export function createCtorLookup(root: Node) {

@@ -1506,6 +1506,7 @@ main {
 			'r=[y=7,x=42]; next r',
 			'r=[x=42,y=7]; next r',
 			'r=[y=7,x=42]; next Point(r)',
+			'r=[x=42,y=7]; next Point(r)',
 			'[y=7,x=42]',
 			'[x=42,y=7]',
 		] as const) {
@@ -1519,6 +1520,35 @@ main {
 			const output: string[] = [];
 			a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
 			a.equalValues(output, ['42', '7']);
+		}
+	});
+
+	s.test('returned record constructors keep the local wrapper live until caller cleanup', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const result = Program({ debug }).compile(`
+				type Point = [x:Int32,y:Int32];
+				make=():Point { r=[x=42,y=7]; next Point(r) };
+				check=() {
+					p=make(); q=[x=9,y=8];
+					(p.x == 42 ? 'x' : 'bad') >> out;
+					(p.y == 7 ? 'y' : 'bad') >> out;
+					(q.y == 8 ? 'q' : 'bad') >> out
+				};
+				main { check() }
+			`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			const { exports: { main, memory } } = instantiateWasm(withAllocationProbe(result.bytes), value => {
+				a.equal(new Uint32Array(memory.buffer, probeOffset, 4)[2], 0);
+				output.push(value);
+			});
+			a.assert(typeof main === 'function');
+			main();
+			a.equalValues(output, ['x', 'y', 'q']);
+			const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+			a.equal(counters[1], 2);
+			a.equal(counters[2], 2);
 		}
 	});
 
