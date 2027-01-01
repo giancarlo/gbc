@@ -1589,6 +1589,32 @@ main {
 		a.equalValues(output, ['original1', 'changed!1']);
 	});
 
+	s.test('next checks direct record literals after a side effect', (a: TestApi) => {
+		for (const debug of [false, true]) for (const type of ['Point', '[x:Int32,y:Int32]']) {
+			const source = (fields: string) => `
+				type Point=[x:Int32,y:Int32];
+				make=():${type} { 1 >> out; next [${fields}] };
+				main { b=make(); b.x >> out; b.y >> out }
+			`;
+			const invalid = source("x='abc',y=7");
+			const diagnostic = /field x.*String.*Int32/;
+			const parsed = Program({ debug }).parse(invalid);
+			checker(parsed).run();
+			a.ok(parsed.errors.some(e => diagnostic.test(e.message)));
+			const rejected = Program({ debug }).compile(invalid);
+			a.ok(rejected.errors.some(e => diagnostic.test(e.message)));
+			a.equal(rejected.bytes, undefined);
+
+			const result = Program({ debug }).compile(source('y=7,x=42'));
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			const runtime = runWasm(result.bytes, text => output.push(text));
+			a.equal(runtime.exitCode, 0);
+			a.equalValues(output, ['1', '42', '7']);
+		}
+	});
+
 	s.test('next checks local record fields before lowering', (a: TestApi) => {
 		for (const debug of [false, true]) for (const [fields, diagnostic] of [
 			["x='abc',y=7", /field x.*String.*Int32/],

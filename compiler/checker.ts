@@ -1716,7 +1716,7 @@ export function checker({
 				return;
 			}
 			if (localRecordOnly) {
-				if (value.kind !== 'ident') return;
+				if (value.kind !== 'ident' && value.kind !== 'data') return;
 				const expected = concrete?.specializeRecordFields(node.symbol.returnType) ?? ret;
 				const actual = concrete
 					? concrete.specializeRecordFields(concrete.resolveType(value))
