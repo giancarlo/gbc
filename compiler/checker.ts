@@ -1325,8 +1325,31 @@ export function checker({
 		}
 		function mutationSequence(node: Node) {
 			if (!visitStage) return;
-			if (node.kind === '>>') return node.children;
-			if (node.kind !== 'call' && node.kind !== 'data') return;
+			switch (node.kind) {
+				case '>>':
+				case '+':
+				case '-':
+				case '*':
+				case '/':
+				case '%':
+				case '|':
+				case '&':
+				case '^':
+				case '<:':
+				case ':>':
+				case '<':
+				case '>':
+				case '<=':
+				case '>=':
+				case '==':
+				case '!=':
+					return node.children;
+				case 'call':
+				case 'data':
+					break;
+				default:
+					return;
+			}
 			const bound = orderedValues.get(node.kind === 'call' ? node.children[0] : node);
 			return bound?.evaluationOrder.map(i => bound.arguments[i]).filter((arg): arg is Node => !!arg);
 		}

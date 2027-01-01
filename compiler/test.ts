@@ -10698,6 +10698,24 @@ main { b = Buffer<String>(1); set(b,0,'original\${1}'); ${body} }`;
 			checkBorrowedCall(a, source('alias = get(b,0); c = Buffer<String>(1); show([n=replace(c),s=alias])'), ['original1', 'changed!1']);
 			checkBorrowedCall(a, source('show([n=replace(b),s=get(b,0)])'), ['new', 'changed!1']);
 		});
+		p('A later operand or record field keeps an element alias live.', a => {
+			const source = (body: string) => `replace = (x: var Buffer<String>) { set(x,0,'new'); next 1 };
+read = (s: String): Int32 { t = 'changed!\${1}'; s >> out; t >> out; next 2 };
+main { b = Buffer<String>(1); set(b,0,'original\${1}'); alias = get(b,0); ${body} }`;
+			for (const body of [
+				'(replace(b) + read(alias)) >> out',
+				'r = [n = replace(b), s = read(alias)]; r.n >> out; r.s >> out',
+			]) {
+				const result = Program().compile(source(body));
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')), body);
+			}
+			const output = ['original1', 'changed!1', '3'];
+			checkBorrowedCall(a, source('(read(alias) + replace(b)) >> out'), output);
+			checkBorrowedCall(a, source('r = [s = read(alias), n = replace(b)]; (r.s + r.n) >> out'), output);
+			checkBorrowedCall(a, source('c = Buffer<String>(1); (replace(c) + read(alias)) >> out'), output);
+			checkBorrowedCall(a, source('(length(b) == 0 ? replace(b) : read(alias)) >> out'), ['original1', 'changed!1', '2']);
+		});
 		p('Element loans track the buffer field and concrete specialization.', a => {
 			const fields = (field: string, read = 'state') => `type State = [buffer: Buffer<String>, other: Buffer<String>];
 main { state: State = [buffer = Buffer<String>(1), other = Buffer<String>(1)];
