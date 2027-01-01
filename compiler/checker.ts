@@ -1325,8 +1325,8 @@ export function checker({
 		function mutationSequence(node: Node) {
 			if (!visitStage) return;
 			if (node.kind === '>>') return node.children;
-			if (node.kind !== 'call') return;
-			const bound = orderedValues.get(node.children[0]);
+			if (node.kind !== 'call' && node.kind !== 'data') return;
+			const bound = orderedValues.get(node.kind === 'call' ? node.children[0] : node);
 			return bound?.evaluationOrder.map(i => bound.arguments[i]).filter((arg): arg is Node => !!arg);
 		}
 		function collect(node: Node, input?: Symbol, usedLater?: UsedLater) {
