@@ -9346,16 +9346,21 @@ export target = (): Int32 {
 			const source = (call: string, body = allocate) => `replace = (b: var Buffer<String>): Int32 { set(b, 0, 'new'); next 1 };
 show = (s: String, n: Int32) { ${body} };
 main { b = Buffer<String>(1); set(b, 0, 'original\${1}'); ${call} }`;
-			for (const body of [allocate, 's >> out; n >> out']) {
-				const result = Program().compile(source('show(get(b, 0), replace(b))', body));
-				a.equal(result.bytes, undefined);
-				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 1')));
-			}
-			checkBorrowedCall(a, source("other = Buffer<String>(1); set(other, 0, 'old'); show(get(b, 0), replace(other))"), ['original1', 'changed!1']);
-			checkBorrowedCall(a, source('show(n = replace(b), s = get(b, 0))'), ['new', 'changed!1']);
-			checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
+			for (const [same, other] of [
+				['replace(b)', 'replace(other)'],
+				['b -> replace()', 'other -> replace()'],
+			] as const) {
+				for (const body of [allocate, 's >> out; n >> out']) {
+					const result = Program().compile(source(`show(get(b, 0), ${same})`, body));
+					a.equal(result.bytes, undefined);
+					a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps argument 1')));
+				}
+				checkBorrowedCall(a, source(`other = Buffer<String>(1); set(other, 0, 'old'); show(get(b, 0), ${other})`), ['original1', 'changed!1']);
+				checkBorrowedCall(a, `replace = (b: var Buffer<Int32>): Int32 { set(b, 0, 9); next 1 };
 show = (s: Int32, n: Int32) { s >> out; n >> out };
-main { b = Buffer<Int32>(1); set(b, 0, 7); show(get(b, 0), replace(b)); get(b, 0) >> out }`, ['7', '1', '9']);
+main { b = Buffer<Int32>(1); set(b, 0, 7); show(get(b, 0), ${same}); get(b, 0) >> out }`, ['7', '1', '9']);
+			}
+			checkBorrowedCall(a, source('show(n = replace(b), s = get(b, 0))'), ['new', 'changed!1']);
 		});
 		p('Later mutation respects borrows inside record arguments.', a => {
 			const source = (type: string, initial: string, replacement: string, owner: string) => `replace = (b: var Buffer<${type}>): Int32 { set(b, 0, ${replacement}); next 1 };

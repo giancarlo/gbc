@@ -1068,7 +1068,7 @@ export function checker({
 				else roots.set(root, i);
 			}
 		}
-		if (!threadArgCount) recordMutableRoots(node, resolve, roots);
+		recordMutableRoots(threadArgCount ? node.children[0] : node, resolve, roots);
 		for (const [symbol, mutableIndex] of roots) {
 			const specializedCarrier = resolve !== resolver && mutableIndex < threadArgCount && args[mutableIndex]?.kind === 'call';
 			if (deferOverlap && !specializedCarrier) continue;
