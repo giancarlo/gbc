@@ -7854,6 +7854,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				if (record && at.kind === 'type' && at.family === 'data' && at.name === '__data')
 					projectRecordArgument(a, at, record, fn, !!takesOwnership(i), ownArgs ? drops : undefined);
 				else if (!takesOwnership(i)) projectBorrowedValue(a, at, p.type, fn, cleanup, 'argument');
+				else if (p.type && reorderedArgument(at, p.type) && !hasHandle(at) && !hasHandle(p.type))
+					projectOwnedValue(a, at, p.type, fn, true);
 				if (calleeSym.flags & Flags.External && p.type && isUnionType(p.type) && isNativeHandle(at))
 					coerceToUnion(at, p.type, fn);
 				else coerceIntWidth(at, p.type, fn);

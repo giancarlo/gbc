@@ -659,6 +659,15 @@ forward = (r: [z: Int32, y: Int32, x: Int32]): Int32 { ${call} };`;
 }`, { debug }), ['1', '42']);
 			});
 		}
+		s.test(`Point arguments preserve field labels across ownership modes (debug=${debug})`, (a: TestApi) => {
+			for (const ownership of ['own ', '']) {
+				const show = `type Point = [x: Int32, y: Int32];
+show = (p: ${ownership}Point) { p.x >> out; p.y >> out };`;
+				for (const point of ['[y = 7, x = 42]', '[x = 42, y = 7]'])
+					for (const call of [`r = ${point}; show(r)`, `show(${point})`])
+						a.equalValues(runBorrowedCall(a, `${show} main { ${call} }`, { debug }), ['42', '7']);
+			}
+		});
 		s.test(`tail transfers keep reordered borrowed arguments live (debug=${debug})`, (a: TestApi) => {
 			for (const call of ['read(r)', 'r >> read']) {
 				const src = `read = (p: [x: Int32, y: Int32, z: Int32]): Int32 { p.x >> out; next p.y };
