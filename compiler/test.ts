@@ -720,6 +720,46 @@ main { s = [z = 1, y = 7, x = 42]; forward(s) >> out; s.y >> out }`;
 				a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '42', '7', '7']);
 			}
 		});
+		s.test(`top-level conditional constants retain their inferred type (debug=${debug})`, (a: TestApi) => {
+			const result = Program({ debug }).compile(`flag=():Bool { true };
+v=flag() ? [x=1,y=2] : [x=1,y=true];
+type Point=[x:Int32,y:Int32];
+show=(a:Point) { a.y >> out };
+main { alias=v; show(alias) }`);
+			a.ok(result.bytes);
+		});
+		s.test(`imported generic conditional locals use specialized fields (debug=${debug})`, (a: TestApi) => {
+			const compile = (value: string) => Program({ debug, sys: {
+				readFile: path => path === '/main.gb' ? `m=@.lib; main { m.check(false,${value}) }` :
+					`type Point=[x:Int32,y:Int32];
+show=(a:Point) { a.y >> out };
+export check=<T>(flag:Bool,n:T) { v=flag ? [x=1,y=2] : [x=1,y=n]; show(v) };`,
+				readBytes: () => new Uint8Array(),
+			} }).compileFile('/main.gb');
+			const bad = compile('true');
+			a.ok(bad.errors.some(e => e.message.includes('not assignable to parameter')));
+			a.equal(bad.bytes, undefined);
+			a.ok(compile('7').bytes);
+		});
+		s.test(`inferred conditional records check both arms (debug=${debug})`, (a: TestApi) => {
+			for (const use of ['show(v)', 'alias=v; show(alias)', 'w=flag ? [x=1,y=2] : v; show(w)', 'v >> show', 'show(Point(v))']) {
+				for (const generic of [false, true]) {
+					const source = (arms: string, value: string) => `type Point=[x:Int32,y:Int32];
+show=(a:Point) { a.y >> out };
+test=${generic ? '<T>(flag:Bool,n:T)' : '(flag:Bool)'} { v=flag ? ${arms}; ${use} };
+main { test(true${generic ? ',' + value : ''}); test(false${generic ? ',' + value : ''}) }`;
+					const good = '[x=1,y=2]';
+					const other = (y: string) => `[x=1,y=${generic ? 'n' : y}]`;
+					const bad = other('true');
+					for (const arms of [`${good} : ${bad}`, `${bad} : ${good}`]) {
+						const result = Program({ debug }).compile(source(arms, 'true'));
+						a.ok(result.errors.some(e => e.message.includes(use === 'v >> show' ? 'pipe stage does not consume' : 'not assignable')));
+						a.equal(result.bytes, undefined);
+					}
+					a.equalValues(runBorrowedCall(a, source(`${good} : ${other('7')}`, '7'), { debug }), ['2', '7']);
+				}
+			}
+		});
 		s.test(`conditional record pipeline inputs check both arms (debug=${debug})`, (a: TestApi) => {
 			for (const generic of [false, true]) {
 				const source = (arms: string, value: string, pipe: boolean) => `type Point=[x:Int32,y:Int32];

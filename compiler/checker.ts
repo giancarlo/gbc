@@ -152,7 +152,15 @@ export function checker({
 	const ownershipBlocks = new Set<Block>();
 	const testBlocks = new Set<NodeMap['test']>();
 
+	const inferredLocals = new WeakSet<Node>();
+
+	function markLocal(node: Node) {
+		if (node.kind === 'def' && !node.type && !(node.symbol.flags & Flags.Variable))
+			inferredLocals.add(node);
+	}
+
 	function markStatement(statement: Node, until: number) {
+		markLocal(statement);
 		let input = statement.kind === 'def' ? statement.value : statement;
 		while (input.kind === '>>' || input.kind === 'next') {
 			if (input.kind === '>>') unconditional.set(input, until);
@@ -591,11 +599,26 @@ export function checker({
 			error(`unset index must be less than buffer capacity ${capacity}`, index);
 	}
 
+	function recordConditional(arg: Node | undefined, target: Type) {
+		if (target.kind !== 'type' || target.family !== 'data') return;
+		let seen: Set<Node> | undefined;
+		while (arg?.kind === 'ident') {
+			const def = arg.symbol.definition;
+			if (def?.kind !== 'def' || !inferredLocals.has(def) || seen?.has(def)) return;
+			(seen ??= new Set()).add(def);
+			arg = collapsedValue(def.value);
+		}
+		return arg?.kind === '?' ? arg : undefined;
+	}
+
 	function argumentFits(arg: Node | undefined, actual: Type, target: Type, resolve: typeof resolver) {
 		if (literalFits(arg, target)) return true;
-		if (arg?.kind !== '?' || target.kind !== 'type' || target.family !== 'data')
-			return canAssign(target, actual) && resourceArmsFit(arg, target);
+		const conditional = recordConditional(arg, target);
+		return conditional ? conditionalFits(conditional, actual, target, resolve)
+			: canAssign(target, actual) && resourceArmsFit(arg, target);
+	}
 
+	function conditionalFits(arg: NodeMap['?'], actual: Type, target: Type, resolve: typeof resolver) {
 		function recordType(type: Type): Type {
 			if (!hasUnresolvedType(type)) return type;
 			if (resolve === resolver) return BT.Unknown;
@@ -606,9 +629,16 @@ export function checker({
 			return recordType(resolve(node));
 		}
 
+		const checked = new Set<Node>();
+		function checkBranches(node: Node): boolean {
+			const conditional = recordConditional(node, target);
+			if (!conditional || checked.has(conditional)) return true;
+			checked.add(conditional);
+			return branchesFit(conditional, target, resolveField, checkBranches);
+		}
+
 		const value = recordType(actual);
-		return (value === BT.Unknown || canAssign(target, value)) &&
-			branchesFit(arg, target, resolveField);
+		return (value === BT.Unknown || canAssign(target, value)) && checkBranches(arg);
 	}
 
 	function checkCallArgs(
@@ -969,6 +999,7 @@ export function checker({
 		elementContexts.set(template, contexts);
 
 		function visit(node: Node, stage = false, dollar?: Type, inline = false) {
+			markLocal(node);
 			if (node.kind === '$')
 				return setConcreteType(node, dollar ?? reduceType(resolver(node), bindings));
 			if (node.kind === 'fn' && node.typeParameters?.length) return;
@@ -3762,9 +3793,8 @@ export function checker({
 			if (m.kind === 'type' && m.family === 'void') return false;
 			const expected = fn && genericRecordParameter(fn)
 				? reduceType(accept, callTypeBindings(fn, [m])) : accept;
-			if (source?.kind === '?' && expected.kind === 'type' && expected.family === 'data')
-				return !argumentFits(source, m, expected, resolve);
-			return !covers(expected, m);
+			const conditional = recordConditional(source, expected);
+			return conditional ? !conditionalFits(conditional, m, expected, resolve) : !covers(expected, m);
 		});
 		if (uncovered)
 			error(

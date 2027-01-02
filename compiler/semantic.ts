@@ -1313,13 +1313,14 @@ export function createSemanticContext(
 	const resolving = new Set<Symbol>();
 
 	/** literalFits through two-armed ternaries — each branch may adopt or assign. */
-	function branchesFit(node: Node | undefined, target: Type, resolve = resolveType): boolean {
+	function branchesFit(node: Node | undefined, target: Type, resolve = resolveType, checkArm?: (node: Node) => boolean): boolean {
 		if (!node) return false;
 		if (node.kind === '?' && node.children[2])
 			return (
-				branchesFit(node.children[1], target, resolve) &&
-				branchesFit(node.children[2], target, resolve)
+				branchesFit(node.children[1], target, resolve, checkArm) &&
+				branchesFit(node.children[2], target, resolve, checkArm)
 			);
+		if (checkArm && !checkArm(node)) return false;
 		if (literalFits(node, target)) return true;
 		const t = resolve(node);
 		if (!t || (t.kind === 'type' && t.family === 'unknown')) return true;
