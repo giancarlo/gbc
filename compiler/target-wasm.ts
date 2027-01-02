@@ -7330,6 +7330,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(payloadLocal, fn.body);
 		for (const m of members) {
+			if (m.kind === 'type' && m.family === 'void') continue;
 			fn.body.push(OP_LOCAL_GET);
 			uleb128(tagLocal, fn.body);
 			emitTagConst(memberTag(m), memberKey(m), fn);

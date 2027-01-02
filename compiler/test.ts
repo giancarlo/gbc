@@ -966,6 +966,33 @@ main {
 	});
 });
 
+const recursivePipes = spec('Recursive Void pipes', s => {
+	for (const debug of [false, true]) for (const own of ['', 'own ']) {
+		for (const pipe of [
+			'p.z == 0 ? show(r) : p.z >> out',
+			'p.z != 0 ? p.z : show(r) >> out',
+			'p.z == 0 ? show(r) : p.z >> sink.write',
+		]) {
+			s.test(`recursive Void pipe: ${pipe} (${own}Outer, debug=${debug})`, (a: TestApi) => {
+				const sink = pipe.endsWith('sink.write')
+					? 'emit=(n:Int32):Void { n >> out }; sink=[write=emit];'
+					: '';
+				const result = Program({ debug }).compile(`${sink}
+type Inner=[x:Int32,y:Int32]; type Outer=[i:Inner,z:Int32];
+show=(p:${own}Outer){ r=[i=[x=42,y=7,w=4],z=3]; ${pipe} };
+main { show([i=[x=1,y=2],z=0]) }`);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				a.ok(WebAssembly.validate(result.bytes));
+				const output: string[] = [];
+				const runtime = runWasm(result.bytes, text => output.push(text));
+				a.equal(runtime.exitCode, 0);
+				a.equalValues(output, ['3']);
+			});
+		}
+	}
+});
+
 const inlinePipeConditions = spec('Inline pipe ternary conditions', s => {
 	for (const [pipe, expected] of [
 		['1 >> { $ > 0 }', ['2', '9']],
@@ -1694,6 +1721,7 @@ main { check(Buffer<Int32>(4)) }`);
 	});
 	s.addSpec(inlinePipeOperators);
 	s.addSpec(inlinePipeConditions);
+	s.addSpec(recursivePipes);
 	s.addSpec(borrowingUnionResults);
 	s.addSpec(borrowingBufferResults);
 	s.addSpec(borrowingRecordResults(''));
