@@ -1822,7 +1822,7 @@ export function createSemanticContext(
 			if (expr.kind === 'number') return Number(expr.value);
 			if (expr.kind !== 'call') return;
 			const [callee, arg] = expr.children;
-			if (callee.kind !== 'typeident' || !arg) return;
+			if (callee.kind !== 'typeident' || !arg || effectiveCallFunction(expr)) return;
 			const value = isFloatType(resolver(arg)) ? floating(arg) : integer(arg);
 			if (value !== undefined) return resolver(expr) === BT.Float32 ? Math.fround(Number(value)) : Number(value);
 		}
@@ -1832,7 +1832,7 @@ export function createSemanticContext(
 				case 'number': return BigInt(expr.value);
 				case 'call': {
 					const [callee, arg] = expr.children;
-					if (callee.kind !== 'typeident' || !arg) return;
+					if (callee.kind !== 'typeident' || !arg || effectiveCallFunction(expr)) return;
 					const source = resolver(arg);
 					if (!isFloatType(source)) return integer(arg);
 					const value = floating(arg);

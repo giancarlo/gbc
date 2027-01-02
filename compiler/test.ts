@@ -5031,6 +5031,35 @@ extend Float64 (${input}): ${output} { ${output === 'Int32' ? '1' : '1.25'} };`;
 		a.throws(() => Program({ sys }).compileFile('/main.gb'), { message: `module "/lib.gb" line 1: ${message}` });
 	});
 
+	s.test('String bounds respect numeric constructor arms', (a: TestApi) => {
+		checkBorrowedCall(a, `extend Int32 (n: Float64): Int32 { 0 };
+main {
+	n = Int32(2.0);
+	get('a',Int32(2.0)) >> out;
+	slice('a',0,Int32(2.0)) >> out;
+	get('a',n) >> out;
+	slice('a',0,n + 0) >> out
+}`, ['97', '', '97', '']);
+
+		const arm = 'extend Int32 (n: Float64): Int32 { 2 };';
+		const { bytes, errors } = Program().compile(`${arm} main { get('a',Int32(0.0)) >> out }`);
+		a.equalValues(errors, []);
+		a.assert(bytes);
+		a.throws(() => runWasm(bytes), { message: 'unreachable' });
+		checkBorrowedCall(a, `${arm} main { slice('a',0,Int32(0.0)) >> out }`, ['InvalidRange at main:1']);
+	});
+
+	s.test('String bounds still reject invalid built-in numeric casts', (a: TestApi) => {
+		const { errors } = Program().compile(`main {
+	get('a',Int32(2.0)) >> out;
+	slice('a',0,Int32(2.0)) >> out
+}`);
+		a.equalValues(errors.map(e => e.message), [
+			'get index must be less than String byte length 1',
+			'slice end exceeds String byte length 1',
+		]);
+	});
+
 	s.test('numeric constructors dispatch declared arms before scalar conversion', (a: TestApi) => {
 		const source = `extend Float64 (b: Bool): Float64 { 1.25 };
 extend Float64 (flag: Bool, x: Float64): Float64 { flag ? x : 0.0 };
