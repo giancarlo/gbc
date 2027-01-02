@@ -9329,6 +9329,19 @@ main {
 			});
 	});
 
+	s.test('generic structural returns check literal fields with concrete bindings', (a: TestApi) => {
+		const source = (view: string) => `wrap = <T>(value:T,n:Int32):own [view:${view},taken:Int32] { [taken=n,view=value] };
+main { r=wrap(1,2); r.view >> out }`;
+		const result = Program().compile(source('T'));
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+		a.equalValues(output, ['1']);
+		const mismatch = Program().compile(source('Bool'));
+		a.ok(mismatch.errors.some(e => e.message.includes('not assignable to return type')));
+	});
+
 	s.test('generic record fields retain their types across source and GBM imports', (a: TestApi) => {
 		for (const bundled of [false, true])
 			for (const value of ['37', 'true']) {

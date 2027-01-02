@@ -2274,11 +2274,12 @@ export function checker({
 		concrete?: typeof semantic,
 	) {
 		const resolve = concrete?.resolver ?? resolveType;
-		const appliedRecord = ret.kind === 'type' && ret.family === 'data' && ret.generic;
+		const record = ret.kind === 'type' && ret.family === 'data' ? ret : undefined;
+		const specializeLiteral = record?.generic || record?.name === '__data';
 		const localRecordOnly = node.statements?.length !== 1 && !hasHandle(ret);
 		if (localRecordOnly && (!node.returnType || ret.kind !== 'type' || ret.family !== 'data')) return;
 		function expectedRecord(value: Node) {
-			if (appliedRecord && value.kind === 'call') return ret;
+			if (record?.generic && value.kind === 'call') return ret;
 			return concrete?.specializeRecordFields(node.symbol.returnType) ?? ret;
 		}
 		function checkValue(value: Node | undefined) {
@@ -2296,7 +2297,7 @@ export function checker({
 					: resolve(value);
 				return checkLocalRecordReturn(value, expectedRecord(value), actual);
 			}
-			const type = concrete && appliedRecord && value.kind === 'data'
+			const type = concrete && value.kind === 'data' && specializeLiteral
 				? concrete.specializeRecordFields(concrete.resolveType(value)) : resolve(value);
 			if (type && !isTypeParam(type) && !canAssign(ret, type) && !branchesFit(value, ret, resolve))
 				returnTypeError(value, ret, type);
