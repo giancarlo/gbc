@@ -995,6 +995,21 @@ extend Grid (r: Int32, c: Int32): own Grid { [ cells = Buffer<Float32>(r*c) ] };
 		checkTargets(a, 'read = <T>(x:T,b:[Void,T,Bool]):T { x }; main { read(1,[2,true]) >> out }', '1');
 	});
 
+	s.test('implicit generic record results from source and standalone bundles across targets', a => {
+		for (const dependency of ['box.gb', 'box.gbm'])
+			checkTargets(a, `#importmap { @lib = './${dependency}'; }
+(Box) = @lib;
+main { b=Box<Int32>(); b.n >> out }`, '0', cwd => {
+				const file = join(cwd, 'box.gb');
+				writeFileSync(file, `export type Box<T> = [x:Array<T>,n:Int32];
+extend Box <T>():own Box<T> { [x=Array<T>(0),n=0] };`);
+				if (dependency === 'box.gbm') {
+					execFileSync(process.execPath, [executable, 'library', 'box.gb'], { cwd });
+					unlinkSync(file);
+				}
+			});
+	});
+
 	s.test('explicit generic record constructors across targets', a => {
 		checkTargets(a, `type Box<T> = [x:Array<T>,n:Int32];
 extend Box <T>():own Box<T> { [x=Array<T>(0),n=0] };

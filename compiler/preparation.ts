@@ -450,7 +450,7 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 				const members: Record<string, Symbol> = {};
 				items.forEach((it, i) => {
 					const key =
-						it.kind === 'propdef' && it.label ? text(it.label) : String(i);
+						it.kind === 'propdef' && it.label ? it.symbol.name : String(i);
 					members[key] = {
 						kind: 'variable',
 						name: key,
