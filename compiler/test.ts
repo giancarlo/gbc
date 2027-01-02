@@ -3934,6 +3934,14 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 	s.test('Generic record parameters preserve labels and specialize each field', (a: TestApi) => {
 		const box = 'type Box<T> = [x:T,y:Int32]; read = <T>(b:Box<T>):T { b.x };';
 		const anonymous = 'read = <T>(b:[x:T,y:Int32]):T { b.x };';
+		const tagCall = (parameter: string, argument = parameter) => `
+			type Box<T> = [x:T];
+			type Other<T> = [x:T];
+			type Tag<T> = [id:Int32];
+			read = (b:Tag<${parameter} >):Int32 { b.id };
+			main { b:Tag<${argument} > = [id=1]; read(b) >> out }
+		`;
+		const nested = 'Buffer<Box<Int32> >';
 		const program = Program();
 		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
 			for (const [prefix, message] of [
@@ -3960,7 +3968,9 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 			for (const source of [
 				anonymous + 'main { read([x=1,y=true]) >> out }',
-				'type Tag<T> = [id:Int32]; read = (b:Tag<Int32>):Int32 { b.id }; main { b:Tag<Bool> = [id=1]; read(b) >> out }',
+				tagCall('Int32', 'Bool'),
+				tagCall(nested, 'Buffer<Box<Bool> >'),
+				tagCall(nested, 'Buffer<Other<Int32> >'),
 				'read = <T>(b:[x:T,y:T]):T { b.x }; main { read([x=1,y=true]) >> out }',
 				box + 'type Other<T> = [x:T,y:Int32]; main { b:Other<Int32> = [x=1,y=2]; read(b) >> out }',
 			]) {
@@ -3970,6 +3980,9 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 				a.equal(result.ir, undefined);
 			}
 			for (const [source, expected] of [
+				[tagCall(nested), ['1']],
+				[tagCall('Box<Int32>'), ['1']],
+				[tagCall('Buffer<Int32>'), ['1']],
 				[box + 'main { b:Box<Int32> = [x=1,y=2]; read(b) >> out }', ['1']],
 				[box + 'main { b:Box<Int32> = [x=1,y=2]; b >> read >> out }', ['1']],
 				[anonymous + 'main { read([x=1,y=2]) >> out }', ['1']],
