@@ -1063,7 +1063,7 @@ export function checker({
 		if (type.kind === 'type' && isNumericType(type)) {
 			if (deferredNumericArm(type, args, resolve)) return;
 			const arm = resolveConstructor(node, resolve);
-			if (!arm && threadArgCount && hasNumericCandidate(type, args)) checkScalarCtorArg(type, node, resolve);
+			if (!arm && threadArgCount) checkScalarCtorArg(type, node, resolve);
 			if (arm && resolve === resolver) checkedConstructors.add(node);
 			return arm;
 		}

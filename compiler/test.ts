@@ -5070,6 +5070,25 @@ main { x = 2.5; ${call} >> out }`);
 		}
 	});
 
+	s.test('specialized numeric thread casts reject nonnumeric carriers before lowering', (a: TestApi) => {
+		const source = (type: string, input: string) =>
+			`read = <T>(s: T): ${type} { s -> ${type}() }; main { read(${input}) >> out }`;
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const type of ['Float32', 'Float64']) {
+				const result = program.compile(source(type, 'false'), { target });
+				a.equalValues(result.errors.map(e => e.message), [`Cannot convert "Bool" to "${type}"`]);
+				a.ok(!result.bytes && !result.ir);
+			}
+			const valid = program.compile(source('Float32', '1'), { target });
+			a.equalValues(valid.errors, []);
+			if (target === 'wasm') {
+				a.assert(valid.bytes);
+				a.ok(WebAssembly.validate(valid.bytes));
+			} else a.assert(valid.ir);
+		}
+	});
+
 	s.test('numeric thread stages convert the carrier once and reject invalid arguments', (a: TestApi) => {
 		for (const debug of [false, true]) {
 			const program = Program({ debug });
