@@ -1339,7 +1339,8 @@ export ok = (n: Int32): Int32 { n };`);
 					a.assert(result.ir);
 					if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
 					compileObject(result.ir, '-mtriple=' + host.target, artifact + '.o');
-					for (const flags of [[], ['-DFALLBACK', '-Wl,--wrap=syscall']]) {
+					const fallback = ['-DFALLBACK', '-Wl,--wrap=syscall'];
+					for (const flags of [[], fallback, [...fallback, '-DNO_GROUP'], [...fallback, '-DNO_PIDFD'], ['-DNO_SOCKET', '-Wl,--wrap=socketpair']]) {
 						execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc', ...flags, '-o', artifact]);
 						const env = { ...process.env, VALUE: 'parent' };
 						a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 10000 }), 'ok');
@@ -1351,10 +1352,55 @@ export ok = (n: Int32): Int32 { n };`);
 		}
 	});
 
+	s.test('process launch fails safely without pidfd or group support', (a: TestApi) => {
+		if (process.platform !== 'linux') a.ok(true);
+		else {
+			const cwd = mkdtempSync(join(process.cwd(), '.gbc-process-limited-'));
+			try {
+				const host = nativeToolchain('linux', process.arch);
+				const helper = new URL('../../cli/test-process.c', import.meta.url).pathname;
+				const artifact = join(cwd, 'process');
+				execFileSync(host.command, [...host.args, '-DPROBE', helper, '-o', join(cwd, 'probe')]);
+				for (const missing of ['NO_PIDFD', 'NO_GROUP']) {
+					const source = `main {
+						args = Buffer<String>(1);
+						set(args,0,'marker');
+						@process.spawn([managedGroup=true,path='/usr/bin/touch',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+							>> Child { 'unexpected' >> out } | Unsupported { 'unsupported' >> out } | InvalidRange { 'invalid' >> out } | IoError { 'io' >> out } | OutOfMemory { 'oom' >> out };
+						@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+							>> (child: own Child) {
+								${missing === 'NO_PIDFD' ? `
+									@process.watch(child) >> NativeHandle { 'watch' >> out } | Unsupported { 'missing' >> out } | IoError { 'io' >> out } | OutOfMemory { 'oom' >> out };
+									@process.signal(child,15) >> Int32 { 'sent' >> out } | Unsupported { 'missing' >> out } | Closed { 'closed' >> out } | InvalidRange { 'invalid' >> out } | IoError { 'io' >> out };
+								` : ''}
+								@process.wait(child) >> (r: @process.Exited) { r.code >> out } | (r: @process.Signaled) { 'signal' >> out } | Error { 'error' >> out }
+							} | Error { 'failed' >> out }
+					}`;
+					const result = Program().compile(source, { target: 'llvm', nativeOS: 'linux' });
+					a.equalValues(result.errors, []);
+					a.assert(result.ir);
+					if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
+					compileObject(result.ir, '-mtriple=' + host.target, artifact + '.o');
+					execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc,--wrap=syscall', '-DFALLBACK', '-DLIMITED', '-D' + missing, '-o', artifact]);
+					const env = { ...process.env, VALUE: 'parent' };
+					a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 10000 }),
+						missing === 'NO_PIDFD' ? 'unsupportedmissingmissing0' : 'unsupported0');
+					a.ok(!existsSync(join(cwd, 'marker')));
+				}
+			} finally {
+				rmSync(cwd, { recursive: true, force: true });
+			}
+		}
+	});
+
 	s.test('process operations are disabled outside native Linux', (a: TestApi) => {
 		const source = `main {
-			@process.spawn([path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
-				>> (c: own Child) { @process.status(c) >> (r: @process.Running) { 'running' >> out }
+			@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+				>> (c: own Child) {
+					@process.watch(c) >> NativeHandle { 'watch' >> out } | Error { 'error' >> out };
+					@process.signal(c,15) >> Int32 { 'sent' >> out } | Error { 'error' >> out };
+					@process.signalGroup(c,15) >> Int32 { 'sent' >> out } | Error { 'error' >> out };
+					@process.status(c) >> (r: @process.Running) { 'running' >> out }
 					| (r: @process.Exited) { 'exit' >> out } | (r: @process.Signaled) { 'signal' >> out } | Error { 'error' >> out };
 					@process.wait(c) >> (r: @process.Exited) { 'exit' >> out }
 					| (r: @process.Signaled) { 'signal' >> out } | Error { 'error' >> out } }
@@ -1368,7 +1414,7 @@ export ok = (n: Int32): Int32 { n };`);
 				a.equalValues(result.errors, []);
 				if (target === 'llvm') {
 					a.assert(result.ir);
-					a.ok(!/@(fork|waitpid|execve)\b/.test(result.ir));
+					a.ok(!/@(fork|waitpid|execve|setsid|syscall|gb\.watch|gb\.signal)\b/.test(result.ir));
 					continue;
 				}
 				const linked = join(directory, 'disabled.wasm');

@@ -28,7 +28,7 @@ export readSignal = (source: NativeHandle): own SignalResult {
 
 export type Options = [
 	path: String, args: Buffer<String>, cwd: String,
-	inheritEnvironment: Bool, environment: Buffer<String>
+	inheritEnvironment: Bool, environment: Buffer<String>, managedGroup: Bool
 ];
 export type Running = [running: Bool];
 export type Exited = [code: Int32];
@@ -37,7 +37,7 @@ export type Signaled = [signal: Int32];
 type SpawnResult = Child | Unsupported | InvalidRange | OutOfMemory | IoError;
 type Result = Exited | Signaled | Unsupported | IoError;
 
-external spawnHost: (path: String, args: Buffer<String>, cwd: String, env: Buffer<String>, inherit: Int32): own SpawnResult;
+external spawnHost: (path: String, args: Buffer<String>, cwd: String, env: Buffer<String>, inherit: Int32, managed: Int32): own SpawnResult;
 external waitHost: (child: Child, flags: Int32): Int32;
 
 hasSeparator = (entry: String, start: Int32, end: Int32): Bool {
@@ -62,7 +62,7 @@ environmentMode = (options: Options): Int32 {
 };
 
 export spawn = (options: Options): own SpawnResult {
-	spawnHost(options.path, options.args, options.cwd, options.environment, environmentMode(options))
+	spawnHost(options.path, options.args, options.cwd, options.environment, environmentMode(options), options.managedGroup ? 1 : 0)
 };
 
 exited = (n: Int32): own Exited { [code = n / 256] };
@@ -79,3 +79,19 @@ export wait = (child: Child): own Result { result(waitHost(child,0)) };
 export status = (child: Child): own Running | Result {
 	waitHost(child,1) >> (n: Int32): own Running | Result { n == -2 ? running() : result(n) }
 };
+
+type WatchResult = NativeHandle | CellError | IoError;
+type Delivery = Int32 | Unsupported | Closed | InvalidRange | IoError;
+external watchHost: (child: Child): own WatchResult;
+external signalHost: (child: Child, number: Int32, group: Int32): Int32;
+
+export watch = (child: Child): own WatchResult { watchHost(child) };
+
+deliver = (child: Child, number: Int32, group: Int32): own Delivery {
+	signalHost(child,number > 0 && number <= 64 ? number : -1,group) >> (n: Int32): own Delivery {
+		n == 0 ? n : n == -1 ? Unsupported() : n == -2 ? Closed() : n == -4 ? InvalidRange() : IoError()
+	}
+};
+
+export signal = (child: Child, number: Int32): own Delivery { deliver(child,number,0) };
+export signalGroup = (child: Child, number: Int32): own Delivery { deliver(child,number,1) };

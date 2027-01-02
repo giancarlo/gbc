@@ -1612,6 +1612,10 @@ ${members.join('\n')}
 			return value('double', `call double @gb.clock(i32 ${id})`);
 		}
 
+		function acquisitionEnabled(name: Acquisition, enabled: boolean) {
+			return enabled && (name === 'pipeHost' || !entry?.testMode);
+		}
+
 		function emitAcquisition(node: Node, enabled: boolean, name: Acquisition, args: readonly Value[]): Value {
 			const result = shape(facts?.types.get(node), node);
 			const variant = (name: string) => result.variants?.find(item => item.heap?.name === name)?.heap ?? unsupported(node);
@@ -1637,24 +1641,26 @@ ${members.join('\n')}
 			}
 
 			if (name === 'spawnHost') {
-				const [path, argv, cwd, env, inherit] = args;
-				if (!path || !argv || !cwd || !env || !inherit) return unsupported(node);
+				const [path, argv, cwd, env, inherit, managed] = args;
+				if (!path || !argv || !cwd || !env || !inherit || !managed) return unsupported(node);
 				useNativePath();
-				runtime.add('declare ptr @__errno_location()').add(childRuntime);
-				runtime.add('declare i32 @pipe2(ptr, i32)');
+				runtime.add(nativeHandle).add(nativeFcntl).add('declare ptr @__errno_location()').add(childRuntime);
 				runtime.add('declare i64 @read(i32, ptr, i64)').add('declare i64 @write(i32, ptr, i64)');
-				runtime.add(nativeOpen).add(nativeFcntl).add(launchRuntime(nativePath, closeOnExec));
+				runtime.add('declare i32 @pipe2(ptr, i32)');
+				runtime.add(nativeOpen).add(launchRuntime(nativePath, closeOnExec));
 				function launchError(pid: string) {
 					const error = (kind: string) => fallibleError(node, variant(kind), result);
 					const memory = () => staticOom(node, oom);
-					const io = () => error('IoError');
+					const unsupportedLaunch = () => error('Unsupported');
+					const ioError = () => error('IoError');
+					const io = () => branch(register(`icmp eq i32 ${pid}, -1`), unsupportedLaunch, ioError, node, result);
 					const failure = () => branch(register(`icmp eq i32 ${pid}, -4`), memory, io, node, result);
 					return branch(register(`icmp eq i32 ${pid}, -2`), () => error('InvalidRange'), failure, node, result);
 				}
-				const child = allocate(variant('Child'), 8, 0, 0, '@gb.drop.child', true);
+				const child = allocate(variant('Child'), 16, 0, 0, '@gb.drop.child', true);
 				return acquire(child, [], () => {
 					const slot = payload(child.operand);
-					const pid = register(`call i32 @gb.spawn(ptr ${path.operand}, ptr ${payload(argv.operand)}, i32 ${length(argv)}, ptr ${cwd.operand}, i32 ${length(cwd)}, ptr ${payload(env.operand)}, i32 ${length(env)}, i32 ${inherit.operand})`);
+					const pid = register(`call i32 @gb.spawn(ptr ${path.operand}, ptr ${payload(argv.operand)}, i32 ${length(argv)}, ptr ${cwd.operand}, i32 ${length(cwd)}, ptr ${payload(env.operand)}, i32 ${length(env)}, i32 ${inherit.operand}, i32 ${managed.operand}, ptr ${slot})`);
 					instruction(`store i32 ${pid}, ptr ${slot}`);
 					return branch(register(`icmp sgt i32 ${pid}, 0`), () => track(child), () => {
 						instruction(`call void @gb.release(ptr ${child.operand})`);
@@ -1670,9 +1676,11 @@ ${members.join('\n')}
 				runtime.add('declare ptr @__errno_location()');
 				const error = (kind: string) => fallibleError(node, variant(kind), result);
 				function failed(fd: string): Value {
+					const failure = () => error('IoError');
+					const missing = () => error('Unsupported');
+					if (name === 'watchHost') return branch(register(`icmp eq i32 ${fd}, -1`), missing, failure, node, result);
 					if (name !== 'tryLockHost') return { type: 'i32', operand: fd };
 					const busy = () => error('Busy');
-					const failure = () => error('IoError');
 					const io = () => branch(register(`icmp eq i32 ${fd}, -5`), busy, failure, node, result);
 					return branch(register(`icmp eq i32 ${fd}, -2`), () => error('InvalidRange'), io, node, result);
 				}
@@ -1680,6 +1688,10 @@ ${members.join('\n')}
 					const source = name === 'signalsHost' ? '' : payload(input.operand);
 					let fd: string;
 					switch (name) {
+						case 'watchHost':
+							runtime.add(nativeFcntl).add(childRuntime);
+							fd = register(`call i32 @gb.watch(ptr ${source})`);
+							break;
 						case 'signalsHost':
 							runtime.add(nativeSignalOwner).add(nativeSignalMask).add(nativeSignals);
 							fd = register(`call i32 @gb.signals(ptr ${cell.operand}, i32 ${input.operand}, i32 ${scalarArgument(args[1] ?? unsupported(node), 'i32', node)})`);
@@ -1800,21 +1812,25 @@ ${members.join('\n')}
 			return value('i32', `call i32 @gb.poll(ptr ${payload(handle.operand)}, i32 ${length(handle)}, i32 ${scalarArgument(timeout, 'i32', node)})`);
 		}
 
-		function emitWait(node: Node, handle: Value, flags: Value | undefined): Value {
+		function emitChild(node: Node, handle: Value, args: readonly Value[], signal: boolean): Value {
 			if (entry?.testMode) return { type: 'i32', operand: '-1' };
-			runtime.add('declare ptr @__errno_location()').add(childRuntime);
-			return value('i32', `call i32 @gb.wait(ptr ${payload(handle.operand)}, i32 ${flags?.operand ?? unsupported(node)})`);
+			runtime.add(nativeHandle).add(nativeFcntl).add('declare ptr @__errno_location()').add(childRuntime);
+			const slot = payload(handle.operand);
+			const argument = args[1]?.operand ?? unsupported(node);
+			return value('i32', signal
+				? `call i32 @gb.signal(ptr ${slot}, i32 ${argument}, i32 ${args[2]?.operand ?? unsupported(node)})`
+				: `call i32 @gb.wait(ptr ${slot}, i32 ${argument})`);
 		}
 
 		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, args: readonly Value[]): Value {
 			const [handle] = args;
 			const enabled = target === 'native' && nativeOS === 'linux';
 			if (isAcquisition(name))
-				return emitAcquisition(node, enabled && (name === 'pipeHost' || !entry?.testMode), name, args);
+				return emitAcquisition(node, acquisitionEnabled(name, enabled), name, args);
 			if (!enabled) return { type: 'i32', operand: '-1' };
 			if (!handle) return unsupported(node);
 			runtime.add(referenceRuntime);
-			if (name === 'waitHost') return emitWait(node, handle, args[1]);
+			if (name === 'signalHost' || name === 'waitHost') return emitChild(node, handle, args, name === 'signalHost');
 			if (name === 'updateInterestHost') return updateInterest(node, handle, args);
 			if (name === 'pollHost') return emitPoll(node, handle, args[1]);
 			if (name === 'closeHost') {

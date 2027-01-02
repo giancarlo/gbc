@@ -36,28 +36,112 @@ cached:
   %value = load i32, ptr %status
   ret i32 %value
 }
-define internal void @gb.drop.child(ptr %object) {
-entry:
-  %slot = getelementptr %gb.heap, ptr %object, i32 1
+declare i64 @syscall(i64, ...)
+define internal i32 @gb.watch(ptr %slot) {
+  %field = getelementptr i32, ptr %slot, i32 2
+  %fd = load i32, ptr %field
+  %supported = icmp sge i32 %fd, 0
+  br i1 %supported, label %duplicate, label %missing
+missing:
+  ret i32 %fd
+duplicate:
+  %copy = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 1030, i32 3)
+  %failed = icmp slt i32 %copy, 0
+  %result = select i1 %failed, i32 -3, i32 %copy
+  ret i32 %result
+}
+define internal i32 @gb.send.signal(i32 %fd, i32 %number, i32 %flags) {
+  %rc = call i64 (i64, ...) @syscall(i64 424, i32 %fd, i32 %number, ptr null, i32 %flags)
+  %ok = icmp eq i64 %rc, 0
+  br i1 %ok, label %success, label %failure
+success:
+  ret i32 0
+failure:
+  %errno = call ptr @__errno_location()
+  %code = load i32, ptr %errno
+  switch i32 %code, label %io [ i32 38, label %unsupported i32 22, label %unsupported i32 3, label %gone ]
+unsupported:
+  ret i32 -1
+gone:
+  ret i32 -2
+io:
+  ret i32 -3
+}
+define internal i32 @gb.signal(ptr %slot, i32 %number, i32 %group) {
+  %mode = getelementptr i32, ptr %slot, i32 3
+  %managed = load i32, ptr %mode
+  %allowed = icmp sle i32 %group, %managed
+  %positive = icmp sgt i32 %number, 0
+  %valid = and i1 %allowed, %positive
+  br i1 %valid, label %check, label %invalid
+invalid:
+  ret i32 -4
+check:
   %pid = load i32, ptr %slot
-  %active = icmp sgt i32 %pid, 0
-  br i1 %active, label %check, label %done
+  %reaped = icmp eq i32 %pid, 0
+  %single = icmp eq i32 %group, 0
+  %closed = and i1 %reaped, %single
+  br i1 %closed, label %gone, label %handle
+gone:
+  ret i32 -2
+handle:
+  %field = getelementptr i32, ptr %slot, i32 2
+  %fd = load i32, ptr %field
+  %supported = icmp sge i32 %fd, 0
+  br i1 %supported, label %send, label %missing
+missing:
+  ret i32 %fd
+send:
+  %flags = select i1 %single, i32 0, i32 4
+  %rc = call i32 @gb.send.signal(i32 %fd, i32 %number, i32 %flags)
+  ret i32 %rc
+}
+define internal void @gb.cleanup.child(ptr %slot, i1 %terminate) {
+entry:
+  %pid = load i32, ptr %slot
+  %failed = icmp slt i32 %pid, 0
+  br i1 %failed, label %done, label %cleanup
+cleanup:
+  %field = getelementptr i32, ptr %slot, i32 2
+  %fd = load i32, ptr %field
+  br i1 %terminate, label %signal, label %reap
+signal:
+  %mode = getelementptr i32, ptr %slot, i32 3
+  %managed = load i32, ptr %mode
+  %sent = call i32 @gb.signal(ptr %slot, i32 9, i32 %managed)
+  %success = icmp eq i32 %sent, 0
+  br i1 %success, label %reap, label %check
 check:
   %result = call i32 @gb.wait(ptr %slot, i32 1)
   %running = icmp eq i32 %result, -2
-  br i1 %running, label %stop, label %done
+  br i1 %running, label %stop, label %release
 stop:
   call i32 @kill(i32 %pid, i32 9)
+  br label %reap
+reap:
   call i32 @gb.wait(ptr %slot, i32 0)
+  br label %release
+release:
+  %open = icmp sge i32 %fd, 0
+  br i1 %open, label %close, label %done
+close:
+  call i32 @close(i32 %fd)
   br label %done
 done:
+  ret void
+}
+define internal void @gb.drop.child(ptr %object) {
+  %slot = getelementptr %gb.heap, ptr %object, i32 1
+  call void @gb.cleanup.child(ptr %slot, i1 true)
   ret void
 }`;
 
 export function launchRuntime(nativePath: string, closeOnExec: number) {
 	return `@environ = external global ptr
 declare i32 @fork()
-declare i64 @syscall(i64, ...)
+declare i32 @setsid()
+declare i32 @socketpair(i32, i32, i32, ptr)
+declare i64 @send(i32, ptr, i64, i32)
 declare i32 @sigprocmask(i32, ptr, ptr)
 declare i32 @chdir(ptr)
 declare i32 @execve(ptr, ptr, ptr)
@@ -102,7 +186,7 @@ failure:
 success:
   ret i32 0
 }
-define internal i32 @gb.spawn(ptr %path, ptr %args, i32 %argc, ptr %cwd, i32 %length, ptr %env, i32 %envc, i32 %inherit) {
+define internal i32 @gb.spawn(ptr %path, ptr %args, i32 %argc, ptr %cwd, i32 %length, ptr %env, i32 %envc, i32 %inherit, i32 %managed, ptr %owner) {
 entry:
   %useParent = icmp ne i32 %inherit, 0
   %rejected = icmp slt i32 %inherit, 0
@@ -147,7 +231,7 @@ launch:
   %parent = load ptr, ptr @environ
   %vars = select i1 %useParent, ptr %parent, ptr %envp
   %where = load ptr, ptr %directory
-  %pid = call i32 @gb.launch(ptr %argv, ptr %vars, ptr %where)
+  %pid = call i32 @gb.launch(ptr %argv, ptr %vars, ptr %where, i32 %managed, ptr %owner)
   br label %cleanup
 cleanup:
   %result = phi i32 [ %p, %executable ], [ %a, %arguments ], [ %e, %environment ], [ %d, %copy ], [ %pid, %launch ]
@@ -226,14 +310,22 @@ finish:
 failure:
   ret i1 false
 }
-define internal i32 @gb.launch(ptr %argv, ptr %env, ptr %cwd) {
+define internal i32 @gb.launch(ptr %argv, ptr %env, ptr %cwd, i32 %managed, ptr %owner) {
 entry:
   %fds = alloca [2 x i32]
   %mask = alloca [16 x i64]
   %message = alloca i8
-  %child = alloca [2 x i32]
   %errno = call ptr @__errno_location()
-  %pipe = call i32 @pipe2(ptr %fds, i32 ${closeOnExec})
+  %group = icmp ne i32 %managed, 0
+  br i1 %group, label %managedSetup, label %ordinarySetup
+ordinarySetup:
+  %errors = call i32 @pipe2(ptr %fds, i32 ${closeOnExec})
+  br label %channel
+managedSetup:
+  %duplex = call i32 @socketpair(i32 1, i32 ${closeOnExec | 1}, i32 0, ptr %fds)
+  br label %channel
+channel:
+  %pipe = phi i32 [ %errors, %ordinarySetup ], [ %duplex, %managedSetup ]
   %ok = icmp eq i32 %pipe, 0
   br i1 %ok, label %start, label %failure
 start:
@@ -245,6 +337,24 @@ start:
   br i1 %forked, label %setup, label %parent
 setup:
   call i32 @close(i32 %reader)
+  br i1 %group, label %gate, label %descriptors
+gate:
+  %permission = call i64 @read(i32 %writer, ptr %message, i64 1)
+  %denied = icmp slt i64 %permission, 0
+  %why = load i32, ptr %errno
+  %eintr = icmp eq i32 %why, 4
+  %resume = and i1 %denied, %eintr
+  br i1 %resume, label %gate, label %admit
+admit:
+  %granted = icmp eq i64 %permission, 1
+  br i1 %granted, label %session, label %refused
+refused:
+  br i1 %denied, label %report, label %quit
+session:
+  %sid = call i32 @setsid()
+  %createdSession = icmp sgt i32 %sid, 0
+  br i1 %createdSession, label %descriptors, label %report
+descriptors:
   %cloexec = call i64 (i64, ...) @syscall(i64 436, i64 3, i64 4294967295, i64 4)
   %safe = icmp eq i64 %cloexec, 0
   br i1 %safe, label %signals, label %fallback
@@ -281,7 +391,47 @@ quit:
 parent:
   call i32 @close(i32 %writer)
   %created = icmp sgt i32 %pid, 0
-  br i1 %created, label %read, label %abort
+  br i1 %created, label %identity, label %abort
+identity:
+  %opened = call i64 (i64, ...) @syscall(i64 434, i32 %pid, i32 0)
+  %fd = trunc i64 %opened to i32
+  %available = icmp sge i32 %fd, 0
+  %cause = load i32, ptr %errno
+  %missing = icmp eq i32 %cause, 38
+  %errorCode = select i1 %missing, i32 -1, i32 -3
+  %descriptor = select i1 %available, i32 %fd, i32 %errorCode
+  store i32 %pid, ptr %owner
+  %field = getelementptr i32, ptr %owner, i32 2
+  store i32 %descriptor, ptr %field
+  %mode = getelementptr i32, ptr %owner, i32 3
+  store i32 %managed, ptr %mode
+  br i1 %group, label %require, label %read
+require:
+  br i1 %available, label %probe, label %reject
+probe:
+  %test = call i32 @gb.send.signal(i32 %fd, i32 0, i32 4)
+  %supported = icmp eq i32 %test, -2
+  br i1 %supported, label %permit, label %reject
+reject:
+  %reasonCode = phi i32 [ %errorCode, %require ], [ %test, %probe ]
+  %unsupported = icmp eq i32 %reasonCode, -1
+  %failureCode = select i1 %unsupported, i32 -1, i32 -3
+  br label %deny
+permit:
+  store i8 1, ptr %message
+  %sent = call i64 @send(i32 %reader, ptr %message, i64 1, i32 16384)
+  %sendFailed = icmp slt i64 %sent, 0
+  %sendError = load i32, ptr %errno
+  %signal = icmp eq i32 %sendError, 4
+  %retrySend = and i1 %sendFailed, %signal
+  br i1 %retrySend, label %permit, label %sentGate
+sentGate:
+  %allowed = icmp eq i64 %sent, 1
+  br i1 %allowed, label %read, label %deny
+deny:
+  %denial = phi i32 [ %failureCode, %reject ], [ -3, %sentGate ]
+  call i32 @close(i32 %reader)
+  br label %cleanup
 abort:
   call i32 @close(i32 %reader)
   br label %failure
@@ -299,14 +449,10 @@ close:
 launched:
   ret i32 %pid
 cleanup:
-  store i32 %pid, ptr %child
-  br i1 %failed, label %stop, label %reap
-stop:
-  call i32 @kill(i32 %pid, i32 9)
-  br label %reap
-reap:
-  call i32 @gb.wait(ptr %child, i32 0)
-  br label %failure
+  %rcError = phi i32 [ -3, %close ], [ %denial, %deny ]
+  %mustStop = phi i1 [ %failed, %close ], [ false, %deny ]
+  call void @gb.cleanup.child(ptr %owner, i1 %mustStop)
+  ret i32 %rcError
 failure:
   ret i32 -3
 }`;

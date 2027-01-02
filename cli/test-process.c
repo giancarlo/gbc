@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 static int blocked(void) {
@@ -18,10 +19,25 @@ static int blocked(void) {
 }
 
 #ifdef PROBE
+static pid_t controller;
+static void notify(int signal) {
+	kill(controller, SIGTERM);
+}
+
 int main(int argc, char **argv) {
 	assert(!blocked());
 	for (int i = 0; i <= 2; i++) assert(fcntl(i, F_GETFD) >= 0);
 	assert(fcntl(99, F_GETFD) < 0 && errno == EBADF);
+	if (argc == 2 && !strcmp(argv[1], "tree")) {
+		assert(getsid(0) == getpid());
+		controller = getppid();
+		assert(signal(SIGUSR1, notify) != SIG_ERR);
+		pid_t member = fork();
+		assert(member >= 0);
+		if (member) notify(0);
+		alarm(5);
+		for (;;) pause();
+	}
 	if (argc == 2) {
 		assert(!strcmp(argv[1], "pause"));
 		pause();
@@ -70,6 +86,26 @@ long __wrap_syscall(long number, ...) {
 		va_end(args);
 		return __real_syscall(number, fd, buffer, size);
 	}
+	if (number == 434 || number == 424) {
+		va_list args;
+		va_start(args, number);
+		int id = va_arg(args, int);
+		int value = va_arg(args, int);
+		void *info = number == 424 ? va_arg(args, void *) : NULL;
+		int flags = number == 424 ? va_arg(args, int) : 0;
+		va_end(args);
+#ifdef NO_PIDFD
+		assert(number == 434);
+		errno = ENOSYS;
+		return -1;
+#elif defined(NO_GROUP)
+		if (flags) {
+			errno = EINVAL;
+			return -1;
+		}
+#endif
+		return __real_syscall(number, id, value, info, flags);
+	}
 	assert(number == 436);
 	errno = ENOSYS;
 	return -1;
@@ -86,9 +122,27 @@ static int descriptors(void) {
 	return count;
 }
 
-static int before;
+#ifdef NO_SOCKET
+int __wrap_socketpair(int domain, int type, int protocol, int *fds) {
+	errno = EPERM;
+	return -1;
+}
+#endif
+
+static int before, groups;
 
 __attribute__((constructor)) static void setup(void) {
+#ifndef LIMITED
+	int fd = syscall(434, getpid(), 0);
+	int individual = fd >= 0 && syscall(424, fd, 0, NULL, 0) == 0;
+#ifndef NO_SOCKET
+	groups = individual && (!syscall(424, fd, 0, NULL, 4) || errno == ESRCH);
+#endif
+	if (fd >= 0) close(fd);
+	if (groups) assert(!prctl(PR_SET_CHILD_SUBREAPER, 1));
+	assert(!setenv("TEST_PIDFD", individual ? "yes" : "no", 1));
+	assert(!setenv("TEST_GROUP", groups ? "yes" : "no", 1));
+#endif
 	assert(dup2(1, 99) == 99);
 	sigset_t set;
 	sigemptyset(&set);
@@ -101,6 +155,10 @@ __attribute__((destructor)) static void verify(void) {
 	assert(blocked() && fcntl(99, F_GETFD) >= 0);
 	assert(!strcmp(getenv("VALUE"), "parent"));
 	assert(!access("./probe", X_OK));
+	for (int i = 0; groups && i < 6; i++) {
+		int status;
+		assert(wait(&status) > 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+	}
 	assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
 	assert(before == descriptors());
 }
