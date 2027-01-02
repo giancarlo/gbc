@@ -2421,6 +2421,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (own) return compileExpr(arg, fn, target, true);
 			if (drops) return withPipeValue(fn, () => compileInlineView(arg, target, fn, drops));
 		}
+		if (!own && !projection && arg.kind === 'data' && matchesUnionLiteral(arg, target, fn) && !hasHandle(target))
+			return withPipeValue(fn, () => compileData(arg, fn, drops, target, true));
 		if (!own) return compileValueExpr(arg, fn, drops);
 		const inferred = inferType(arg, fn);
 		if (target?.kind !== 'type' || !hasHandle(target)) return compileStored(arg, inferred, fn, drops);
@@ -5372,6 +5374,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (hasHandle(target) || constructorLiteral && matchesRecordFields(items, target)) return target;
 	}
 
+	function matchesUnionLiteral(node: NodeMap['data'], target: Type | undefined, fn: FuncBuilder): target is RecordType {
+		return target?.kind === 'type' && target.family === 'data' &&
+			!evaluatedArguments.get(fn)?.has(node) && matchesRecordFields(dataItems(node), target) &&
+			Object.values(target.members).some(field => field.type && isUnionType(field.type));
+	}
+
 	function matchesRecordFields(items: Node[], target: RecordType) {
 		return items.length === Object.keys(target.members).length &&
 			items.every(item => item.kind === 'propdef' && item.label && Object.hasOwn(target.members, item.symbol.name));
@@ -6346,9 +6354,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		stampErrorData(argNode, parameterType);
 		const target = parameterType;
 		const argType = withPipeValue(fn, () => {
-			if (argNode.kind === 'data' && target.kind === 'type' && target.family === 'data' &&
-				!evaluatedArguments.get(fn)?.has(argNode) && matchesRecordFields(dataItems(argNode), target) &&
-				Object.values(target.members).some(field => field.type && isUnionType(field.type)))
+			if (argNode.kind === 'data' && matchesUnionLiteral(argNode, target, fn))
 				return compileData(argNode, fn, undefined, target, true);
 			return compileExpr(argNode, fn);
 		});

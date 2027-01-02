@@ -9300,6 +9300,25 @@ main {
 		}
 	});
 
+	s.test('non-inlined borrowed records preserve scalar union tags across source and GBM imports', (a: TestApi) => {
+		const library = `export type Opt = [value: Int32 | String];
+export scalar = (o: Opt): Int32 { o.value >> String { 1 } | Int32 { 0 } };`;
+		for (const bundled of [false, true])
+			a.modules({
+				bundles: bundled ? { '/lib.gbm': { entry: '/lib.gb', files: { '/lib.gb': library } } } : undefined,
+				files: {
+					'/lib.gb': library,
+					'/main.gb': `#importmap { @lib = '${bundled ? './lib.gbm' : './lib.gb'}'; }
+main {
+	@lib.scalar([value='foo']) >> out;
+	@lib.scalar([value=7]) >> out
+}`,
+				},
+				entry: '/main.gb',
+				out: ['1', '0'],
+			});
+	});
+
 	s.test('inline record arguments preserve union tags across source and GBM imports', (a: TestApi) => {
 		const library = `export type Other = [v: Bool];
 export type Route = NativeHandle | Other;
