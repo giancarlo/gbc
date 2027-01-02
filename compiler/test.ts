@@ -1,3 +1,4 @@
+import { floatAllocations, floatBenchmark, floatCases, floatIterations, floatTokens } from './test-float.js';
 import { binaryBenchmark, binaryCases, binaryIterations, binaryLabels } from './test-binary.js';
 import { integerBenchmark, integerCases, iterations, literals } from './test-integer.js';
 import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from './test-utf8.js';
@@ -547,7 +548,7 @@ main {
 	read([ value = ${float}(2.5) ]) >> out;
 	read(${float}(3.5)) >> out;
 	increment([ value = 'foo' ]) >> out
-}`, ['0', '2.5', '3.5', '1']);
+}`, float === 'Float64' ? ['0.0', '2.5', '3.5', '1.0'] : ['0', '2.5', '3.5', '1']);
 		});
 	}
 
@@ -3666,7 +3667,7 @@ main { ${calls.join('; ')} }`;
 	] as const) {
 		for (const [expr, resultType, expected, width] of [
 			['Float32(x)', 'Float32', value, 'float'],
-			['Float64(x)', 'Float64', value, 'double'],
+			['Float64(x)', 'Float64', value + '.0', 'double'],
 			['x + Float32(0.0)', 'Float32', value, 'float'],
 			['x > Float32(0.0)', 'Bool', positive, 'float'],
 		] as const) {
@@ -4963,21 +4964,21 @@ extend Float64 (${input}): ${output} { ${output === 'Int32' ? '1' : '1.25'} };`;
 	});
 
 	s.test('numeric constructors dispatch declared arms before scalar conversion', (a: TestApi) => {
-		const source = `extend Float64 (s: String): Float64 { 1.25 };
+		const source = `extend Float64 (b: Bool): Float64 { 1.25 };
 extend Float64 (flag: Bool, x: Float64): Float64 { flag ? x : 0.0 };
 extend Int32 (x: Float64): Int32 { 42 };
 convert = <T>(x: T): Float64 { Float64(x) };
 asInt = (x: Float64): Int32 { Int32(x) };
 main {
-	Float64('1.25') >> out;
-	'thread' -> Float64() >> out;
-	'pipe' >> { Float64($) } >> out;
-	convert('generic') >> out;
+	Float64(true) >> out;
+	false -> Float64() >> out;
+	true >> { Float64($) } >> out;
+	convert(false) >> out;
 	convert(2) >> out;
 	Float64(x = 3.5, flag = true) >> out;
 	asInt(2.5) >> out
 }`;
-		checkBorrowedCall(a, source, ['1.25', '1.25', '1.25', '1.25', '2', '3.5', '42']);
+		checkBorrowedCall(a, source, ['1.25', '1.25', '1.25', '1.25', '2.0', '3.5', '42']);
 		for (const target of ['llvm', 'llvm-wasm'] as const) {
 			const result = Program().compile(source, { target });
 			a.equalValues(result.errors, []);
@@ -5045,7 +5046,7 @@ main { 1.5 -> Int32() >> out; mark() -> Uint32() -> Float64() >> out }`);
 			a.assert(bytes);
 			const output: string[] = [];
 			runWasm(bytes, value => output.push(value));
-			a.equalValues(output, ['1', 'once', '2']);
+			a.equalValues(output, ['1', 'once', '2.0']);
 		}
 	});
 
@@ -5201,9 +5202,8 @@ main { spin(0, 0) >> out }`), ['200000']);
 		a.ok(test.ir);
 	});
 	s.test('LLVM standard output selects the Float64 String arm', (a: TestApi) => {
-		const arm = "extend String (f: Float64): own String { 'value=${f == 3.0}' };";
 		const program = Program();
-		const calls = /call ptr @gb\.fn\.\d+\(double /g;
+		const calls = /call ptr @gb\.fn\.\d+\(double [^,\n)]+\)/g;
 		const fallback = /call i32 @(gb\.format\.float|ftoa)\(/g;
 		for (const target of ['llvm', 'llvm-wasm'] as const) {
 			for (const source of [
@@ -5211,31 +5211,52 @@ main { spin(0, 0) >> out }`), ['200000']);
 				'main { 4.0 >> out }',
 				'pick = (b: Bool): Float64 | Bool { b ? 3.0 : false }; main { pick(true) >> out }',
 			]) {
-				const result = program.compile(arm + source, { target });
+				const result = program.compile(source, { target });
 				a.assert(result.ir);
 				a.equal(result.ir.match(calls)?.length, 1);
 				a.equal(result.ir.match(fallback), null);
 			}
-			const defaults = program.compile(`extend String (f: Float64, n: Int32 = 7): own String { String(n) };
-				main { out(3.0); 4.0 >> out }`, { target });
-			a.assert(defaults.ir);
-			a.equal(defaults.ir.match(/call ptr @gb\.fn\.\d+\(double [^,]+, i32 7\)/g)?.length, 2);
-			const plain = program.compile('main { out(3.0); 4.0 >> out }', { target });
-			a.assert(plain.ir);
-			a.equal(plain.ir.match(fallback)?.length, 2);
-			const mixed = program.compile(arm + 'main { Float32(1.5) >> out; 7 >> out; IoError() >> out; out(3.0) }', { target });
+			const mixed = program.compile('main { Float32(1.5) >> out; 7 >> out; IoError() >> out; out(3.0) }', { target });
 			a.assert(mixed.ir);
 			a.equal(mixed.ir.match(fallback)?.length, 1);
 			a.equal(mixed.ir.match(calls)?.length, 1);
 		}
 		const files = Program({ sys: {
-			readFile: () => arm + '#test { out(3.0); 4.0 >> out } export target = (): Int32 { 5 }',
+			readFile: () => '#test { out(3.0); 4.0 >> out } export target = (): Int32 { 5 }',
 			readBytes: () => new Uint8Array(),
 		} });
 		const test = files.compileFile('/main.gb', { target: 'llvm', testMode: true });
 		a.assert(test.ir);
 		a.equal(test.ir.match(calls)?.length, 2);
 		a.equal(test.ir.match(/call void @gb\.test\.output\(/g)?.length, 2);
+	});
+
+	s.test('LLVM Float64 output without a standard String arm uses defaults or host formatting', (a: TestApi) => {
+		const index = 'export out = (f: Float64) { out_buffer(String(f)) };';
+		const bundle = buildStdlibBundle('/index.gb', '/test.gb', {
+			readFile: path => path === '/index.gb' ? index : 'export verify = (n: Int32) { n };',
+			readBytes(path) { throw new Error(path); },
+		});
+		try {
+			const arm = "extend String (f: Float64): own String { 'value=${f == 3.0}' };";
+			const program = createCompiler(bundle).Program();
+			const fallback = /call i32 @(gb\.format\.float|ftoa)\(/g;
+			for (const target of ['llvm', 'llvm-wasm'] as const) {
+				const custom = program.compile(arm + 'main { out(3.0); 4.0 >> out }', { target });
+				a.assert(custom.ir);
+				a.equal(custom.ir.match(/call ptr @gb\.fn\.\d+\(double /g)?.length, 2);
+				a.equal(custom.ir.match(fallback), null);
+				const defaults = program.compile(`extend String (f: Float64, n: Int32 = 7): own String { String(n) };
+					main { out(3.0); 4.0 >> out }`, { target });
+				a.assert(defaults.ir);
+				a.equal(defaults.ir.match(/call ptr @gb\.fn\.\d+\(double [^,]+, i32 7\)/g)?.length, 2);
+				const plain = program.compile('main { out(3.0); 4.0 >> out }', { target });
+				a.assert(plain.ir);
+				a.equal(plain.ir.match(fallback)?.length, 2);
+			}
+		} finally {
+			createCompiler(packagedStdlib);
+		}
 	});
 
 	s.test('Bundled Float64 String arm handles standard output but not raw strings', (a: TestApi) => {
@@ -5391,7 +5412,7 @@ main {
 		a.assert(wasm.bytes);
 		const output: string[] = [];
 		runWasm(wasm.bytes, chunk => output.push(chunk));
-		a.equalValues(output, ['28', '2']);
+		a.equalValues(output, ['28', '2.0']);
 		const unchanged = snapshotGraph(first.ast);
 		a.equal(compileLlvm(first.ast), first.ir);
 		a.equalValues(unchanged(), []);
@@ -7205,7 +7226,7 @@ main { recursive(2) >> out; generic(2) >> out }`);
 			runWasm(result.bytes, value => output.push(value));
 			a.equal(output.join(''), 'error');
 		}
-		a.equalValues(runEmissionProgram(a, 'main { 0.0 >> @math.cos >> out }'), ['1']);
+		a.equalValues(runEmissionProgram(a, 'main { 0.0 >> @math.cos >> out }'), ['1.0']);
 	});
 
 	s.test('Child and TCP roles are opaque, distinct and preserved through ownership and dispatch', (a: TestApi) => {
@@ -9759,6 +9780,20 @@ main {
 		a.ok(Program().compile('main { x: IntegerResult = 0; x >> out }').errors.length > 0);
 	});
 
+	s.test('Float64 parses complete strings and prints round-tripping GB literals', (a: TestApi) => {
+		const { main, cases, expected } = floatCases();
+		const sys = {
+			readFile: (path: string) => path.endsWith('cases.gb') ? cases : main,
+			readBytes: () => new Uint8Array(),
+		};
+		const result = Program({ sys }).compileFile('/main.gb');
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		let output = '';
+		runWasm(result.bytes, text => output += text);
+		a.equal(output, expected);
+	});
+
 	s.test('parseInteger parses complete byte ranges and round trips exact tagged values', (a: TestApi) => {
 		const { sys, expected } = integerCases();
 		const result = Program({ sys }).compileFile('/main.gb');
@@ -9799,9 +9834,10 @@ main {
 	});
 
 	([
+		['Float64', floatBenchmark, floatIterations, floatTokens, 'parses', floatAllocations],
 		['parseInteger', integerBenchmark, iterations, literals, 'parses'],
 		['binary fields', binaryBenchmark, binaryIterations, binaryLabels, 'fields'],
-	] as const).forEach(([name, source, count, labels, unit]) => s.test(`${name} direct Wasm benchmark`, (a: TestApi) => {
+	] as const).forEach(([name, source, count, labels, unit, allocations]) => s.test(`${name} direct Wasm benchmark`, (a: TestApi) => {
 		const result = Program().compile(source);
 		a.equalValues(result.errors, []);
 		a.assert(result.bytes);
@@ -9815,7 +9851,7 @@ main {
 				const rate = Math.round(count * 1000 / (performance.now() - start));
 				const report = `wasm ${labels[index++]}: ${rate} ${unit}/s, ${counters[1]} allocations`;
 				console.log(report);
-				a.equal(counters[1], 0, report);
+				a.equal(counters[1], count * (allocations?.[index - 1] ?? 0), report);
 			}
 		});
 		const counters = new Uint32Array(exports.memory.buffer, probeOffset, 4);
@@ -12547,7 +12583,7 @@ main { a = Array<Int32>(1); a >> forward >> consume >> out }`,
 			expected: 'Cannot convert',
 		});
 		compileError({
-			src: `main { Float64('x') >> out }`,
+			src: `main { Float64(false) >> out }`,
 			expected: 'Cannot convert',
 		});
 		expr({
@@ -14761,7 +14797,7 @@ main { b = mk(9); s = runtime.stack(b); length(s) >> out; reduce(s, '', appendNa
 			pre: `fdiv = (a: Float64, b: Float64): Float64 { a / b }`,
 			src: `fdiv(7.5, 2.5)`,
 			ast: `(call :fdiv (, 7.5 2.5))`,
-			out: ['3'],
+			out: ['3.0'],
 		});
 		compileError({
 			src: `f = (n: Int32): Int32 { n + 1; next 2; }; main { f(3) >> out }`,
@@ -15071,7 +15107,7 @@ main { b=Box<Int32>(); b.x >> out }`,
 				pre: `dfold = <T, A>(t: T, acc: A, f: (A, A): A): A { t >> (h, r) { length(r) == 0 ? f(acc, h) : dfold(r, f(acc, h), f) } }; addF = (a: Float64, b: Float64): Float64 { a + b }`,
 				src: `dfold([1.5, 2.5, 3.5], 0.5, addF)`,
 				ast: `(call :dfold (, (data (, 1.5 2.5 3.5)) 0.5 :addF))`,
-				out: ['8'],
+				out: ['8.0'],
 			});
 			rule({
 				p: 'A generic may recurse on a value with a fixed type — it monomorphizes once and self-calls, terminating at runtime like any recursion (termination is not proven, mirroring non-generic recursion). Type-reducing recursion (`dfold` above) still unrolls per level.',

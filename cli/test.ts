@@ -1,3 +1,5 @@
+import { wasmRuntime } from './llvm-wasm-runtime.js';
+import { floatAllocations, floatBenchmark, floatCases, floatIterations, floatTokens } from '../compiler/test-float.js';
 import { binaryBenchmark, binaryCases, binaryIterations, binaryLabels } from '../compiler/test-binary.js';
 import { integerBenchmark, integerCases, iterations, literals } from '../compiler/test-integer.js';
 import { throws } from 'node:assert/strict';
@@ -128,7 +130,7 @@ long testwrite(int fd, const char *bytes, size_t size) {
 	}
 }
 
-function benchmark(a: TestApi, wasm: boolean, source: string, countPerRun: number, labels: string[], unit: string) {
+function benchmark(a: TestApi, wasm: boolean, source: string, countPerRun: number, labels: string[], unit: string, allocationsPerRun?: number[]) {
 	const target = wasm ? 'llvm-wasm' : 'llvm';
 	const { errors, ir } = Program().compile(source, { target });
 	a.equalValues(errors, []);
@@ -142,15 +144,18 @@ function benchmark(a: TestApi, wasm: boolean, source: string, countPerRun: numbe
 		const triple = wasm ? 'wasm32-unknown-unknown' : native.target;
 		compileObject(ir.replace(/@(calloc|write|isatty)\b/g, '@test$1'), `-mtriple=${triple}`, object, wasm);
 		if (wasm) {
-			execFileSync('wasm-ld', ['--no-entry', '--export=main', '--allow-undefined', object, '-o', artifact]);
+			const runtime = join(directory, 'runtime.o');
+			compileObject(wasmRuntime + `
+declare void @allocationProbe()
+define ptr @testcalloc(i64 %count, i64 %size) {
+  call void @allocationProbe()
+  %data = call ptr @calloc(i64 %count, i64 %size)
+  ret ptr %data
+}`, `-mtriple=${triple}`, runtime, true);
+			execFileSync('wasm-ld', ['--no-entry', '--export=main', '--allow-undefined', object, runtime, '-o', artifact]);
 			let start = 0, allocations = 0;
 			const env = {
-				fflush: () => 0,
-				free() {},
-				testcalloc() {
-					allocations++;
-					return memory.grow(1) * 65536;
-				},
+				allocationProbe() { allocations++; },
 				out_buffer(pointer: number, length: number) {
 					const text = Buffer.from(memory.buffer, pointer, length).toString();
 					if (text === '<') {
@@ -197,7 +202,7 @@ long testwrite(int fd, const char *bytes, size_t size) {
 		results.forEach(([ms, count], i) => {
 			const report = `${target} ${labels[i]}: ${Math.round(countPerRun * 1000 / ms)} ${unit}/s, ${count} allocations`;
 			console.log(report);
-			a.equal(count, 0, report);
+			a.equal(count, countPerRun * (allocationsPerRun?.[i] ?? 0), report);
 		});
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
@@ -894,6 +899,7 @@ long testwrite(int fd, const char *bytes, size_t size) {
 	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
 	function benchmarks(wasm: boolean) {
 		const target = wasm ? 'LLVM Wasm' : 'native';
+		s.test(`Float64 ${target} benchmark`, a => benchmark(a, wasm, floatBenchmark, floatIterations, floatTokens, 'parses', floatAllocations));
 		s.test(`parseInteger ${target} benchmark`, a => benchmark(a, wasm, integerBenchmark, iterations, literals, 'parses'));
 		s.test(`binary fields ${target} benchmark`, a => benchmark(a, wasm, binaryBenchmark, binaryIterations, binaryLabels, 'fields'));
 	}
@@ -927,6 +933,11 @@ long testwrite(int fd, const char *bytes, size_t size) {
 			rmSync(directory, { recursive: true, force: true });
 		}
 	}
+
+	s.test('Float64 decimal literals and errors across targets', a => {
+		const { main, cases, expected } = floatCases();
+		checkTargets(a, main, expected, cwd => writeFileSync(join(cwd, 'cases.gb'), cases));
+	});
 
 	s.test('parseInteger exact results, errors and recovery across targets', a => {
 		const { sys, expected } = integerCases();
@@ -1271,11 +1282,6 @@ export ok = (n: Int32): Int32 { n };`);
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-float-'));
 		const result = 'own Float64 | InvalidFloat | NumericOverflow';
 		const extension = `
-type InvalidFloat = Error;
-extend Float64 (s: String): ${result} {
-	'!' >> out;
-	next s == 'bad' ? InvalidFloat() : s == 'large' ? NumericOverflow([operation = 'float']) : 1.25
-};
 export fromSource = (s: String): ${result} { Float64(s) };`;
 		const imported = `
 export convert = <T>(s: T): ${result} { Float64(s) };
@@ -1286,7 +1292,7 @@ export recurse = (s: String, n: Int32): ${result} {
 		const main = `lib = @.lib;
 extend Float64 (b: Bool): Float64 { b ? 3.5 : 0.0 };
 main {
-	${calls.flatMap(call => ["'ok'", "'bad'", "'large'"].map(value =>
+	${calls.flatMap(call => ["'1.25'", "'bad'", "'1e999'"].map(value =>
 		`${call.replace('ARG', value)} >> Float64 { $ >> out } | InvalidFloat { 'I' >> out } | NumericOverflow { 'O' >> out };`)).join('\n')}
 	Float64(2) >> out;
 	Float64(true) >> out
@@ -1297,7 +1303,9 @@ main {
 		};
 		try {
 			const bundle = buildStdlibBundle(join(root, 'index.gb'), join(root, 'test.gb'), {
-				readFile: path => readFileSync(path, 'utf8') + (path.endsWith('/index.gb') ? extension : ''),
+				readFile: path => readFileSync(path, 'utf8').replace(
+					`extend Float64 (s: String): ${result} {`, "$& '!' >> out; next",
+				) + (path.endsWith('/index.gb') ? extension : ''),
 				readBytes: path => readFileSync(path),
 			});
 			const compiler = createCompiler(bundle);
@@ -1308,7 +1316,7 @@ main {
 				const compiled = compiler.Program({ sys }).compileFile('/main.gb', { target });
 				a.equalValues(compiled.errors, []);
 				const artifact = join(directory, target);
-				const expected = '!1.25!I!O'.repeat(calls.length) + '23.5';
+				const expected = '!1.25!I!O'.repeat(calls.length) + '2.03.5';
 				if (target === 'llvm') {
 					a.assert(compiled.ir);
 					buildNative(compiled.ir, artifact);
@@ -3599,7 +3607,7 @@ main {
 	ratio(0.0, 0.0) >> out; (nan != nan) >> out; (nan < 1.0) >> out;
 	0.000001 >> out; 0.0000001 >> out; 1000000000000000000000.0 >> out; 1000000000000000100.0 >> out
 }`,
-			output: '0.300000011920928960.3000000000000000442949672950-InfinityNaNtruefalse0.0000011e-71e+211000000000000000100',
+			output: '0.300000011920928960.300000000000000044294967295.0-0.0-infinitynantruefalse0.0000011e-71e+211000000000000000100.0',
 		},
 		{
 			name: 'numeric-intrinsics',
@@ -3612,7 +3620,7 @@ main {
 	max(Uint32(-1), Uint32(1)) >> out; min(-9, 3) >> out;
 	bits(Float32(-0.0)) >> out; bits(-0.0) >> out
 }`,
-			output: '32.523-224-InfinityInfinity-InfinityNaN4294967295-921474836489223372036854775808',
+			output: '32.52.03.0-2.02.04.0-infinityinfinity-infinitynan4294967295-921474836489223372036854775808',
 		},
 		{
 			name: 'checked-numerics',
@@ -3955,7 +3963,7 @@ main {
 	less(Float32(1.5), 2.0) >> out; less(Float32(nan), 2.0) >> out
 }`);
 			await execute(process.execPath, [executable, 'build', '--native', '--outdir', directory, path]);
-			a.equal((await execute(join(directory, 'negate'))).stdout, '-2147483648-9223372036854775808-1.5-Infinitytruefalse');
+			a.equal((await execute(join(directory, 'negate'))).stdout, '-2147483648-9223372036854775808-1.5-infinitytruefalse');
 		} finally {
 			rmSync(directory, { recursive: true, force: true });
 		}

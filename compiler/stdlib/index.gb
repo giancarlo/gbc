@@ -377,3 +377,257 @@ extend slice (s: String, start: Int32, end: Int32): own String | InvalidRange {
 	start < 0 || start > end || end > length(s) || !textBoundary(s,start) || !textBoundary(s,end)
 		? InvalidRange() : copyText(s,start,end)
 };
+
+export type InvalidFloat = Error;
+
+limbs = (value: Uint64, size: Int32): own Buffer<Int32> {
+	b = Buffer<Int32>(size);
+	set(b,0,value :> 30 == 0 ? 1 : 2);
+	set(b,1,Int32(value & Uint64(1073741823)));
+	set(b,2,Int32(value :> 30));
+	next b
+};
+
+multiplyAt = (a: var Buffer<Int32>, i: Int32, factor: Int64, carry: Int64): Void {
+	v = Int64(get(a,i)) * factor + carry;
+	set(a,i,Int32(v & Int64(1073741823)));
+	next i < get(a,0) ? multiplyAt(a,i + 1,factor,v :> 30)
+		: v >= 1073741824 ? (set(a,i + 1,Int32(v :> 30)), set(a,0,i + 1)) : set(a,0,i)
+};
+
+multiplySmall = (a: var Buffer<Int32>, n: Int32): Void {
+	multiplyAt(a,1,Int64(n),Int64(0))
+};
+
+smallPower = <T>(base: Int32, n: Int32, acc: T): T {
+	n <= 0 ? acc : smallPower(base,n - 1,acc * base)
+};
+
+scaleLimbs = (a: var Buffer<Int32>, twos: Int32, fives: Int32): Void {
+	twos >= 29 ? (multiplySmall(a,536870912), scaleLimbs(a,twos - 29,fives))
+		: twos > 0 ? (multiplySmall(a,1 <: twos), scaleLimbs(a,0,fives))
+		: fives >= 12 ? (multiplySmall(a,244140625), scaleLimbs(a,0,fives - 12))
+		: multiplySmall(a,smallPower(5,fives,1))
+};
+
+compareAt = (a: Buffer<Int32>, b: Buffer<Int32>, i: Int32): Int32 {
+	i == 0 ? 0 : get(a,i) != get(b,i) ? get(a,i) - get(b,i) : compareAt(a,b,i - 1)
+};
+
+compareLimbs = (a: Buffer<Int32>, b: Buffer<Int32>): Int32 {
+	get(a,0) != get(b,0) ? get(a,0) - get(b,0) : compareAt(a,b,get(a,0))
+};
+
+subtractAt = (a: var Buffer<Int32>, b: Buffer<Int32>, i: Int32, borrow: Int32, top: Int32): Void {
+	d = get(a,i) - (i <= get(b,0) ? get(b,i) : 0) - borrow;
+	word = d & 1073741823;
+	last = word == 0 ? top : i;
+	set(a,i,word);
+	next i == get(a,0) ? set(a,0,last) : subtractAt(a,b,i + 1,d < 0 ? 1 : 0,last)
+};
+
+subtractDigit = (a: var Buffer<Int32>, b: Buffer<Int32>): Int32 {
+	subtractAt(a,b,1,0,1);
+	next 1 + quotientDigit(a,b)
+};
+
+quotientDigit = (a: var Buffer<Int32>, b: Buffer<Int32>): Int32 {
+	compareLimbs(a,b) < 0 ? 0 : subtractDigit(a,b)
+};
+
+binarySignificand = (a: var Buffer<Int32>, b: Buffer<Int32>, n: Int32, value: Uint64, sticky: Bool): Uint64 {
+	v = (value <: 1) | Uint64(quotientDigit(a,b));
+	multiplySmall(a,2);
+	next n > 1 ? binarySignificand(a,b,n - 1,v,sticky)
+		: (compareLimbs(a,b) >> (cmp: Int32) {
+			cmp > 0 || (cmp == 0 && (sticky || (v & Uint64(1)) != 0)) ? v + 1 : v
+		})
+};
+
+doubleNumerator = (a: var Buffer<Int32>, b: Buffer<Int32>, e: Int32, sticky: Bool): Uint64 {
+	multiplySmall(a,2);
+	next normalizedBits(a,b,e - 1,sticky)
+};
+
+normalizedBits = (a: var Buffer<Int32>, b: Buffer<Int32>, e: Int32, sticky: Bool): Uint64 {
+	e > -1022 && compareLimbs(a,b) < 0 ?
+		doubleNumerator(a,b,e,sticky)
+		: (Uint64(e + 1022) <: 52) + binarySignificand(a,b,53,Uint64(0),sticky)
+};
+
+collectDigit = (s: String, i: Int32, a: var Buffer<Int32>, remaining: Int32, d: Int32): Bool {
+	multiplyAt(a,1,Int64(10),Int64(d));
+	next collectDecimal(s,i + 1,a,remaining - 1)
+};
+
+collectDecimal = (s: String, i: Int32, a: var Buffer<Int32>, remaining: Int32): Bool {
+	c = i < length(s) ? Int32(get(s,i)) : 0;
+	next c == 46 || c == 95 ? collectDecimal(s,i + 1,a,remaining)
+		: c < 48 || c > 57 ? false
+		: remaining == 0 ? (c != 48 ? true : collectDecimal(s,i + 1,a,0))
+		: collectDigit(s,i,a,remaining,c - 48)
+};
+
+MidpointDigits = 800;
+ParseLimbCapacity = 128;
+PrintLimbCapacity = 42;
+ExactPowerLimit = 22;
+ShortDecimalLimit = 1000000000000000.0;
+
+exactDecimal = (s: String, first: Int32, digits: Int32, order: Int32): Float64 {
+	a = limbs(Uint64(0),ParseLimbCapacity);
+	b = limbs(Uint64(1),ParseLimbCapacity);
+	sticky = collectDecimal(s,first,a,MidpointDigits);
+	k = order + 1 - min(MidpointDigits,digits);
+	e = max(-1022,(order * 3322) / 1000 + 5);
+	scaleLimbs(a,k - e,k);
+	scaleLimbs(b,e - k,0 - k);
+	next bits(min(normalizedBits(a,b,e,sticky),Uint64(0x7ff0000000000000)))
+};
+
+decimalValue = (s: String, first: Int32, digits: Int32, value: Float64, scale: Int64): Float64 {
+	order = scale + Int64(digits) - 1;
+	next digits == 0 || order < -324 ? 0.0 : order > 308 ? infinity
+		: digits <= 15 && scale >= 0 - ExactPowerLimit && scale <= ExactPowerLimit ?
+			(scale < 0 ? value / smallPower(10,Int32(0 - scale),1.0) : value * smallPower(10,Int32(scale),1.0))
+		: exactDecimal(s,first,digits,Int32(order))
+};
+
+decimalExponent = (s: String, i: Int32, n: Int64): Int64 {
+	d = i >= 0 && i < length(s) ? integerDigit(Int32(get(s,i))) : 16;
+	next i == length(s) ? n : d >= 10 ? Int64(-1)
+		: decimalExponent(s,integerNext(s,i + 1,length(s)),
+			n > 2147483647 + Int64(324) ? n : n * 10 + Int64(d))
+};
+
+finishDecimal = (s: String, i: Int32, first: Int32, digits: Int32, value: Float64, fraction: Int32): Float64 {
+	c = i < length(s) ? Int32(get(s,i)) : 0;
+	sign = length(s) - i > 1 ? Int32(get(s,i + 1)) : 0;
+	start = i == length(s) ? i : i + (sign == 43 || sign == 45 ? 2 : 1);
+	exp = decimalExponent(s,start,Int64(0));
+	next (i == length(s) ? fraction <= 0 : (c != 69 && c != 101) || start == length(s) || exp < 0) ? nan
+		: decimalValue(s,first,digits,value,(sign == 45 ? 0 - exp : exp) - Int64(max(0,fraction)))
+};
+
+scanDecimal = (s: String, i: Int32, first: Int32, digits: Int32, value: Float64, fraction: Int32, required: Bool): Float64 {
+	c = i < length(s) ? Int32(get(s,i)) : 0;
+	d = integerDigit(c);
+	next d < 10 ? scanDecimal(s,i + 1,digits == 0 ? i : first,digits == 0 && d == 0 ? 0 : digits + 1,
+		digits < 15 ? value * 10.0 + Float64(d) : value, fraction < 0 ? -1 : fraction + 1,false)
+		: required ? nan
+		: c == 95 ? scanDecimal(s,i + 1,first,digits,value,fraction,true)
+		: c == 46 && fraction < 0 ? scanDecimal(s,i + 1,first,digits,value,0,true)
+		: finishDecimal(s,i,first,digits,value,fraction)
+};
+
+extend Float64 (s: String): own Float64 | InvalidFloat | NumericOverflow {
+	s == 'infinity' ? infinity : s == '-infinity' ? -infinity : s == 'nan' ? nan
+		: (scanDecimal(s,length(s) > 0 && get(s,0) == 45 ? 1 : 0,0,0,0.0,-1,true) >> (n: Float64) {
+			n != n ? InvalidFloat() : n == infinity ? NumericOverflow([operation = 'Float64'])
+				: copysign(n,get(s,0) == 45 ? -1.0 : 1.0)
+		})
+};
+
+decimalPlaces = (n: Uint64): Int32 {
+	n < 10 ? 1 : 1 + decimalPlaces(n / 10)
+};
+
+writePlaces = (b: var Buffer<Uint8>, n: Uint64, end: Int32, point: Int32): Void {
+	i = end - (end - 1 == point ? 2 : 1);
+	digit = Uint8(48 + Int32(n - n / 10 * 10));
+	next n >= 10 ? (set(b,i,digit),writePlaces(b,n / 10,i,point)) : set(b,i,digit)
+};
+
+decimalText = (digits: Uint64, power: Int32, negative: Bool): own String {
+	count = decimalPlaces(digits);
+	order = power + count - 1;
+	scientific = order < -6 || order >= 21;
+	sign = negative ? 1 : 0;
+	before = scientific ? 1 : max(1,order + 1);
+	after = scientific ? count - 1 : max(1,0 - power);
+	point = sign + before;
+	end = point + (after > 0 ? after + 1 : 0);
+	exponent = Uint64(order < 0 ? 0 - order : order);
+	b = Buffer<Uint8>(end + (scientific ? 2 + decimalPlaces(exponent) : 0));
+	loop >> (i: Int32) {
+		i >= end ? break;
+		set(b,i,Uint8(i < sign ? 45 : i == point ? 46 : 48))
+	};
+	writePlaces(b,digits,scientific || power < 0 ? end : point - power,point);
+	next scientific ? exponentText(b,end,order,exponent) : processString(b)
+};
+
+exponentText = (b: own Buffer<Uint8>, end: Int32, order: Int32, exponent: Uint64): own String {
+	writePlaces(b,exponent,length(b),end);
+	set(b,end,Uint8(101));
+	set(b,end + 1,Uint8(order < 0 ? 45 : 43));
+	next processString(b)
+};
+
+decimalGap = (gap: var Buffer<Int32>, b: Buffer<Int32>, a: Buffer<Int32>): Void {
+	loop >> (i: Int32) {
+		i > get(b,0) ? break;
+		set(gap,i,get(b,i))
+	};
+	subtractAt(gap,a,1,0,1)
+};
+
+shortestDigits = (a: var Buffer<Int32>, b: Buffer<Int32>, margin: var Buffer<Int32>, gap: var Buffer<Int32>,
+	even: Bool, asymmetric: Bool, acc: Uint64, power: Int32, negative: Bool): own String {
+	n = acc * 10 + Uint64(quotientDigit(a,b));
+	decimalGap(gap,b,a);
+	low = compareLimbs(a,margin) < (even ? 1 : 0);
+	multiplySmall(margin,asymmetric ? 2 : 1);
+	high = compareLimbs(gap,margin) < (even ? 1 : 0);
+	up = compareLimbs(a,gap) >> (cmp: Int32) { high && (!low || cmp > 0 || (cmp == 0 && (n & Uint64(1)) != 0)) };
+	multiplySmall(a,10);
+	multiplySmall(margin,asymmetric ? 5 : 10);
+	next n == 0 || (!low && !high) ? shortestDigits(a,b,margin,gap,even,asymmetric,n,power - 1,negative)
+		: trimmedText(up ? n + 1 : n,power,negative)
+};
+
+trimmedText = (n: Uint64, power: Int32, negative: Bool): own String {
+	n / 10 * 10 == n ? trimmedText(n / 10,power + 1,negative) : decimalText(n,power,negative)
+};
+
+binaryOrder = (n: Uint64, e: Int32): Int32 {
+	n < 2 ? e : binaryOrder(n :> 1,e + 1)
+};
+
+intervalText = (m: Uint64, e: Int32, asymmetric: Bool, negative: Bool): own String {
+	power = binaryOrder(m,e) * 30103 / 100000 + 1;
+	a = limbs(m <: 2,PrintLimbCapacity);
+	b = limbs(Uint64(1),PrintLimbCapacity);
+	margin = limbs(Uint64(asymmetric ? 1 : 2),PrintLimbCapacity);
+	gap = Buffer<Int32>(PrintLimbCapacity);
+	scaleLimbs(a,e - 2 - power,0 - power);
+	scaleLimbs(margin,e - 2 - power,0 - power);
+	scaleLimbs(b,2 + power - e,power);
+	next shortestDigits(a,b,margin,gap,(m & Uint64(1)) == 0,asymmetric,Uint64(0),power,negative)
+};
+
+finiteText = (raw: Uint64, negative: Bool): own String {
+	fraction = raw & Uint64(4503599627370495);
+	exponent = Int32((raw :> 52) & Uint64(2047));
+	next intervalText(exponent == 0 ? fraction : fraction | (Uint64(1) <: 52),
+		max(1,exponent) - 1075,exponent > 1 && fraction == 0,negative)
+};
+
+integralDigits = (raw: Uint64): Uint64 {
+	((raw & Uint64(4503599627370495)) | (Uint64(1) <: 52)) :> (1075 - Int32(raw :> 52))
+};
+
+shortText = (x: Float64, negative: Bool, scale: Float64, places: Int32): own String {
+	n = nearest(x * scale);
+	next n >= ShortDecimalLimit ? finiteText(bits(x),negative)
+		: n / scale == x ? decimalText(integralDigits(bits(n)),0 - places,negative)
+		: places == ExactPowerLimit ? finiteText(bits(x),negative) : shortText(x,negative,scale * 10.0,places + 1)
+};
+
+extend String (f: Float64): own String {
+	raw = bits(f);
+	negative = (raw :> 63) != 0;
+	next f != f ? 'nan' : f == infinity ? 'infinity' : f == -infinity ? '-infinity'
+		: f == 0.0 ? (negative ? '-0.0' : '0.0')
+		: abs(f) >= 0.000001 && abs(f) < ShortDecimalLimit ? shortText(abs(f),negative,1.0,0) : finiteText(raw,negative)
+};
