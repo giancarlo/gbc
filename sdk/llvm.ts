@@ -1,3 +1,4 @@
+import { darwinAction, darwinGuard, darwinPipe, darwinQueue, darwinReadSignal, darwinSignals } from './llvm-darwin.js';
 import { childRuntime, launchRuntime } from './llvm-process.js';
 import { allocator, debugTrace, dropBuffer, printString, references as referenceRuntime, testOutput } from './llvm-heap.js';
 import { CompilerError, Flags } from './frontend.js';
@@ -276,7 +277,16 @@ export function compileLlvm<Context extends LlvmAstContext>(
 	output?: CheckedSymbol,
 	target: 'native' | 'wasm32' = 'native',
 	nativeOS?: 'linux' | 'darwin',
+	nativeArch?: 'arm64' | 'x64',
 ): string {
+	const { darwin, errno, errnoDeclaration, closeOnExec, pipeRuntime, nonblockingRuntime, enabledResource } = resourcePlatform(target, nativeOS, nativeArch);
+	function useQueue() {
+		if (darwin) runtime.add(nativeFcntl).add(darwinQueue);
+	}
+	function useChild() {
+		useQueue();
+		runtime.add(nativeHandle).add(nativeFcntl).add(errnoDeclaration).add(childRuntime(darwin));
+	}
 	type Node = AstNode<Context>;
 	type Nodes = AstNodeMap<Context>;
 	const functions = new Map<CheckedSymbol, Function<Context>>();
@@ -1639,7 +1649,6 @@ ${members.join('\n')}
 			const oom = variant('OutOfMemory');
 			if (!enabled) return fallibleError(node, variant('Unsupported'), result);
 			runtime.add(nativeHandle);
-			const closeOnExec = 0o2000000;
 
 			function acquire(box: Value, previous: Value[], success: () => Value): Value {
 				return branch(register(`icmp eq ptr ${box.operand}, null`), () => {
@@ -1679,10 +1688,10 @@ ${members.join('\n')}
 				const [path, argv, cwd, env, inherit, managed] = args;
 				if (!path || !argv || !cwd || !env || !inherit || !managed) return unsupported(node);
 				useNativePath();
-				runtime.add(nativeHandle).add(nativeFcntl).add('declare ptr @__errno_location()').add(childRuntime);
+				useChild();
 				runtime.add('declare i64 @read(i32, ptr, i64)').add('declare i64 @write(i32, ptr, i64)');
-				runtime.add('declare i32 @pipe2(ptr, i32)');
-				runtime.add(nativeOpen).add(nativeNonblocking).add(launchRuntime(nativePath, closeOnExec));
+				runtime.add(pipeRuntime);
+				runtime.add(nativeOpen).add(nonblockingRuntime).add(launchRuntime(nativePath, closeOnExec, darwin));
 				function launchError(pid: string) {
 					const error = (kind: string) => fallibleError(node, variant(kind), result);
 					const memory = () => staticOom(node, oom);
@@ -1711,7 +1720,7 @@ ${members.join('\n')}
 				const input = args[0] ?? unsupported(node);
 				const handle = variant(name === 'bindHost' || name === 'unixBindHost' ? 'Listener' : name === 'connectHost' ? 'Pending' : 'NativeHandle');
 				if (!recordFields(handle).__handle) return unsupported(node);
-				runtime.add('declare ptr @__errno_location()');
+				runtime.add(errnoDeclaration);
 				const error = (kind: string) => fallibleError(node, variant(kind), result);
 				function failed(fd: string): Value {
 					const failure = () => error('IoError');
@@ -1727,11 +1736,14 @@ ${members.join('\n')}
 					let fd: string;
 					switch (name) {
 						case 'watchHost':
-							runtime.add(nativeFcntl).add(childRuntime);
+							useChild();
 							fd = register(`call i32 @gb.watch(ptr ${source})`);
 							break;
 						case 'signalsHost':
-							runtime.add(nativeSignalOwner).add(nativeSignalMask).add(nativeSignals);
+							useQueue();
+							runtime.add(nativeSignalOwner);
+							if (darwin) runtime.add(darwinAction).add(darwinSignals);
+							else runtime.add(nativeSignalMask).add(nativeSignals);
 							fd = register(`call i32 @gb.signals(ptr ${cell.operand}, i32 ${input.operand}, i32 ${scalarArgument(args[1] ?? unsupported(node), 'i32', node)})`);
 							break;
 						case 'tryLockHost':
@@ -1845,14 +1857,14 @@ ${members.join('\n')}
 			pollLayout(node, handle);
 			if (!timeout) return unsupported(node);
 			runtime.add('declare ptr @malloc(i64)');
-			runtime.add('declare ptr @__errno_location()');
-			runtime.add(nativePoll);
+			runtime.add(errnoDeclaration);
+			runtime.add(nativePoll(errno, darwin));
 			return value('i32', `call i32 @gb.poll(ptr ${payload(handle.operand)}, i32 ${length(handle)}, i32 ${scalarArgument(timeout, 'i32', node)})`);
 		}
 
 		function emitChild(node: Node, handle: Value, args: readonly Value[], signal: boolean): Value {
 			if (entry?.testMode) return { type: 'i32', operand: '-1' };
-			runtime.add(nativeHandle).add(nativeFcntl).add('declare ptr @__errno_location()').add(childRuntime);
+			useChild();
 			const slot = payload(handle.operand);
 			const argument = args[1]?.operand ?? unsupported(node);
 			return value('i32', signal
@@ -1862,7 +1874,7 @@ ${members.join('\n')}
 
 		function emitResource(name: NonNullable<CheckedCall<Node>['resource']>, node: Node, args: readonly Value[]): Value {
 			const [handle] = args;
-			const enabled = target === 'native' && nativeOS === 'linux';
+			const enabled = enabledResource(name);
 			if (isAcquisition(name))
 				return emitAcquisition(node, acquisitionEnabled(name, enabled), name, args);
 			if (!enabled) return { type: 'i32', operand: '-1' };
@@ -1886,17 +1898,20 @@ ${members.join('\n')}
 				}
 				case 'finishHost': case 'peerHost': case 'localPortHost':
 					if (entry?.testMode) return { type: 'i32', operand: '-1' };
-					runtime.add('declare ptr @__errno_location()');
+					runtime.add(errnoDeclaration);
 					runtime.add(name === 'localPortHost' ? nativeLocalPort : name === 'peerHost' ? nativePeer : nativeFinish);
 					return value('i32', `call i32 @gb.${name}(i32 ${fd})`);
 				case 'readSignalHost':
-					runtime.add(nativeSignalOwner).add(nativeReadSignal);
-					useTransfer('read');
+					runtime.add(nativeSignalOwner).add(nativeReadSignal(darwin));
+					if (darwin) {
+						useQueue();
+						runtime.add(errnoDeclaration);
+					} else useTransfer('read');
 					return value('i32', `call i32 @gb.readSignal(ptr ${handle.operand}, i32 ${fd})`);
 				case 'checkHost':
 					return value('i32', `select i1 ${register(`icmp eq i32 ${fd}, -1`)}, i32 -2, i32 0`);
 				case 'nonblockingHost':
-					runtime.add(nativeFcntl).add(nativeNonblocking);
+					runtime.add(nativeFcntl).add(nonblockingRuntime);
 					return value('i32', `call i32 @gb.nonblocking(i32 ${fd})`);
 				case 'readIntoHost': case 'writeFromHost':
 					return emitTransfer(name === 'readIntoHost' ? 'read' : 'write', node, fd, args);
@@ -1907,9 +1922,12 @@ ${members.join('\n')}
 
 		function useTransfer(op: 'read' | 'write') {
 			runtime.add(`declare i64 @${op}(i32, ptr, i64)`);
-			runtime.add('declare ptr @__errno_location()');
-			if (op === 'write') runtime.add(nativeSignalMask).add(nativePipeGuard);
-			runtime.add(nativeTransfer(op));
+			runtime.add(errnoDeclaration);
+			if (op === 'write') {
+				if (darwin) runtime.add(darwinAction).add(darwinGuard);
+				else runtime.add(nativeSignalMask).add(nativePipeGuard);
+			}
+			runtime.add(nativeTransfer(op, errno, darwin ? 35 : 11));
 		}
 
 		function emitTransfer(op: 'read' | 'write', node: Node, fd: string, args: readonly Value[]): Value {
@@ -2898,10 +2916,27 @@ ${members.join('\n')}
 function runtimeDefinitions(runtime: Set<string>): string[] {
 	if (runtime.has(nativeOutput)) runtime.delete(emptyFlush);
 	else if (runtime.has(allocator)) runtime.add(emptyFlush);
-	if (runtime.has(nativeHandle)) runtime.add(handleRuntime(runtime.has(nativeUnixCleanup), runtime.has(nativeSignals)));
+	if (runtime.has(nativeHandle)) runtime.add(handleRuntime(runtime.has(nativeUnixCleanup), runtime.has(nativeSignals) || runtime.has(darwinSignals)));
 	const heapPrelude = runtime.delete(referenceRuntime) ? [referenceRuntime] : [];
 	return [...heapPrelude, ...runtime];
 }
+
+function resourcePlatform(target: string, nativeOS?: string, nativeArch?: string) {
+	const darwin = target === 'native' && nativeOS === 'darwin' && nativeArch === 'arm64';
+	const errno = darwin ? '__error' : '__errno_location';
+	const enabledResource = (name: ResourceHost) => target === 'native' && (nativeOS === 'linux' || darwin && darwinResources.has(name));
+	return {
+		darwin, errno, enabledResource, errnoDeclaration: `declare ptr @${errno}()`,
+		closeOnExec: darwin ? 0x1000000 : 0o2000000,
+		pipeRuntime: darwin ? darwinPipe : 'declare i32 @pipe2(ptr, i32)',
+		nonblockingRuntime: nativeNonblocking(darwin ? 4 : nonblocking),
+	};
+}
+
+const darwinResources = new Set<ResourceHost>([
+	'spawnHost', 'takeStreamHost', 'watchHost', 'signalsHost', 'signalHost', 'waitHost', 'readSignalHost',
+	'checkHost', 'closeHost', 'nonblockingHost', 'readIntoHost', 'writeFromHost', 'pollHost', 'updateInterestHost',
+]);
 
 const nativeHandle = 'declare i32 @close(i32)';
 
@@ -2934,9 +2969,9 @@ define internal void @gb.drop.handle(ptr %object) {
 const linuxPoll = { POLLIN: 1, POLLOUT: 4, POLLERR: 8, POLLHUP: 16, POLLNVAL: 32 };
 const pollRequestMask = linuxPoll.POLLIN | linuxPoll.POLLOUT;
 const pollEntryLayout = '{ { i64, i8 }, i32, i32 }';
-const nativePoll = `%gb.pollfd = type { i32, i16, i16 }
+const nativePoll = (errno: string, darwin: boolean) => `%gb.pollfd = type { i32, i16, i16 }
 %gb.pollentry = type ${pollEntryLayout}
-declare i32 @poll(ptr, i64, i32)
+declare i32 @poll(ptr, ${darwin ? 'i32' : 'i64'}, i32)
 define internal i32 @gb.poll(ptr %entries, i32 %length, i32 %timeout) {
 entry:
   %n = zext i32 %length to i64
@@ -3003,14 +3038,15 @@ checked:
   %valid = icmp eq i32 %error, 0
   br i1 %valid, label %wait, label %finish
 wait:
-  %rc = call i32 @poll(ptr %fds, i64 %count, i32 %timeout)
+${darwin ? '  %nfds = trunc i64 %count to i32' : ''}
+  %rc = call i32 @poll(ptr %fds, ${darwin ? 'i32 %nfds' : 'i64 %count'}, i32 %timeout)
   %failed = icmp slt i32 %rc, 0
   br i1 %failed, label %failure, label %success
 success:
   %timeoutReached = icmp eq i32 %rc, 0
   br i1 %timeoutReached, label %finish, label %publish
 failure:
-  %location = call ptr @__errno_location()
+  %location = call ptr @${errno}()
   %errno = load i32, ptr %location
   %interrupted = icmp eq i32 %errno, 4
   %failureCode = select i1 %interrupted, i32 -6, i32 -3
@@ -3049,7 +3085,7 @@ finish:
 
 const nonblocking = 0o4000;
 const nativeFcntl = `declare i32 @fcntl(i32, i32, ...)`;
-const nativeNonblocking = `define internal i32 @gb.nonblocking(i32 %fd) {
+const nativeNonblocking = (nonblocking: number) => `define internal i32 @gb.nonblocking(i32 %fd) {
   %closed = icmp eq i32 %fd, -1
   br i1 %closed, label %stale, label %get
 stale:
@@ -3072,7 +3108,7 @@ error:
   ret i32 -3
 }`;
 
-function nativeTransfer(op: 'read' | 'write') {
+function nativeTransfer(op: 'read' | 'write', errno: string, again: number) {
 	return `define internal i32 @gb.${op}.once(i32 %fd, ptr %data, i32 %length, i32 %offset, i32 %count) {
   %closed = icmp eq i32 %fd, -1
   br i1 %closed, label %stale, label %range
@@ -3098,9 +3134,9 @@ transfer:
   %failed = icmp slt i64 %n, 0
   br i1 %failed, label %error, label %done
 error:
-  %errno = call ptr @__errno_location()
+  %errno = call ptr @${errno}()
   %code = load i32, ptr %errno
-  %again = icmp eq i32 %code, 11
+  %again = icmp eq i32 %code, ${again}
   %interrupted = icmp eq i32 %code, 4
   %other = select i1 %interrupted, i32 -6, i32 -3
   %status = select i1 %again, i32 -5, i32 %other
@@ -3161,7 +3197,7 @@ skip:
   ret i32 0
 }`;
 
-const nativeReadSignal = `define internal i32 @gb.readSignal(ptr %object, i32 %fd) {
+const nativeReadSignal = (darwin: boolean) => `define internal i32 @gb.readSignal(ptr %object, i32 %fd) {
   %owner = load ptr, ptr @gb.signalOwner
   %active = icmp eq ptr %owner, %object
   br i1 %active, label %read, label %invalid
@@ -3170,7 +3206,7 @@ invalid:
   %error = select i1 %closed, i32 -2, i32 -4
   ret i32 %error
 read:
-  %info = alloca [16 x i64]
+${darwin ? darwinReadSignal : `  %info = alloca [16 x i64]
   %n = call i32 @gb.read.once(i32 %fd, ptr %info, i32 128, i32 0, i32 128)
   %full = icmp eq i32 %n, 128
   br i1 %full, label %done, label %failure
@@ -3180,7 +3216,7 @@ failure:
   ret i32 %status
 done:
   %signal = load i32, ptr %info
-  ret i32 %signal
+  ret i32 %signal`}
 }`;
 
 const nativePipeGuard = `declare i32 @sigpending(ptr)

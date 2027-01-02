@@ -11,7 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#ifdef __APPLE__
+extern char **environ;
+#else
 #include <sys/prctl.h>
+#endif
 #include <unistd.h>
 
 static int blocked(void) {
@@ -34,7 +38,9 @@ static void duplex(void) {
 	unsigned char data[4096];
 	for (int i = 0; i < 3; i++) {
 		assert(!(fcntl(i, F_GETFL) & O_NONBLOCK));
+#ifdef F_GETPIPE_SZ
 		assert(fcntl(i, F_GETPIPE_SZ) < 2097152);
+#endif
 	}
 	for (int i = 0; i < 512; i++) {
 		for (int j = 0; j < sizeof(data); j++) data[j] = i + j;
@@ -56,7 +62,10 @@ int main(int argc, char **argv) {
 	for (int i = 0; i <= 2; i++) assert(fcntl(i, F_GETFD) >= 0);
 	assert(fcntl(99, F_GETFD) < 0 && errno == EBADF);
 	if (argc == 2 && !strcmp(argv[1], "tree")) {
+		assert(getpgrp() == getpid());
+#ifndef __APPLE__
 		assert(getsid(0) == getpid());
+#endif
 		controller = getppid();
 		assert(signal(SIGUSR1, notify) != SIG_ERR);
 		pid_t member = fork();
@@ -82,6 +91,10 @@ int main(int argc, char **argv) {
 		alarm(5);
 		for (;;) pause();
 	}
+	if (argc == 2 && !strcmp(argv[1], "interrupt")) {
+		assert(!kill(getppid(), SIGINT));
+		return -1;
+	}
 	if (argc == 2) {
 		for (int i = 3; i < 100; i++) assert(fcntl(i, F_GETFD) < 0 && errno == EBADF);
 		if (!strcmp(argv[1], "duplex")) {
@@ -96,6 +109,12 @@ int main(int argc, char **argv) {
 			char ch;
 			assert(read(0, &ch, 1) == 0);
 			assert(write(1, "x", 1) == 1 && write(2, "y", 1) == 1);
+			return 0;
+		}
+		if (!strcmp(argv[1], "success")) return 0;
+		if (!strcmp(argv[1], "redirect")) {
+			char ch;
+			assert(read(0, &ch, 1) == 1 && ch == 'x');
 			return 0;
 		}
 		if (!strcmp(argv[1], "input")) {
@@ -120,6 +139,32 @@ int main(int argc, char **argv) {
 	assert(!strcmp(getenv("VALUE"), "parent"));
 	raise(SIGTERM);
 	return 1;
+}
+#elif defined(__APPLE__)
+static int before;
+static int descriptors(void) {
+	int count = 0;
+	for (int i = 0; i < getdtablesize(); i++) count += fcntl(i, F_GETFD) >= 0;
+	return count;
+}
+
+static void unexpected(int sig) {
+	_exit(100 + sig);
+}
+
+__attribute__((constructor)) static void setup(void) {
+	assert(dup2(1, 99) == 99);
+	assert(signal(SIGINT, unexpected) != SIG_ERR);
+	assert(signal(SIGTERM, unexpected) != SIG_ERR);
+	before = descriptors();
+}
+
+__attribute__((destructor)) static void verify(void) {
+	assert(signal(SIGINT, SIG_DFL) == unexpected);
+	assert(signal(SIGTERM, SIG_DFL) == unexpected);
+	assert(!blocked());
+	assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+	assert(before == descriptors());
 }
 #else
 static int fail_next;

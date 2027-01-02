@@ -3,5 +3,5 @@
 	"compilerOptions": {
 		"outDir": "../dist/sdk"
 	},
-	"files": ["ast.ts", "frontend.ts", "specialization.ts", "format.ts", "highlight.ts", "module-bundle.ts", "modules.ts", "index.ts", "llvm.ts", "llvm-heap.ts", "llvm-process.ts", "runtime.ts", "wasm-host.ts"]
+	"files": ["ast.ts", "frontend.ts", "specialization.ts", "format.ts", "highlight.ts", "module-bundle.ts", "modules.ts", "index.ts", "llvm.ts", "llvm-heap.ts", "llvm-process.ts", "llvm-darwin.ts", "runtime.ts", "wasm-host.ts"]
 }

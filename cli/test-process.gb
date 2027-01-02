@@ -39,6 +39,7 @@ doubleKey = (n: Int32, key: own String): own String {
 };
 
 largeInput = () {
+	available('TEST_DARWIN') ? done;
 	env = Buffer<String>(100001);
 	loop >> (i: Int32) {
 		i >= 100000 ? break;
@@ -49,6 +50,7 @@ largeInput = () {
 };
 
 allocationFailure = (env: Buffer<String>) {
+	available('TEST_DARWIN') ? done;
 	route = @process.inherit();
 	args = Buffer<String>(0);
 	@fs.tryLock('fail-next-allocation') >> (lock: own NativeHandle) {
@@ -135,7 +137,7 @@ saveOutput = (q: var @event.Loop) {
 		stdin=@process.discard(),stdout=@process.pipe(),stderr=@process.discard()])
 		>> (child: own Child) {
 			finished(child,0);
-			@fs.tryLock('fail-next-allocation') >> (lock: own NativeHandle) {
+			!available('TEST_DARWIN') ? @fs.tryLock('fail-next-allocation') >> (lock: own NativeHandle) {
 				check(@process.takeStdout(child) >> OutOfMemory { true } | NativeHandle { false }
 					| Closed { false } | Unsupported { false });
 				check(close(lock) >> Int32 { true } | Error { false }); done
@@ -160,7 +162,7 @@ afterDrop = (q: var @event.Loop) {
 
 lifecycle = () {
 	@event.create(1,1) >> (q: own @event.Loop) { afterDrop(q) } | Error { 'after' >> out };
-	@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+	@process.spawn([managedGroup=false,path='./probe',args=probeArgs('success'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
 		stdin=@process.pipe(),stdout=@process.discard(),stderr=@process.inherit()])
 		>> (child: own Child) {
 			finished(child,0);
@@ -173,6 +175,17 @@ lifecycle = () {
 };
 
 redirect = () {
+	@process.spawn([managedGroup=false,path='./probe',args=probeArgs('redirect'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+		stdin=@process.pipe(),stdout=@process.discard(),stderr=@process.inherit()])
+		>> (child: own Child) {
+			@process.takeStdin(child) >> (h: own NativeHandle) {
+				run(@process.spawn([managedGroup=false,path='./probe',args=probeArgs('mixed'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+					stdin=@process.discard(),stdout=h,stderr=@process.discard()]),0);
+				check(close(h) >> Int32 { true } | Error { false }); done
+			} | Error { 'redirect' >> out };
+			finished(child,0)
+		} | Error { 'sink' >> out };
+	available('TEST_DARWIN') ? done;
 	@fs.tryLock('redirect') >> (h: own NativeHandle) {
 		run(@process.spawn([managedGroup=false,path='./probe',args=probeArgs('mixed'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
 			stdin=@process.discard(),stdout=h,stderr=h]),0);
@@ -203,10 +216,10 @@ observe = (q: var @event.Loop, child: Child, cancel: Bool) {
 	@event.release(q)
 };
 
-notification = (q: var @event.Loop) {
+notification = (q: var @event.Loop, expected: Int32) {
 	check(@event.step(q,2000) >> Int64 { $ > Int64(0) } | Error { false });
 	get(q.entries,@event.slot(q)).handle >> NativeHandle {
-		check(@process.readSignal($) >> Int32 { $ == @process.SIGTERM } | Error { false }); done
+		check(@process.readSignal($) >> Int32 { $ == expected } | Error { false }); done
 	} | Pending { 'pending' >> out } | Listener { 'listener' >> out };
 	@event.release(q)
 };
@@ -222,7 +235,7 @@ tree = (q: var @event.Loop, args: Buffer<String>, explicit: Bool) {
 	@process.spawn([managedGroup=true,path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
 		stdin=@process.inherit(),stdout=@process.inherit(),stderr=@process.inherit()])
 		>> (child: own Child) {
-			notification(q);
+			notification(q,@process.SIGTERM);
 			check(@process.signal(child,15) >> Int32 { $ == 0 } | Error { false });
 			observe(q,child,false);
 			finished(child,-15);
@@ -230,8 +243,8 @@ tree = (q: var @event.Loop, args: Buffer<String>, explicit: Bool) {
 			check(@process.signal(child,9) >> Int32 { false } | Closed { true } | InvalidRange { false } | IoError { false } | Unsupported { false });
 			check(@process.signalGroup(child,65) >> Int32 { false } | InvalidRange { true } | Closed { false } | IoError { false } | Unsupported { false });
 			subscribe(q);
-			check(@process.signalGroup(child,10) >> Int32 { $ == 0 } | Error { false });
-			notification(q);
+			check(@process.signalGroup(child,available('TEST_DARWIN') ? 30 : 10) >> Int32 { $ == 0 } | Error { false });
+			notification(q,@process.SIGTERM);
 			check(explicit ? (@process.signalGroup(child,9) >> Int32 { $ == 0 } | Error { false }) : true);
 			finished(child,-15)
 		} | Error { 'tree' >> out }
@@ -263,9 +276,9 @@ shutdown = (q: var @event.Loop, mode: String, cancel: Bool, expected: Int32) {
 	set(args,0,'${mode}');
 	subscribe(q);
 	@process.spawn([managedGroup=mode == 'member',path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
-		stdin=@process.pipe(),stdout=@process.discard(),stderr=@process.inherit()])
+		stdin=@process.pipe(),stdout=@process.pipe(),stderr=@process.inherit()])
 		>> (child: own Child) {
-			notification(q);
+			notification(q,@process.SIGTERM);
 			mode == 'member' ? finished(child,31);
 			check(@process.stop(child,-1) >> (r: @process.Exited) { false } | (r: @process.Signaled) { false }
 				| InvalidRange { true } | IoError { false } | Closed { false } | Unsupported { false } | OutOfMemory { false });
@@ -283,8 +296,24 @@ shutdown = (q: var @event.Loop, mode: String, cancel: Bool, expected: Int32) {
 			elapsed = now() - start;
 			check(elapsed < 1500.0 && (expected == 23 || elapsed >= 99.0));
 			stopped(child,0,expected);
+			check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,PollRead,0) } | Error { false });
+			check(@event.step(q,1000) >> Int64 { $ > Int64(0) } | Error { false });
+			@event.release(q);
 			finished(child,expected)
 		} | Error { 'shutdown' >> out }
+};
+
+immediate = (q: var @event.Loop) {
+	subscribe(q);
+	@process.spawn([managedGroup=false,path='./probe',args=probeArgs('interrupt'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+		stdin=@process.inherit(),stdout=@process.inherit(),stderr=@process.inherit()])
+		>> (child: own Child) {
+			notification(q,@process.SIGINT);
+			observe(q,child,false);
+			finished(child,255);
+			observe(q,child,false);
+			finished(child,255)
+		} | Error { 'interrupt' >> out }
 };
 
 supervise = (q: var @event.Loop) {
@@ -296,6 +325,7 @@ supervise = (q: var @event.Loop) {
 			observe(q,child,true);
 			check(@process.signalGroup(child,9) >> Int32 { false } | InvalidRange { true } | Closed { false } | IoError { false } | Unsupported { false });
 			check(@process.signal(child,0) >> Int32 { false } | InvalidRange { true } | Closed { false } | IoError { false } | Unsupported { false });
+			loop >> (i: Int32) { i == 8 ? break; immediate(q) };
 			trees(q);
 			shutdown(q,'exit',false,23);
 			shutdown(q,'exit',true,23);

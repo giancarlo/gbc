@@ -19,6 +19,7 @@ export interface Project {
 	files: string[];
 }
 
+const nativeArch = process.arch === 'arm64' || process.arch === 'x64' ? process.arch : undefined;
 const nativeOS = process.platform === 'darwin' || process.platform === 'linux' ? process.platform : undefined;
 const fileSys = sourceSystem(path => readFileSync(path));
 
@@ -212,7 +213,7 @@ function buildCommand(
 		const resolved = resolve(srcFile);
 		const { errors, bytes, ir, hasMain } = Program({ debug, sys }).compileFile(resolved, {
 			requireMain: target !== 'wasm',
-			target, nativeOS,
+			target, nativeOS, nativeArch,
 		});
 		return { srcFile, resolved, out: { errors, bytes, ir, hasMain } };
 	});
@@ -295,7 +296,7 @@ function testCommand(files: string[], native: boolean): number {
 		// Tests run as debug builds: error values carry full call chains.
 		const out = compileEntry(srcFile, path => Program({ debug: true, sys: fileSys }).compileFile(
 			path,
-			{ testMode: true, nativeOS, target: native ? 'llvm' : 'wasm' },
+			{ testMode: true, nativeOS, nativeArch, target: native ? 'llvm' : 'wasm' },
 		));
 		if (out instanceof Error) {
 			console.error(out.message);

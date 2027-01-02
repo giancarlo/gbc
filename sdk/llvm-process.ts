@@ -1,6 +1,38 @@
-export const childRuntime = `declare i32 @waitpid(i32, ptr, i32)
+import { darwinChild, darwinLaunch } from './llvm-darwin.js';
+
+export function childRuntime(darwin: boolean) {
+	return `declare i32 @waitpid(i32, ptr, i32)
 declare i32 @kill(i32, i32)
-define internal i32 @gb.wait(ptr %slot, i32 %flags) {
+${darwin ? darwinChild : linuxChild}
+define internal void @gb.close.streams(ptr %streams) {
+entry:
+  br label %next
+next:
+  %i = phi i32 [ 0, %entry ], [ %inc, %advance ]
+  %slot = getelementptr i32, ptr %streams, i32 %i
+  %fd = load i32, ptr %slot
+  %open = icmp sge i32 %fd, 0
+  br i1 %open, label %close, label %advance
+close:
+  call i32 @close(i32 %fd)
+  br label %advance
+advance:
+  %inc = add i32 %i, 1
+  %done = icmp eq i32 %inc, 3
+  br i1 %done, label %end, label %next
+end:
+  ret void
+}
+define internal void @gb.drop.child(ptr %object) {
+  %slot = getelementptr %gb.heap, ptr %object, i32 1
+  %streams = getelementptr i32, ptr %slot, i32 4
+  call void @gb.close.streams(ptr %streams)
+  call void @gb.cleanup.child(ptr %slot, i1 true)
+  ret void
+}`;
+}
+
+const linuxChild = `define internal i32 @gb.wait(ptr %slot, i32 %flags) {
 entry:
   %pid = load i32, ptr %slot
   %status = getelementptr i32, ptr %slot, i32 1
@@ -134,36 +166,11 @@ close:
   br label %done
 done:
   ret void
-}
-define internal void @gb.close.streams(ptr %streams) {
-entry:
-  br label %next
-next:
-  %i = phi i32 [ 0, %entry ], [ %inc, %advance ]
-  %slot = getelementptr i32, ptr %streams, i32 %i
-  %fd = load i32, ptr %slot
-  %open = icmp sge i32 %fd, 0
-  br i1 %open, label %close, label %advance
-close:
-  call i32 @close(i32 %fd)
-  br label %advance
-advance:
-  %inc = add i32 %i, 1
-  %done = icmp eq i32 %inc, 3
-  br i1 %done, label %end, label %next
-end:
-  ret void
-}
-define internal void @gb.drop.child(ptr %object) {
-  %slot = getelementptr %gb.heap, ptr %object, i32 1
-  %streams = getelementptr i32, ptr %slot, i32 4
-  call void @gb.close.streams(ptr %streams)
-  call void @gb.cleanup.child(ptr %slot, i1 true)
-  ret void
 }`;
 
-export function launchRuntime(nativePath: string, closeOnExec: number) {
-	return `@environ = external global ptr
+export function launchRuntime(nativePath: string, closeOnExec: number, darwin: boolean) {
+	const duplicate = darwin ? 67 : 1030;
+	return `${darwin ? 'declare ptr @_NSGetEnviron()' : `@environ = external global ptr
 declare i32 @fork()
 declare i32 @setsid()
 declare i32 @socketpair(i32, i32, i32, ptr)
@@ -171,7 +178,7 @@ declare i64 @send(i32, ptr, i64, i32)
 declare i32 @sigprocmask(i32, ptr, ptr)
 declare i32 @chdir(ptr)
 declare i32 @execve(ptr, ptr, ptr)
-declare void @_exit(i32) noreturn
+declare void @_exit(i32) noreturn`}
 define internal i32 @gb.cstring(ptr %object, ptr %out) {
 start:
   %missing = icmp eq ptr %object, null
@@ -254,7 +261,8 @@ copy:
   %dirOk = icmp eq i32 %d, 0
   br i1 %dirOk, label %launch, label %cleanup
 launch:
-  %parent = load ptr, ptr @environ
+  ${darwin ? '%environ = call ptr @_NSGetEnviron()' : ''}
+  %parent = load ptr, ptr ${darwin ? '%environ' : '@environ'}
   %vars = select i1 %useParent, ptr %parent, ptr %envp
   %where = load ptr, ptr %directory
   %pid = call i32 @gb.route(ptr %argv, ptr %vars, ptr %where, i32 %managed, ptr %owner, ptr %routes, ptr %streams)
@@ -274,7 +282,7 @@ finish:
   call void @free(ptr %argv)
   ret i32 %result
 }
-@gb.fd.path = private constant [14 x i8] c"/proc/self/fd\\00"
+${darwin ? '' : `@gb.fd.path = private constant [14 x i8] c"/proc/self/fd\\00"
 declare i64 @getauxval(i64)
 define internal i1 @gb.cloexec() {
 entry:
@@ -336,13 +344,13 @@ finish:
 failure:
   ret i1 false
 }
-declare i32 @dup2(i32, i32)
+declare i32 @dup2(i32, i32)`}
 @gb.null = private constant [10 x i8] c"/dev/null\\00"
 define internal i32 @gb.stage(i32 %fd) {
   %low = icmp ult i32 %fd, 3
   br i1 %low, label %move, label %keep
 move:
-  %copy = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 1030, i32 3)
+  %copy = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 ${duplicate}, i32 3)
   call i32 @close(i32 %fd)
   ret i32 %copy
 keep:
@@ -368,11 +376,11 @@ redirect:
   %bad = or i1 %wrong, %invalid
   br i1 %bad, label %error, label %duplicate
 duplicate:
-  %copy = call i32 (i32, i32, ...) @fcntl(i32 %route, i32 1030, i32 3)
+  %copy = call i32 (i32, i32, ...) @fcntl(i32 %route, i32 ${duplicate}, i32 3)
   ret i32 %copy
 pipe:
   %fds = alloca [2 x i32]
-  %rc = call i32 @pipe2(ptr %fds, i32 ${closeOnExec})
+  %rc = call i32 ${darwin ? '@gb.pipe(ptr %fds)' : `@pipe2(ptr %fds, i32 ${closeOnExec})`}
   %ok = icmp eq i32 %rc, 0
   br i1 %ok, label %split, label %error
 split:
@@ -422,7 +430,7 @@ cleanup:
   call void @gb.close.streams(ptr %sources)
   ret i32 %result
 }
-define internal i32 @gb.launch(ptr %argv, ptr %env, ptr %cwd, i32 %managed, ptr %owner, ptr %sources) {
+${darwin ? darwinLaunch : `define internal i32 @gb.launch(ptr %argv, ptr %env, ptr %cwd, i32 %managed, ptr %owner, ptr %sources) {
 entry:
   %fds = alloca [2 x i32]
   %mask = alloca [16 x i64]
@@ -587,5 +595,5 @@ cleanup:
   ret i32 %rcError
 failure:
   ret i32 -3
-}`;
+}`}`;
 }

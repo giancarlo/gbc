@@ -18,6 +18,8 @@ import { buildStdlibBundle, createCompiler, Program } from '../compiler/program.
 import { runWasm } from '../compiler/host.js';
 
 const execute = promisify(execFile);
+const appleSilicon = process.platform === 'darwin' && process.arch === 'arm64';
+const nativeEvents = process.platform === 'linux' || appleSilicon;
 const executable = new URL('./package/index.js', import.meta.url).pathname;
 
 type TestMemory = { buffer: ArrayBuffer; grow(pages: number): number };
@@ -1526,13 +1528,13 @@ main {
 				a.equal(cli('run', 'probe.wasm'), 'unsupported');
 			}
 			cli('build', '--native', 'probe.gb');
-			a.equal(execFileSync(join(cwd, 'probe'), [], options), process.platform === 'linux' ? '0' : 'unsupported');
+			a.equal(execFileSync(join(cwd, 'probe'), [], options), nativeEvents ? '0' : 'unsupported');
 		} finally {
 			rmSync(cwd, { recursive: true, force: true });
 		}
 	});
 
-	s.test('signal source reports Unsupported without Linux resources', (a: TestApi) => {
+	s.test('signal source reports Unsupported on disabled targets', (a: TestApi) => {
 		const source = `main {
 			@process.signals() >> NativeHandle { @process.readSignal($) >> Int32 { $ >> out } | Error { 'bad' >> out } }
 				| Unsupported { 'unsupported' >> out } | Busy { 'busy' >> out }
@@ -1662,7 +1664,33 @@ main {
 		}
 	});
 
-	s.test('process operations are disabled outside native Linux', (a: TestApi) => {
+	s.test('process supervision on Apple Silicon', (a: TestApi) => {
+		const cwd = mkdtempSync(join(process.cwd(), '.gbc-darwin-process-'));
+		try {
+			const source = readFileSync(new URL('../../cli/test-process.gb', import.meta.url), 'utf8');
+			const helper = new URL('../../cli/test-process.c', import.meta.url).pathname;
+			const host = appleSilicon ? nativeToolchain('darwin', 'arm64') : undefined;
+			const artifact = join(cwd, 'process');
+			mkdirSync(join(cwd, 'sub'));
+			if (host) execFileSync(host.command, [...host.args, '-DPROBE', helper, '-o', join(cwd, 'probe')]);
+			for (const debug of [false, true]) {
+				const result = Program({ debug }).compile(source, { target: 'llvm', nativeOS: 'darwin', nativeArch: 'arm64' });
+				a.equalValues(result.errors, []);
+				a.assert(result.ir);
+				for (const name of ['posix_spawn', 'kevent', 'waitid', 'kill']) a.ok(result.ir.includes('@' + name + '('));
+				a.ok(!/@(signalfd|syscall|__errno_location|fork|execve)\b/.test(result.ir));
+				compileObject(result.ir, '-mtriple=' + (host?.target ?? 'arm64-apple-macos11'), artifact + '.o');
+				if (!host) continue;
+				execFileSync(host.command, [...host.args, helper, artifact + '.o', '-o', artifact]);
+				const env = { ...process.env, VALUE: 'parent', TEST_PIDFD: 'yes', TEST_GROUP: 'yes', TEST_DARWIN: 'yes' };
+				a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 15000 }), 'ok');
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('process operations are disabled on unsupported targets', (a: TestApi) => {
 		const source = `main {
 			@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
 				stdin=@process.pipe(),stdout=@process.discard(),stderr=@process.inherit()])
@@ -1681,7 +1709,7 @@ main {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-process-disabled-'));
 		function verify(source: string, expected: string) {
 			for (const target of ['wasm', 'llvm-wasm', 'llvm'] as const) {
-				const result = Program().compile(source, { target, nativeOS: 'darwin' });
+				const result = Program().compile(source, { target, nativeOS: 'darwin', nativeArch: target === 'llvm' ? 'x64' : 'arm64' });
 				a.equalValues(result.errors, []);
 				if (target === 'llvm') {
 					a.assert(result.ir);
@@ -1700,8 +1728,17 @@ main {
 				runWasm(result.bytes ?? readFileSync(linked), text => output.push(text));
 				a.equal(output.join(''), expected);
 			}
-			const isolated = Program().compileTest(source.replace('main {', '#test {') + ' export target = (): Int32 { 1 };',
-				{ target: 'llvm', nativeOS: 'linux' });
+			const test = source.replace('main {', '#test {') + ' export target = (): Int32 { 1 };';
+			const program = Program();
+			for (const result of [
+				program.compile(source, { target: 'llvm', nativeOS: 'darwin' }),
+				program.compile(source, { target: 'llvm', nativeArch: 'arm64' }),
+				program.compileTest(test, { target: 'llvm', nativeOS: 'darwin', nativeArch: 'arm64' }),
+			]) {
+				a.assert(result.ir);
+				a.ok(!/@(posix_spawn|waitid|kevent|kill)\b/.test(result.ir));
+			}
+			const isolated = program.compileTest(test, { target: 'llvm', nativeOS: 'linux' });
 			a.assert(isolated.ir);
 			const output: string[] = [];
 			runNativeTests(isolated.ir, chunk => output.push(chunk));
@@ -1872,7 +1909,7 @@ main {
 				a.equal(cli('run', 'probe.wasm'), disabled);
 			}
 			cli('build', '--native', 'probe.gb');
-			a.equal(execFileSync(join(cwd, 'probe'), [], options), process.platform === 'linux' ? 'arg0after' : disabled);
+			a.equal(execFileSync(join(cwd, 'probe'), [], options), nativeEvents ? 'arg0after' : disabled);
 			if (process.platform === 'linux') {
 				const source = readFileSync(new URL('../../cli/test-poll.gb', import.meta.url), 'utf8');
 				const host = nativeToolchain(process.platform, process.arch);

@@ -120,6 +120,7 @@ const llvmTargets = { wasm: undefined, llvm: 'native', 'llvm-wasm': 'wasm32' } a
 export interface CompileOptions {
 	target?: keyof typeof llvmTargets;
 	nativeOS?: 'linux' | 'darwin';
+	nativeArch?: 'arm64' | 'x64';
 }
 
 export interface FormatResult {
@@ -1134,7 +1135,7 @@ export function Program(options?: ProgramOptions) {
 						[...(modeOptions.moduleDefs ?? []), ...(testMode ? testDefs : [])], stdlibDefs,
 						{ testMode, debug: debugBuild, hostExports, standardExternals, sourcePaths: modeOptions.sourcePaths },
 					);
-					ir = compileLlvm(parsed.root, undefined, llvmTarget, modeOptions.nativeOS);
+					ir = compileLlvm(parsed.root, undefined, llvmTarget, modeOptions.nativeOS, modeOptions.nativeArch);
 				} else bytes = compileWasm({
 					standardExternals, standardState,
 					prepared,
@@ -1299,6 +1300,7 @@ export function Program(options?: ProgramOptions) {
 		return compileMode(src, fileOptions.testMode ?? false, {
 			target: fileOptions.target,
 			nativeOS: fileOptions.nativeOS,
+			nativeArch: fileOptions.nativeArch,
 			requireMain: fileOptions.target === 'llvm-wasm' || !!fileOptions.requireMain,
 			loader,
 			linkedBorrows,
