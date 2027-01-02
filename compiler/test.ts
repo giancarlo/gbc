@@ -14818,6 +14818,27 @@ main { triple(3) >> out }`,
 			});
 		});
 
+		h('Generic type scopes', ({ diagnostics, compileError }) => {
+			diagnostics({
+				src: 'type Box<T> = [x:Array<Array<T>>,n:Int32]; main {}',
+				expected: [{ message: 'Expected "[" but got ","', start: 32, end: 33 }],
+			});
+			diagnostics({
+				src: 'type Box<T> = [x:Array<Array<T> >,n:Int32]; main {}',
+				expected: [],
+			});
+			for (const src of ['type Box<T,> = T', 'id = <T,>(x: T) { x }'])
+				compileError({ src, expected: 'Expected "ident"' });
+			compileError({
+				src: 'id = <T>(x: T): T',
+				expected: 'Expected "{"',
+			});
+			compileError({
+				src: 'type Bad<T> = T >> [H, R] { Array<T>> }',
+				expected: 'Expected "["',
+			});
+		});
+
 		h('Type-level chain in RHS', ({ ast }) => {
 			ast({
 				src: `type First<T> = T >> [H, R] { H }`,

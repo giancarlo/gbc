@@ -814,10 +814,10 @@ export function parseExpression(
 				...infixOperator(9),
 				prefix(tk: ScannerToken) {
 					api.backtrack(tk);
-					const tp = typeParameters(api, typesTable, typeParser);
-					if (!tp) throw error('Expected type parameters', tk);
-					const val = expectExpression(2);
-					tp.pop();
+					const { tp, val } = typesTable.withScope(() => ({
+						tp: typeParameters(api, typesTable, typeParser),
+						val: expectExpression(2),
+					}));
 					if (val.kind !== 'fn')
 						throw error(
 							'Type parameters must precede a function',

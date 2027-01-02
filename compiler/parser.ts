@@ -239,14 +239,19 @@ export function parse(
 			},
 		};
 		typesTable.set(name, stub);
-		const tp = typeParameters(api, typesTable, typeParser);
-		if (tp)
-			stub.typeParams = tp.params
-				.map(p => p.symbol.type)
-				.filter((t): t is Type => !!t);
-		consume('=');
-		const def = expectNode(typeParser(), 'Expected type definition');
-		tp?.pop();
+		function parseDefinition() {
+			consume('=');
+			return expectNode(typeParser(), 'Expected type definition');
+		}
+		const { tp, def } = current().kind === '<'
+			? typesTable.withScope(() => {
+					const tp = typeParameters(api, typesTable, typeParser);
+					stub.typeParams = tp.params
+						.map(p => p.symbol.type)
+						.filter((t): t is Type => !!t);
+					return { tp, def: parseDefinition() };
+				})
+			: { tp: undefined, def: parseDefinition() };
 		const built = buildTypeSymbol(def, name);
 		if (!built) throw api.error('Expected type definition', ident);
 		// A type with no structure is Void itself (`[]` is Void) — it can

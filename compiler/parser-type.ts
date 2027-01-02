@@ -816,86 +816,86 @@ export function parseType(
 				precedence: 1,
 				infix(tk, left) {
 					consume('[');
-					const scope = symbolTable.push();
-					const binds: NodeMap['parameter'][] = [];
-					do {
-						const bid = api.consume('ident');
-						const bname = text(bid);
-						symbolTable.set(bname, {
-							kind: 'type',
-							name: bname,
-							flags: 0,
-							type: {
+					return symbolTable.withScope<NodeMap['>>']>(() => {
+						const binds: NodeMap['parameter'][] = [];
+						do {
+							const bid = api.consume('ident');
+							const bname = text(bid);
+							symbolTable.set(bname, {
 								kind: 'type',
 								name: bname,
 								flags: 0,
-								family: 'unknown',
-								size: 4,
-							},
-						});
-						const blabel: NodeMap['label'] = { ...bid, kind: 'label' };
-						binds.push({
-							...bid,
+								type: {
+									kind: 'type',
+									name: bname,
+									flags: 0,
+									family: 'unknown',
+									size: 4,
+								},
+							});
+							const blabel: NodeMap['label'] = { ...bid, kind: 'label' };
+							binds.push({
+								...bid,
+								kind: 'parameter',
+								label: blabel,
+								symbol: { kind: 'variable', name: bname, flags: 0 },
+								type: undefined,
+								value: undefined,
+								children: [blabel, undefined, undefined],
+							});
+						} while (api.optional(','));
+						const close = consume(']');
+						const firstBind = binds[0];
+						const lastBind = binds[binds.length - 1];
+						if (!firstBind || !lastBind)
+							throw api.error('Expected at least one binding', tk);
+						const inner: NodeMap[','] = {
+							...firstBind,
+							kind: ',',
+							end: lastBind.end,
+							children: binds,
+						};
+						const pattern: NodeMap['data'] = {
+							...firstBind,
+							kind: 'data',
+							end: close.end,
+							children: [inner],
+						};
+						const slot: NodeMap['parameter'] = {
+							...tk,
 							kind: 'parameter',
-							label: blabel,
-							symbol: { kind: 'variable', name: bname, flags: 0 },
-							type: undefined,
+							label: undefined,
+							symbol: { kind: 'variable', name: '', flags: 0 },
+							type: pattern,
 							value: undefined,
-							children: [blabel, undefined, undefined],
-						});
-					} while (api.optional(','));
-					const close = consume(']');
-					const firstBind = binds[0];
-					const lastBind = binds[binds.length - 1];
-					if (!firstBind || !lastBind)
-						throw api.error('Expected at least one binding', tk);
-					const inner: NodeMap[','] = {
-						...firstBind,
-						kind: ',',
-						end: lastBind.end,
-						children: binds,
-					};
-					const pattern: NodeMap['data'] = {
-						...firstBind,
-						kind: 'data',
-						end: close.end,
-						children: [inner],
-					};
-					const slot: NodeMap['parameter'] = {
-						...tk,
-						kind: 'parameter',
-						label: undefined,
-						symbol: { kind: 'variable', name: '', flags: 0 },
-						type: pattern,
-						value: undefined,
-						children: [undefined, pattern, undefined],
-					};
-					consume('{');
-					const body = expectNode(expression(), 'Expected stage body');
-					const end = consume('}').end;
-					symbolTable.pop(scope);
-					const stageSymbol: SymbolMap['function'] = {
-						kind: 'function',
-						name: '',
-						flags: Flags.None,
-					};
-					const emission = syntheticNext(body, stageSymbol);
-					const stage: NodeMap['fn'] = {
-						...tk,
-						kind: 'fn',
-						parameters: [slot],
-						statements: [emission],
-						symbol: stageSymbol,
-						children: [slot, emission],
-						end,
-					};
-					return {
-						...tk,
-						kind: '>>',
-						start: left.start,
-						end,
-						children: [left, stage],
-					};
+							children: [undefined, pattern, undefined],
+						};
+						consume('{');
+						const body = expectNode(expression(), 'Expected stage body');
+						const end = consume('}').end;
+						const stageSymbol: SymbolMap['function'] = {
+							kind: 'function',
+							name: '',
+							flags: Flags.None,
+						};
+						const emission = syntheticNext(body, stageSymbol);
+						const stage: NodeMap['fn'] = {
+							...tk,
+							kind: 'fn',
+							parameters: [slot],
+							statements: [emission],
+							symbol: stageSymbol,
+							children: [slot, emission],
+							end,
+						};
+						return {
+							...tk,
+							kind: '>>',
+							start: left.start,
+							end,
+							children: [left, stage],
+						};
+					});
 				},
 			},
 			'[': {
@@ -981,20 +981,12 @@ export function parseType(
 	return parser(api);
 }
 
-// Parse `<T, U: Constraint, ...>`, registering each param as a
-// placeholder type in a pushed scope (caller pops after parsing the body).
-// Returns the param nodes plus a `,` list node wrapping them (the single
-// typeParameters child shared by `type X<...>` and value `<...>(`).
 export function typeParameters(
 	api: ParserApi<ScannerToken>,
 	symbolTable: TypesSymbolTable,
 	parseTypeExpr: () => Node | undefined,
-):
-	| { params: NodeMap['parameter'][]; list: NodeMap[',']; pop: () => void }
-	| undefined {
-	const lt = api.optional('<');
-	if (!lt) return undefined;
-	const scope = symbolTable.push();
+): { params: NodeMap['parameter'][]; list: NodeMap[','] } {
+	const lt = api.consume('<');
 	const params: NodeMap['parameter'][] = [];
 	do {
 		const pid = api.consume('ident');
@@ -1044,5 +1036,5 @@ export function typeParameters(
 		end: lastParam.end,
 		children: params,
 	};
-	return { params, list, pop: () => symbolTable.pop(scope) };
+	return { params, list };
 }
