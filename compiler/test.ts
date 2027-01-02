@@ -2071,6 +2071,30 @@ main {
 		}
 	});
 
+	s.test('next checks generic record calls after side effects', (a: TestApi) => {
+		const source = (body: string, result = 'Duo<K,V>') => `
+			type Duo<K,V> = [a:K,b:V];
+			type Other<K,V> = [a:K,b:V];
+			id=<K,V>(m:own Duo<K,V>):own Duo<K,V>{m};
+			wrap=<K,V>(m:own Duo<K,V>):own ${result}{1 >> out; ${body}};
+			main { p=Duo<Int32,String>([a=1,b='hi']); wrap(p).a >> out }
+		`;
+		for (const debug of [false, true]) {
+			for (const body of ['next id(m)', 'r=id(m); next r']) {
+				const result = Program({ debug }).compile(source(body));
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				const output: string[] = [];
+				a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+				a.equalValues(output, ['1', '1']);
+			}
+			const nominal = Program({ debug }).compile(source('next id(m)', 'Other<K,V>'));
+			a.ok(nominal.errors.some(e => e.message === 'Type "Duo" is not assignable to return type "Other"'));
+			const swapped = Program({ debug }).compile(source('next id(m)', 'Duo<V,K>'));
+			a.ok(swapped.errors.some(e => e.message === 'Return field a of type "Int32" is not assignable to "String"'));
+		}
+	});
+
 	s.test('local record returns check each concrete field specialization', (a: TestApi) => {
 		const make = 'make=<T>(v:T):[x:Int32,y:Int32] { r=[y=7,x=v]; next r };';
 		for (const debug of [false, true]) {

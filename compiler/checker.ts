@@ -2012,6 +2012,10 @@ export function checker({
 		const appliedRecord = ret.kind === 'type' && ret.family === 'data' && ret.generic;
 		const localRecordOnly = node.statements?.length !== 1 && !hasHandle(ret);
 		if (localRecordOnly && (!node.returnType || ret.kind !== 'type' || ret.family !== 'data')) return;
+		function expectedRecord(value: Node) {
+			if (appliedRecord && value.kind === 'call') return ret;
+			return concrete?.specializeRecordFields(node.symbol.returnType) ?? ret;
+		}
 		function checkValue(value: Node | undefined) {
 			if (!value || value.kind === 'done' || value.kind === 'break') return;
 			if (localRecordOnly) value = collapsedValue(value);
@@ -2022,11 +2026,10 @@ export function checker({
 			}
 			if (localRecordOnly) {
 				if (value.kind !== 'ident' && value.kind !== 'data' && value.kind !== 'call') return;
-				const expected = concrete?.specializeRecordFields(node.symbol.returnType) ?? ret;
 				const actual = concrete
 					? concrete.specializeRecordFields(concrete.resolveType(value))
 					: resolve(value);
-				return checkLocalRecordReturn(value, expected, actual);
+				return checkLocalRecordReturn(value, expectedRecord(value), actual);
 			}
 			const type = concrete && appliedRecord && value.kind === 'data'
 				? concrete.specializeRecordFields(concrete.resolveType(value)) : resolve(value);
