@@ -2384,6 +2384,27 @@ main {test(true); test(false)}`;
 		}
 	});
 
+	s.test('shared conditional Buffer aliases preserve borrowed ownership', (a: TestApi) => {
+		const indices = Array.from({ length: 30 }, (_, i) => i);
+		const aliases = indices.map(i => `x${i + 1} = flag ? x${i} : x${i};`).join('\n');
+		const lengths = indices.map(i => `length(x${i})`).join(' + ');
+		const source = `read = (flag: Bool, x0: Buffer<Int32>): Int32 {
+	${aliases}
+	next get(x30, 0) + ${lengths}
+};
+main { b = Buffer<Int32>(1); set(b, 0, 12); read(true, b) >> out; read(false, b) >> out }`;
+		for (const debug of [false, true])
+			a.equalValues(runBorrowedCall(a, source, { debug }), ['42', '42']);
+
+		const moved = Program().compile(`consume = (b: own Buffer<Int32>): Int32 { length(b) };
+read = (flag: Bool, x0: Buffer<Int32>): Int32 {
+	${aliases}
+	next consume(x30) + ${lengths}
+};
+main { read(true, Buffer<Int32>(1)) >> out }`);
+		a.assert(moved.errors.some(error => error.message.includes('cannot move borrowed "x30"')));
+	});
+
 	s.test('conditional record initializers release buffers not consumed by the selected arm', (a: TestApi) => {
 		const src = `consume = (b: own Buffer<Int32>): Int32 { capacity(b) };
 pick = (flag: Bool): Int32 {

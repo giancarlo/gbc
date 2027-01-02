@@ -4261,6 +4261,15 @@ export function checker({
 		return result.mayEmitVoid && mode !== expressionOwnership(right, resolveCall) ? 'borrow' : mode;
 	}
 
+	function conditionalOwnership(node: NodeMap['?'], resolveCall: typeof effectiveCallFunction): OwnershipMode | undefined {
+		const branches = node.children.slice(1).filter(branch => !branch || !isCopyType(resolver(branch)));
+		const [left, right] = branches;
+		if (left?.kind === 'ident' && right?.kind === 'ident' && left.symbol === right.symbol)
+			return bindingOwnership(left.symbol, resolveCall);
+		const modes = branches.map(branch => branch ? expressionOwnership(branch, resolveCall) : undefined);
+		return modes.every(mode => mode === modes[0]) ? modes[0] : 'borrow';
+	}
+
 	function expressionOwnership(node: Node, resolveCall = effectiveCallFunction): OwnershipMode | undefined {
 		if (node.kind === '.' || borrowedInputs.has(node)) return 'borrow';
 		if (node.kind === '??') return fallbackOwnership(node, resolveCall);
@@ -4272,12 +4281,7 @@ export function checker({
 			const last = node.children[node.children.length - 1];
 			return last ? pipeOutputOwnership(last) : undefined;
 		}
-		if (node.kind === '?') {
-			const modes = node.children.slice(1)
-				.filter(branch => !branch || !isCopyType(resolver(branch)))
-				.map(branch => branch ? expressionOwnership(branch, resolveCall) : undefined);
-			return modes.every(mode => mode === modes[0]) ? modes[0] : 'borrow';
-		}
+		if (node.kind === '?') return conditionalOwnership(node, resolveCall);
 		if (node.kind === 'next')
 			return node.children?.[0]
 				? expressionOwnership(node.children[0], resolveCall)
