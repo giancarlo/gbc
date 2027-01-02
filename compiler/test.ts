@@ -3883,6 +3883,20 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 		checkBorrowedCall(a, 'read = <T>(x:T,b:[Void,T]):T { x }; main { read(1,2) >> out }', ['1']);
 		checkBorrowedCall(a, 'read = <T>(x:T,b:[Void,T,Bool]):T { x }; main { read(1,[2,true]) >> out }', ['1']);
 	});
+	s.test('Generic positional parameters check surviving fields and recover', (a: TestApi) => {
+		const source = (last: string) =>
+			`read = <T>(x:T,b:[Void,T,Bool]):T { x }; main { read(1,[2,${last}]) >> out }`;
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const program = Program();
+			const bad = program.compile(source('3'), { target });
+			a.ok(bad.errors.some(error => error.message.includes('not assignable')));
+			a.equal(bad.bytes, undefined);
+			a.equal(bad.ir, undefined);
+			const good = program.compile(source('true'), { target });
+			a.equalValues(good.errors, []);
+			a.assert(target === 'wasm' ? good.bytes : good.ir);
+		}
+	});
 	s.test('Thread and nested call arguments are checked after generic specialization', (a: TestApi) => {
 		const program = Program();
 		const g = 'g = (y: Bool): Bool { !y }';

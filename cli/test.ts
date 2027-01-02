@@ -958,6 +958,11 @@ main { b = Buffer<Int32>(1); @lib.put(b) >> out }`, '5', cwd => {
 	const grid = `type Grid = [ cells: Buffer<Float32> ];
 extend Grid (r: Int32, c: Int32): own Grid { [ cells = Buffer<Float32>(r*c) ] };`;
 
+	s.test('generic positional parameters drop Void across targets', a => {
+		checkTargets(a, 'read = <T>(x:T,b:[Void,T]):T { x }; main { read(1,2) >> out }', '1');
+		checkTargets(a, 'read = <T>(x:T,b:[Void,T,Bool]):T { x }; main { read(1,[2,true]) >> out }', '1');
+	});
+
 	s.test('explicit generic record constructors across targets', a => {
 		checkTargets(a, `type Box<T> = [x:Array<T>,n:Int32];
 extend Box <T>():own Box<T> { [x=Array<T>(0),n=0] };

@@ -821,7 +821,10 @@ export function prepareCheckedProgram(
 			const id = specializations.instantiate(key, () => {
 				const scope = preparation.createEnvironment(mainEnvironment, typeArguments);
 				const concrete = (node.parameters ?? []).map((parameter, index) => {
-					const type = preparation.concreteType(parameter.symbol.type ?? BaseTypes.Unknown, typeArguments);
+					const parameterType = parameter.symbol.type ?? BaseTypes.Unknown;
+					const type = typeArguments.size && positionalTuple(parameterType)
+						? semantic.reduceType(parameterType, typeArguments)
+						: preparation.concreteType(parameterType, typeArguments);
 					const resolved = type === BaseTypes.Unknown ? argTypes[index] ?? type : type;
 					const declared = parameters[index];
 					const fn = declared && fnArguments.get(declared);
