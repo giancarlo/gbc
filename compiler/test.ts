@@ -4661,6 +4661,73 @@ id = { $ };`;
 		}
 	});
 
+	s.test('numeric constructors dispatch declared arms before scalar conversion', (a: TestApi) => {
+		const source = `extend Float64 (s: String): Float64 { 1.25 };
+extend Float64 (flag: Bool, x: Float64): Float64 { flag ? x : 0.0 };
+extend Int32 (x: Float64): Int32 { 42 };
+convert = <T>(x: T): Float64 { Float64(x) };
+asInt = (x: Float64): Int32 { Int32(x) };
+main {
+	Float64('1.25') >> out;
+	'thread' -> Float64() >> out;
+	'pipe' >> { Float64($) } >> out;
+	convert('generic') >> out;
+	convert(2) >> out;
+	Float64(x = 3.5, flag = true) >> out;
+	asInt(2.5) >> out
+}`;
+		checkBorrowedCall(a, source, ['1.25', '1.25', '1.25', '1.25', '2', '3.5', '42']);
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			const result = Program().compile(source, { target });
+			a.equalValues(result.errors, []);
+			a.assert(result.ir);
+			a.ok(result.ir.includes('call double @gb.fn.'));
+			a.ok(result.ir.includes('ret i32 42'));
+		}
+	});
+
+	s.test('numeric arms bind after generic specialization and threaded casts', (a: TestApi) => {
+		const declarations = `extend Float64 (s: String, flag: Bool): Float64 { 1.25 };
+extend Int8 (x: Float64, flag: Bool): Int8 { Int8(7) };
+export convert = <T>(x: T): Float64 { Float64(x, true) };
+export thread = <T>(x: T): Float64 { x -> Float64(true) };
+export mark = (): Int32 { 1 };`;
+		checkBorrowedCall(a, `${declarations}
+main { convert('x') >> out; thread('x') >> out; mark() -> Float64() -> Int8(true) >> out }`, ['1.25', '1.25', '7']);
+		for (const fn of ['convert', 'thread']) {
+			const { errors } = Program().compile(`${declarations} main { ${fn}(false) >> out }`);
+			a.ok(errors.some(error => error.message.includes('takes a single numeric value')));
+		}
+	});
+
+	s.test('numeric arms defer nested type parameters until concrete binding', (a: TestApi) => {
+		const declarations = `extend Float64 (b: Buffer<Int32>): Float64 { 1.25 };
+convert = <T>(b: Buffer<T>): Float64 { Float64(b) };`;
+		checkBorrowedCall(a, `${declarations} main { convert(Buffer<Int32>(1)) >> out }`, ['1.25']);
+		const { errors } = Program().compile(`${declarations} main { convert(Buffer<Bool>(1)) >> out }`);
+		a.ok(errors.some(error => error.message.includes('Cannot convert "Buffer<Bool>"')));
+	});
+
+	s.test('checked casts do not fold through a numeric constructor arm', (a: TestApi) => {
+		checkBorrowedCall(a, `extend Float64 (n: Int32): Float64 { 300.0 };
+main {
+	Int8(Float64(1)) >> Int8 { 1 } | NumericOverflow { 2 } | OutOfMemory { 3 } >> out
+}`, ['2']);
+	});
+
+	s.test('unmatched numeric constructor arms preserve cast diagnostics', (a: TestApi) => {
+		for (const [call, message] of [
+			['Float64(false)', 'Cannot convert'],
+			['Float64()', 'requires a numeric argument'],
+			['Float64(1, 2)', 'takes a single numeric value'],
+			['Float64(x)', 'Redundant type constructor'],
+		] as const) {
+			const { errors } = Program().compile(`extend Float64 (s: String): Float64 { 1.25 };
+main { x = 2.5; ${call} >> out }`);
+			a.ok(errors.some(error => error.message.includes(message)));
+		}
+	});
+
 	s.test('numeric thread stages convert the carrier once and reject invalid arguments', (a: TestApi) => {
 		for (const debug of [false, true]) {
 			const program = Program({ debug });

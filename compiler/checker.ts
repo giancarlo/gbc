@@ -92,7 +92,7 @@ export function checker({
 	linkedRoot?: Node;
 	errors: CompilerError[];
 }) {
-	const { findCallArm, findCtorArm } = createCtorLookup(linkedRoot);
+	const { findCallArm, findCtorArm, hasNumericCandidate } = createCtorLookup(linkedRoot);
 	const borrows = linkedBorrows ?? new LinkedBorrows();
 	const { conflicts, stages, stageSources, stageInputs } = borrows;
 	const nestedStageInputs = new Map<NodeMap['fn'], NodeMap['$']>();
@@ -808,7 +808,13 @@ export function checker({
 			}
 			requireInt32(resolve(args), 'Buffer capacity', node);
 		} else if (type.family === 'vector') checkVectorCtorArg(type, node, resolve, template);
-		else if (!threadStage && isNumericType(type)) checkScalarCtorArg(type, node, resolve);
+		else if (!threadStage && isNumericType(type)) checkNumericConstructor(type, node, resolve);
+	}
+
+	function checkNumericConstructor(type: ResolvedType, node: NodeMap['call'], resolve: typeof resolver) {
+		if (resolve === resolver && checkedConstructors.has(node)) return;
+		if (!resolveConstructor(node, resolve)) return checkScalarCtorArg(type, node, resolve);
+		if (resolve === resolver) checkCall(node);
 	}
 
 	function requireInt32(type: Type, label: string, node: Node) {
@@ -886,8 +892,13 @@ export function checker({
 		);
 	}
 
+	function deferredNumericArm(target: ResolvedType, args: Node | undefined, resolve: typeof resolver) {
+		return hasNumericCandidate(target, args) && argumentNodes(args).some(arg => semantic.someType(resolve(itemValue(arg)), isTypeParam));
+	}
+
 	function checkScalarCtorArg(target: ResolvedType, node: NodeMap['call'], resolve: typeof resolver) {
 		const args = node.children[1];
+		if (deferredNumericArm(target, args, resolve)) return;
 		if (!args) {
 			error(`"${target.name}" requires a numeric argument`, node);
 			return;
@@ -1004,10 +1015,17 @@ export function checker({
 		return resolve === resolver || (intrinsic && !fn.parameters?.some(parameter => parameter.ownership === 'var'));
 	}
 
-	function checkRecordConstructor(node: NodeMap['call'], resolve: typeof resolver) {
+	function checkConstructor(node: NodeMap['call'], resolve: typeof resolver, threadArgCount = 0) {
 		const [callee, args] = node.children;
 		if (callee.kind !== 'typeident') return;
 		const type = resolve(callee);
+		if (type.kind === 'type' && isNumericType(type)) {
+			if (deferredNumericArm(type, args, resolve)) return;
+			const arm = resolveConstructor(node, resolve);
+			if (!arm && threadArgCount && hasNumericCandidate(type, args)) checkScalarCtorArg(type, node, resolve);
+			if (arm && resolve === resolver) checkedConstructors.add(node);
+			return arm;
+		}
 		if (type.kind !== 'type' || type.family !== 'data') return;
 		if (resolve === resolver) {
 			if (checkedConstructors.has(node)) return resolveConstructor(node, resolve);
@@ -1029,7 +1047,7 @@ export function checker({
 	) {
 		const [callee, actual] = node.children;
 		const resolveArg = resolveThreadArg ?? resolve;
-		const fn = callee.kind === 'typeident' ? checkRecordConstructor(node, resolveArg) : resolveType(callee);
+		const fn = callee.kind === 'typeident' ? checkConstructor(node, resolveArg, threadArgCount) : resolveType(callee);
 		if (fn?.kind !== 'function') return;
 		const chosen = checkedOverload(fn, node, resolveArg);
 		if (!chosen) return;
@@ -1136,9 +1154,10 @@ export function checker({
 					error('cannot construct an opaque value', node);
 					return;
 				}
-				if (fn.family === 'data') {
-					const arm = checkRecordConstructor(node, resolver);
-					return arm && checkFunctionCall(node, arm, threadArgCount);
+				if (fn.family === 'data' || isNumericType(fn)) {
+					const arm = checkConstructor(node, resolver);
+					if (arm) return checkFunctionCall(node, arm, threadArgCount);
+					if (fn.family === 'data') return;
 				}
 				checkRedundantCtor(fn, node);
 				if (calleeNode.symbol === BufferSymbol) {
@@ -1260,10 +1279,18 @@ export function checker({
 		return !!fn.overloads || deferredCarriers.has(callee);
 	}
 
-	function checkedThreadCall(stage: NodeMap['call'], carrier: Node, spread: boolean, resolve: typeof resolver | undefined, deferred: boolean) {
+	function checkedThreadCall(node: NodeMap['->'], stage: NodeMap['call'], carrier: Node, spread: boolean, resolve: typeof resolver | undefined, deferred: boolean) {
 		if (!resolve && deferred)
 			deferredCarriers.add(stage.children[0]);
-		return threadCall(stage, carrier, spread);
+		const call = threadCall(stage, carrier, spread);
+		const until = unconditional.get(node);
+		if (until) unconditional.set(call, until);
+		return call;
+	}
+
+	function threadCastType(call: NodeMap['call'], resolve: typeof resolver) {
+		const callee = call.children[0];
+		if (callee.kind === 'typeident' && isNumericType(callee.symbol.type)) return resolve(call);
 	}
 
 	function checkThreadStages(node: NodeMap['->'], resolve?: typeof resolver): void {
@@ -1278,16 +1305,22 @@ export function checker({
 			const stage = node.children[i];
 			if (!stage || stage.kind !== 'call') continue;
 			const spreadCarrier = i === 1;
-			const call = checkedThreadCall(stage, carrier, spreadCarrier, resolve, deferredOwnership);
+			const call = checkedThreadCall(node, stage, carrier, spreadCarrier, resolve, deferredOwnership);
 			checkTextConversion(call, resolveType);
-			const until = unconditional.get(node);
-			if (until) unconditional.set(call, until);
 			const threadArgCount = spreadCarrier ? input.modes.length : 1;
 			const resolved = resolve
 				? specializeCall(call, resolve, arg => arg === carrier && carrierType ? carrierType : resolve(arg), threadArgCount)
 				: checkCall(call, threadArgCount);
 			if (resolved === 'rejected') return;
-			if (!resolved) continue;
+			if (!resolved) {
+				const output = threadCastType(call, resolveType);
+				if (output) {
+					carrier = call;
+					carrierType = output;
+					modes = ['own'];
+				}
+				continue;
+			}
 			deferredOwnership ||= resolved.deferredOverload;
 			if (!deferredOwnership)
 				checkThreadMutableArgs(resolved.chosen, carrier, modes);

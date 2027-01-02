@@ -236,18 +236,6 @@ const OP_I32_REM_S = 0x6f;
 const OP_I32_REM_U = 0x70;
 const OP_I32_AND = 0x71;
 
-const SCALAR_CTORS: Record<string, ResolvedType> = {
-	Int8: BaseTypes.Int8,
-	Int16: BaseTypes.Int16,
-	Int32: BaseTypes.Int32,
-	Int64: BaseTypes.Int64,
-	Uint8: BaseTypes.Uint8,
-	Uint16: BaseTypes.Uint16,
-	Uint32: BaseTypes.Uint32,
-	Uint64: BaseTypes.Uint64,
-	Float32: BaseTypes.Float32,
-	Float64: BaseTypes.Float64,
-};
 const OP_I32_OR = 0x72;
 const OP_I32_XOR = 0x73;
 const OP_I32_SHL = 0x74;
@@ -3638,7 +3626,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const args = node.children[1];
 		if (!args) throw new Error(`${target.name}() requires an argument`);
 		const inferred = inferType(args, fn);
-		const facts = numericConversion(target, args, inferred);
+		const facts = numericConversion(target, args, inferred, preparation.hasNumericArm(arg => inferType(arg, fn)));
 		if (facts?.checked) return compileCheckedFloatToInt(target, node, args, fn, facts);
 		const t = compileExpr(args, fn);
 		if (target.family === 'float') {
@@ -3978,8 +3966,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 		node: NodeMap['call'],
 	): Type {
-		const arm = ownership.findCallArm(target, args, preparation.semantic, arg => inferType(arg, fn));
-		if (arm) return compileTemplateCall(arm.node, args, fn, arm.symbol);
 		const visible = Object.keys(target.members).filter(
 			k => k !== '__trace',
 		);
@@ -4857,8 +4843,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const calleeType = typeOf(callee.symbol);
 			if (isVectorType(calleeType))
 				return compileVectorCtor(calleeType, args, fn);
-			const target = SCALAR_CTORS[callee.symbol.name ?? ''];
-			if (target) return compileScalarCtor(target, node, fn);
 			if (callee.symbol === BufferSymbol)
 				return compileBufferCtor(
 					bufferTypeOf(BaseTypes.Unknown),
@@ -4872,6 +4856,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				return compileStringCtor(args, fn);
 			if (calleeType.family === 'char')
 				return compileCharCtor(args, fn);
+			const arm = ownership.findCallArm(calleeType, args, preparation.semantic, arg => inferType(arg, fn));
+			if (arm) return compileTemplateCall(arm.node, args, fn, arm.symbol);
 			if (isNumericType(calleeType))
 				return compileScalarCtor(calleeType, node, fn);
 			if (calleeType.family === 'data')

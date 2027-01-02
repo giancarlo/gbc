@@ -4,7 +4,7 @@ import type { Node, NodeMap } from './node.js';
 import type { ExpressionContext, ThreadResolution } from './preparation.js';
 import { specializeType, type SpecializationEnvironment } from './specialization.js';
 import { argumentNodes as argListFromCall, bindCallArguments, canAssign, sameType, type createSemanticContext, composes, dataItems, dispatchArms, itemValue, numericConversion, resolveArgNodes } from './semantic.js';
-import { BaseTypes, BufferSymbol, Flags, unifyTypeParam, StackIntrinsic, hasHandle, isCollection, isHeapType, isIntType } from './symbol-table.js';
+import { BaseTypes, BufferSymbol, Flags, unifyTypeParam, StackIntrinsic, hasHandle, isCollection, isHeapType, isIntType, isNumericType } from './symbol-table.js';
 import type { OwnershipMode, ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
 type EmissionType = Extract<ResolvedType, { family: 'emission' }>;
@@ -345,12 +345,15 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		)
 			return true;
 		const type = typeOf(callee.symbol, context.environment);
-		if (type.kind === 'type' && type.family === 'data') {
+		if (type.kind === 'type' && (type.family === 'data' || isNumericType(type))) {
 			const arm = findCallArm(type, args, resolution.semantic, arg => expressionType(arg, context));
-			return arm ? fnReturnsOwned(arm.node, context) : hasHandle(type);
+			if (arm) return fnReturnsOwned(arm.node, context);
+			if (type.family === 'data') return hasHandle(type);
 		}
-		if (args && type.kind === 'type' && isIntType(type))
-			return !!numericConversion(type, args, expressionType(args, context))?.checked;
+		if (args && type.kind === 'type' && isIntType(type)) {
+			const resolve = (arg: Node) => expressionType(arg, context);
+			return !!numericConversion(type, args, resolve(args), resolution.constructors.hasNumericArm(resolution.semantic, resolve))?.checked;
+		}
 		if (type.kind !== 'type' || type.family !== 'string') return false;
 		if (!args || args.kind === ',') return false;
 		return ctorAllocsFresh(expressionType(args, context), context);
@@ -646,11 +649,12 @@ export function createCtorLookup(root: Node) {
 			const node = findCtorArm(target.name, input, symbol => symbol.type ?? BaseTypes.Unknown);
 			return node && { node, symbol: node.symbol };
 		}
-		if (target.kind !== 'type' || target.family !== 'data') return;
+		if (target.kind !== 'type' || (target.family !== 'data' && !isNumericType(target))) return;
 		const arms = typeCtorArms.get(target.name)?.flatMap(node => {
 			const { symbol } = node;
 			const result = symbol.returnType;
 			if (result === target) return [{ node, symbol }];
+			if (target.family !== 'data') return [];
 			const app = target.generic;
 			const pattern = result?.kind === 'type' && result.family === 'data' && result.generic;
 			if (!app || !pattern || pattern.declaration !== app.declaration || pattern.args.length !== app.args.length) return [];
@@ -705,5 +709,17 @@ export function createCtorLookup(root: Node) {
 		}
 		return undefined;
 	}
-	return { findCtorArm, findCallArm };
+	function hasNumericArm(semantic: ConstructorResolution, resolve: (node: Node) => Type) {
+		return (call: NodeMap['call']) => {
+			const [callee, args] = call.children;
+			return callee.kind === 'typeident' && !!findCallArm(callee.symbol.type, args, semantic, resolve);
+		};
+	}
+
+	function hasNumericCandidate(target: ResolvedType, args: Node | undefined) {
+		return typeCtorArms.get(target.name)?.some(({ symbol }) => symbol.returnType === target &&
+			!bindCallArguments(symbol.parameters ?? [], argListFromCall(args)).errors.length);
+	}
+
+	return { findCtorArm, findCallArm, hasNumericArm, hasNumericCandidate };
 }

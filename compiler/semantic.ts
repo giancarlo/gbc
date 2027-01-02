@@ -191,9 +191,9 @@ function integerConversionRange(target: ResolvedType) {
 	return { minimum, maximum };
 }
 
-export function numericConversion(target: ResolvedType, argument: Node, source: Type) {
+export function numericConversion(target: ResolvedType, argument: Node, source: Type, hasArm?: (call: NodeMap['call']) => boolean) {
 	if (!isIntType(target) || !isFloatType(source)) return;
-	const constant = constantNumericValue(argument);
+	const constant = constantNumericValue(argument, hasArm);
 	const checked = constant === undefined || !floatFitsInteger(constant, target);
 	return {
 		...integerConversionRange(target), checked,
@@ -314,7 +314,7 @@ export function staticLength(type: Type): number | undefined {
 	return type.family === 'data' ? Object.keys(type.members).length : 1;
 }
 
-export function constantNumericValue(node: Node): number | undefined {
+function constantNumericValue(node: Node, hasArm?: (call: NodeMap['call']) => boolean): number | undefined {
 	if (node.kind === 'number' && typeof node.value === 'number') return node.value;
 	if (node.kind !== 'call') return;
 	const callee = node.children[0];
@@ -326,7 +326,7 @@ export function constantNumericValue(node: Node): number | undefined {
 		!isNumericType(callee.symbol.type)
 	)
 		return;
-	return constantNumericValue(argument);
+	return hasArm?.(node) ? undefined : constantNumericValue(argument, hasArm);
 }
 
 function functionElementReturn(
@@ -1315,7 +1315,7 @@ export function createSemanticContext(
 		return canAssign(target, t);
 	}
 
-	function scalarCtorType(node: NodeMap['call'], resolve: (node: Node) => Type = resolver): Type | undefined {
+	function scalarCtorType(node: NodeMap['call'], resolve: (node: Node) => Type = resolver, hasArm = (call: NodeMap['call']) => !!resolveConstructor?.(call, resolve)): Type | undefined {
 		const callee = node.children[0];
 		const argument = node.children[1];
 		if (
@@ -1326,8 +1326,9 @@ export function createSemanticContext(
 			(callee.symbol.type.family !== 'int' && callee.symbol.type.family !== 'uint')
 		)
 			return;
+		if (hasArm(node)) return callee.symbol.type;
 		const source = resolve(argument);
-		return numericConversion(callee.symbol.type, argument, source)?.resultType;
+		return numericConversion(callee.symbol.type, argument, source, hasArm)?.resultType;
 	}
 
 	function returnedArgumentIndices(target: SymbolMap['function'], count: number, typeAt: (index: number) => Type | undefined) {

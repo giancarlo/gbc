@@ -82,6 +82,7 @@ export function prepareProgram(root: Node, definitions: readonly Node[] = []): P
 
 function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext = createSemanticContext(true)) {
 	const constructors = createCtorLookup(linkedRoot);
+	const hasNumericArm = (resolve: (node: Node) => Type) => constructors.hasNumericArm(semantic, resolve);
 	const { threadCall, fallbackResultType, reduceType, callTypeBindings, resolveCallReturn } = semantic;
 
 	function typeOf(symbol: Readonly<Symbol>, environment: SpecializationEnvironment): Type {
@@ -125,13 +126,13 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 		environment: SpecializationEnvironment,
 	): ThreadResolution | undefined {
 		const callee = call.children[0];
-		if (callee.kind === 'typeident' && isNumericType(typeOf(callee.symbol, environment))) {
-			const output = resolveType(call);
-			return { output, classification: classifyEmission(fixedEmissionType([output])) };
-		}
 		const declared = callee.kind === 'typeident'
 			? constructors.findCallArm(typeOf(callee.symbol, environment), call.children[1], semantic, resolveType)?.symbol
 			: resolveFunction(callee);
+		if (!declared && callee.kind === 'typeident' && isNumericType(typeOf(callee.symbol, environment))) {
+			const output = resolveType(call);
+			return { output, classification: classifyEmission(fixedEmissionType([output])) };
+		}
 		if (!declared) return;
 		const target = semantic.selectCallFunction(declared, call.children[1], resolveType, select) ?? declared;
 		const argTypes = semantic.callArgumentTypes(target, call.children[1], resolveType);
@@ -260,10 +261,11 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 	function inferTypeConstructorCall(node: NodeMap['call'], context: ExpressionContext): Type {
 		const callee = node.children[0];
 		if (callee.kind !== 'typeident') return BaseTypes.Unknown;
+		const resolve = (child: Node) => expressionType(child, context);
 		const arm = callee.symbol.type === BaseTypes.String
-			? constructors.findCallArm(callee.symbol.type, node.children[1], semantic, child => expressionType(child, context))
+			? constructors.findCallArm(callee.symbol.type, node.children[1], semantic, resolve)
 			: undefined;
-		return arm?.symbol.returnType ?? semantic.bufferCtorType(node) ?? semantic.scalarCtorType(node, child => expressionType(child, context)) ?? typeOf(callee.symbol, context.environment);
+		return arm?.symbol.returnType ?? semantic.bufferCtorType(node) ?? semantic.scalarCtorType(node, resolve, hasNumericArm(resolve)) ?? typeOf(callee.symbol, context.environment);
 	}
 
 	function inferCallType(node: NodeMap['call'], context: ExpressionContext): Type {
@@ -505,7 +507,7 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 			threadResolution, staticMemberFunction, resolveOverload,
 			returnedArguments: (target, args, context) => semantic.returnedArguments(target, args, node => expressionType(node, context)),
 		}, externalExports),
-		semantic, createEnvironment: createSpecializationEnvironment, typeOf,
+		semantic, hasNumericArm, createEnvironment: createSpecializationEnvironment, typeOf,
 		functionResult, concreteType, expressionType, stageReturn, stageInputType, functionTypeOf, functionArgument, staticMemberFunction, resolveOverload, resolvePipeOverload, threadResolution, valueFallbackType,
 		emissionType, threadCall, resolveThreadCall, prepareThread,
 		borrowOrigins: (node: Node, context: ExpressionContext) => semantic.borrowOrigins(node, call => threadResolution(call, context)?.target),
@@ -867,7 +869,7 @@ export function prepareCheckedProgram(
 					if (arm) calls.set(node, bind(arm.symbol, [args], node).call);
 				} else {
 					if (target.family === 'data') preparation.stampErrorData(args, target, environment);
-					const range = numericConversion(target, args, argument);
+					const range = numericConversion(target, args, argument, preparation.hasNumericArm(resolve));
 					conversions.set(node, { target, range });
 					if (range) return range.resultType;
 				}
