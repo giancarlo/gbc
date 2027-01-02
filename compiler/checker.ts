@@ -3897,7 +3897,7 @@ export function checker({
 				const input = pipeSourceType(source, resolver(source));
 				if (pipeStageFn(stage)?.overloads?.some(checksByteOffsets) || sparsePipe(input, selectedPipeStage(stage, input)))
 					checkPipeInput(stage, input, source);
-				else recordPipeGrowth(stage, input, source);
+				else checkPipeEffects(stage, input, source);
 			}
 		}
 		if (node.kind === 'call' && !threadStage) checkStageSlot(node);
@@ -4153,7 +4153,7 @@ export function checker({
 			: supplied;
 		if (types.some(isTypeParam)) return;
 		const args = bound?.arguments ?? (source && checksByteOffsets(fn)
-			? semantic.stageArguments(source, input, fn.parameters).args : []);
+			? semantic.stageArguments(source, input, fn.parameters) : []);
 		if (source && types.some(sparseType)) checkMutableCallArgs(fn, stage, args, 0, false, resolve);
 		checkCallArgs(fn, types, stage, args, resolve, defaultsOnly ? bound?.defaulted : undefined);
 	}
@@ -4171,23 +4171,25 @@ export function checker({
 		return arm && input.kind === 'type' && input.family === 'data' && semantic.pipeArgumentTypes(input, arm).some(sparseType);
 	}
 
-	function recordPipeGrowth(stage: Node, emit: Type, source: Node) {
+	function checkPipeEffects(stage: Node, emit: Type, source: Node, resolve = resolver) {
 		if (emit.kind !== 'type' || (emit.family !== 'buffer' && emit.family !== 'data')) return;
 		const arm = selectedPipeStage(stage, emit);
 		if (!arm) return;
-		if (sparsePipe(emit, arm)) {
-			if (stage.kind === 'fn' && arm.parameters) {
-				const { args } = semantic.stageArguments(source, emit, arm.parameters);
-				checkMutableCallArgs(arm, stage, args);
-			}
-			return;
+		const params = arm.parameters;
+		const sparse = sparsePipe(emit, arm);
+		const tuple = source.kind === 'data' && params && params.length > 1 && params.some(p => p.ownership === 'var');
+		if (params && (sparse ? stage.kind === 'fn' : tuple)) {
+			const bound = stage.kind !== 'fn' && bindCallArguments(params, [source]);
+			const args = bound && !bound.errors.length ? bound.arguments : semantic.stageArguments(source, emit, params);
+			checkMutableCallArgs(arm, stage, args, 0, false, resolve);
 		}
+		if (sparse) return;
 		recordGrowth(arm, source, 0);
 	}
 
 	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node, resolve = resolver) {
 		if (emit?.kind !== 'type' || emit.family === 'unknown' || emit.family === 'void') return;
-		if (source) recordPipeGrowth(stage, emit, source);
+		if (source) checkPipeEffects(stage, emit, source, resolve);
 		const fn = stage.kind === 'ident' || stage.kind === '.' ? pipeStageFn(stage) : undefined;
 		const members = emit.family === 'union' ? emit.members : [emit];
 		if (fn) {
@@ -4421,9 +4423,11 @@ export function checker({
 
 	function checkStageParameter(stage: Node, mode: OwnershipMode | undefined, fn: SymbolMap['function'], input: () => Type, source?: Node) {
 		const expected = fn.parameters?.[0]?.ownership;
-		if (expected === 'var' && source) borrows.mutableStageInputs.set(stage, source);
-		if (expected === 'var' && mode !== 'own' && mode !== 'var')
-			error('a `var` stage requires mutable access from its input', stage);
+		if (expected === 'var' && (source?.kind !== 'data' || fn.parameters?.length === 1)) {
+			if (source) borrows.mutableStageInputs.set(stage, source);
+			if (mode !== 'own' && mode !== 'var')
+				error('a `var` stage requires mutable access from its input', stage);
+		}
 		const consumes = expected === 'own' || (fn.parameters?.some(p => p.ownership === 'own') && movedPipeBuffer(input(), fn) >= 0);
 		if (consumes && mode === 'var')
 			error('cannot move mutable borrow into `own` stage', stage);

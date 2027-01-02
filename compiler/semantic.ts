@@ -1360,22 +1360,21 @@ export function createSemanticContext(
 			? storedFields(input, type, dataMemberKeys(type.members))
 			: layout?.flatMap(index => values[index] ?? []) ?? values;
 		const order = inlinePipeOrder(keys, parameters.map(parameter => parameter.name));
-		const args = parameters.map((_, i) => {
-			const item = items[order?.[i] ?? i];
-			return item && itemValue(item);
-		});
-		return { source, items, args };
-	}
-
-	function stageBindings(input: Node, type: Type, parameters: Symbol[]) {
-		const { source, items, args } = stageArguments(input, type, parameters);
-		parameters.forEach((parameter, i) => {
+		return parameters.map((_, i): Node | undefined => {
 			if (i === parameters.length - 1 && items.length > parameters.length && source?.kind === 'data') {
 				const list = source.children[0];
 				if (list?.kind === ',')
-					pipeInputs.set(parameter, { ...source, children: [{ ...list, children: items.slice(i).map(itemValue) }] });
+					return { ...source, children: [{ ...list, children: items.slice(i).map(itemValue) }] };
 				return;
 			}
+			const item = items[order?.[i] ?? i];
+			return item && itemValue(item);
+		});
+	}
+
+	function stageBindings(input: Node, type: Type, parameters: Symbol[]) {
+		const args = stageArguments(input, type, parameters);
+		parameters.forEach((parameter, i) => {
 			const arg = args[i];
 			if (arg) pipeInputs.set(parameter, arg);
 		});

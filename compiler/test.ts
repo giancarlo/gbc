@@ -12720,6 +12720,59 @@ set(${owner}.buffer,0,'new'); alias >> out }`,
 					expected: `mutable borrow of "${owner}.buffer" overlaps live element borrow "alias"`,
 				});
 		});
+		p('Tuple mutations respect live element loans and allow retry after the last read.', (a: TestApi) => {
+			const program = Program();
+			const source = (body: string) => `main { b = Buffer<String>(2); set(b,0,'s\${2}'); x = get(b,0); ${body} }`;
+			const write = "[b,0,'new'] >> set";
+			for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+				const result = program.compile(source(`${write}; x >> out`), { target });
+				a.equalValues(result.errors.map(e => e.message), ['mutable borrow of "b" overlaps live element borrow "x"']);
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			}
+			const valid = program.compile(source(`x >> out; ${write}; get(b,0) >> out`));
+			a.equalValues(valid.errors, []);
+			a.assert(valid.bytes);
+			const output: string[] = [];
+			a.equal(runWasm(valid.bytes, text => output.push(text)).exitCode, 0);
+			a.equalValues(output, ['s2', 'new']);
+			checkBorrowedCall(a, source("c = Buffer<String>(1); [c,0,'new'] >> set; x >> out; get(c,0) >> out"), ['s2', 'new']);
+		});
+		p('Tuple stages check the selected mutable argument at its bound position.', a => {
+			const source = (tuple: string) => `replace = (i: Int32, buf: var Buffer<String>) { set(buf,i,'new') }
+| (i: Bool, buf: Buffer<String>) { length(buf) >> out };
+main { b = Buffer<String>(1); set(b,0,'old'); x = get(b,0); ${tuple} >> replace; x >> out }`;
+			for (const tuple of ['[0,b]', '[idx=0,items=b]', '[buf=b,i=0]'])
+				a.compileError({ src: source(tuple), expected: 'mutable borrow of "b" overlaps live element borrow "x"' });
+			for (const tuple of ['[true,b]', '[idx=true,items=b]'])
+				checkBorrowedCall(a, source(tuple), ['1', 'old']);
+			a.compileError({
+				src: "f = (b: Buffer<String>) { [b,0,'new'] >> set }; main { b = Buffer<String>(1); f(b) }",
+				expected: 'cannot mutably borrow shared binding "b"',
+			});
+			a.compileError({
+				src: `main { b = Buffer<String>(1); set(b,0,'old'); x = get(b,0);
+[items=b,i=0] >> (dst: var Buffer<String>, i: Int32) { set(dst,i,'new') }; x >> out }`,
+				expected: 'mutable borrow of "b" overlaps live element borrow "x"',
+			});
+			const omitted = (body: string) => `replace = (i: Int32 = 0, buf: var Buffer<String>) { set(buf,i,'new') };
+main { b = Buffer<String>(1); set(b,0,'old'); ${body} }`;
+			checkBorrowedCall(a, omitted('[buf=b] >> replace; get(b,0) >> out'), ['new']);
+			a.compileError({
+				src: omitted('x = get(b,0); [buf=b] >> replace; x >> out'),
+				expected: 'mutable borrow of "b" overlaps live element borrow "x"',
+			});
+			const rest = (last: string) => `main { b = Buffer<String>(1);
+[b,0,${last}] >> (dst: var Buffer<String>, tail) { length(tail.1) >> out; set(dst,0,'new') } }`;
+			a.compileError({ src: rest('b'), expected: 'mutable borrow of "b" overlaps argument 2' });
+			checkBorrowedCall(a, rest('Buffer<String>(2)'), ['2']);
+			for (const call of ['copy(b,b)', '[b,b] >> copy'])
+				a.compileError({
+					src: `copy = (dst: var Buffer<String>, src: Buffer<String>) { length(src) >> out; set(dst,0,'new') };
+main { b = Buffer<String>(1); ${call} }`,
+					expected: 'mutable borrow of "b" overlaps argument 2',
+				});
+		});
 		p('Inline and named mutable stages respect live element loans.', a => {
 			for (const stage of ["{ set($,0,'new'); done }", 'replace']) {
 				const helper = stage === 'replace' ? "replace = (x: var Buffer<String>) { set(x,0,'new') };" : '';
@@ -12775,10 +12828,12 @@ set(b,0,'old'); alias = other >> { get(b,0) }; set(${owner},0,'new'); alias >> o
 			checkBorrowedCall(a, source('other'), ['old']);
 		});
 		p('Test blocks enforce the same live element loans as main.', a => {
-			const result = Program().compileTest(`#test { b = Buffer<String>(1); set(b,0,'old');
-alias = get(b,0); set(b,0,'new'); alias >> out } export target = (): Int32 { 1 }`);
-			a.equal(result.bytes, undefined);
-			a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')));
+			for (const write of ["set(b,0,'new')", "[b,0,'new'] >> set"]) {
+				const result = Program().compileTest(`#test { b = Buffer<String>(1); set(b,0,'old');
+alias = get(b,0); ${write}; alias >> out } export target = (): Int32 { 1 }`);
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(e => e.message.includes('mutable borrow of "b" overlaps live element borrow "alias"')));
+			}
 		});
 		p('Numeric field access and non-Copy element projections retain the buffer loan.', a => {
 			a.compileError({
