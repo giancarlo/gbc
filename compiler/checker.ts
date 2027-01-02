@@ -843,20 +843,60 @@ export function checker({
 		}, size)?.limit;
 	}
 
-	function checkWindow(buffer: Node, start: Node, end: Node, at: number) {
+	function windowSizeBounds(buffer: Node, type: Type, at: number): Bounds {
+		const size = windowBounds(buffer, new Set(), undefined, at) ?? unknownExtent;
+		if (!sparseType(type)) return size;
+		const maximum = maximumSlots(type.elem);
+		function bounded(value: Bounds): Bounds {
+			if (value.limit <= maximum) return value;
+			return { ...value, limit: maximum, choices: value.choices?.map(bounded) };
+		}
+		return bounded(size);
+	}
+
+	function vacantWindowSlot(buffer: Node, start: Node, end: Node, node: Node) {
+		const writes = sparseWrites(buffer, node.end);
+		const covered = (index: Node) => (rangeWidth(start, index)?.minimum ?? -1) >= 0 &&
+			(rangeWidth(index, end)?.minimum ?? 0) > 0;
+		const assumeLive = (probe: SlotProbe) => {
+			if (!samePath(probe.buffer, buffer) || !covered(probe.index)) return;
+			const bounds = indexBounds(probe.index);
+			for (const [write] of writes) {
+				if (write.start <= probe.node.end) continue;
+				const other = indexBounds(write.index);
+				if (!bounds || !other || intersectsSlots(bounds, other)) return;
+			}
+			return true;
+		};
+		const memo: TruthMemo = new Map();
+		for (let guard = guards.get(node); guard; guard = guard.parent) {
+			const outcome = knownTruth(guard.condition, memo, assumeLive);
+			if (outcome !== undefined && outcome !== guard.expected && knownTruth(guard.condition) === undefined) return true;
+		}
+		if (covered(start) && slotState(buffer, start, node) === false) return true;
+		for (const [{ clear, index }] of writes)
+			if (clear && index && covered(index) && slotState(buffer, index, node) === false) return true;
+		return false;
+	}
+
+	function checkWindow(buffer: Node, start: Node, end: Node, node: Node) {
+		const at = node.end;
+		const type = resolver(buffer);
+		const sparse = sparseType(type);
+		const extent = sparse ? 'slot capacity' : 'buffer length';
 		const left = indexBounds(start), right = indexBounds(end);
 		if (left && left.limit < 0) return error('window start must be non-negative', start);
 		if (right && right.limit < 0) return error('window end must be non-negative', end);
 		if (left && right && left.minimum > right.limit) return error('window start must not exceed end', start);
-		const size: Bounds = windowBounds(buffer, new Set(), undefined, at) ?? { minimum: 0, limit: maxInt32 };
+		const size = windowSizeBounds(buffer, type, at);
 		if (Math.max(left?.minimum ?? 0, right?.minimum ?? 0) > size.limit)
-			return error(`window range exceeds buffer length (at most ${size.limit})`, end);
+			return error(`window range exceeds ${extent} (at most ${size.limit})`, end);
 		const status = rangeStatus(left ?? unknownExtent, right ?? unknownExtent, size, at, start, end);
 		if (status === 0)
-			return error('window range must satisfy 0 <= start <= end <= buffer length', end);
+			return error('window range must satisfy 0 <= start <= end <= ' + extent, end);
 		if ([start, end].some(bound => exceedsExtent(buffer, bound, size, at)))
-			return error('window range exceeds buffer length', end);
-		if (status === 1)
+			return error('window range exceeds ' + extent, end);
+		if (status === 1 || sparse && vacantWindowSlot(buffer, start, end, node))
 			error('window includes a vacant slot; initialize every element with set first', buffer);
 	}
 
@@ -864,7 +904,7 @@ export function checker({
 
 	function windowVacancy(buffer: Node, required: RequiredSlots, at: number, limit: number, decisions: Decisions) {
 		const type = resolver(buffer);
-		if (type.kind !== 'type' || type.family !== 'buffer' || !hasHandle(type.elem)) return false;
+		if (type.kind !== 'type' || type.family !== 'buffer' || !(sparseType(type) || hasHandle(type.elem))) return false;
 		const writes: Growth[] = [];
 		visitStorageWrites(buffer, at, write => writes.push(write));
 		const merged = mergeWrites(writes).map(write =>
@@ -1288,7 +1328,7 @@ export function checker({
 	}
 
 	function checkSparse(element: Type, op: string | undefined, buffer: Node | undefined, index: Node | undefined, node: Node) {
-		if (!buffer || !index || !op) return;
+		if (!buffer || !index || !op || op === 'window') return;
 		if (op === 'occupied') occupancy.set(node, { buffer, index, node });
 		pendingBounds.push(() => {
 			const bounds = indexBounds(index);
@@ -1486,7 +1526,7 @@ export function checker({
 		if (chosen.flags & Flags.Intrinsic) {
 			const [buffer, start, end] = argNodes;
 			if (buffer && start && end && chosen.name === 'window')
-				pendingBounds.push(() => checkWindow(buffer, start, end, node.end));
+				pendingBounds.push(() => checkWindow(buffer, start, end, node));
 			if (buffer && start && chosen.name === 'get' && !isStringRead(chosen))
 				pendingBounds.push(() => checkWindowRead(buffer, start, node.end));
 		}

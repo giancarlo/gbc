@@ -4467,14 +4467,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitLoadLocal(view, fn);
 		emitSlotAddr(base, left, fieldBytes(type.elem), fn);
 		fn.body.push(OP_I32_STORE, 2, 8);
-		const offset = resourceOffset(type.elem);
-		if (offset !== undefined) {
+		const offset = type.storage === 'sparse' ? undefined : resourceOffset(type.elem);
+		if (type.storage === 'sparse' || offset !== undefined) {
 			fn.body.push(OP_BLOCK, 0x40, OP_LOOP, 0x40);
 			emitLoadLocal(left, fn);
 			emitLoadLocal(right, fn);
 			fn.body.push(OP_I32_EQ, OP_BR_IF, 1);
-			emitSlotAddr(base, left, fieldBytes(type.elem), fn);
-			emitFieldLoad(BaseTypes.Int32, offset, fn);
+			if (offset === undefined) slotBit(base, left, fieldBytes(type.elem), fn).read();
+			else {
+				emitSlotAddr(base, left, fieldBytes(type.elem), fn);
+				emitFieldLoad(BaseTypes.Int32, offset, fn);
+			}
 			fn.body.push(OP_I32_EQZ);
 			emitTrapIf(fn);
 			emitLoadLocal(left, fn);
@@ -4483,7 +4486,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_BR, 0, OP_END, OP_END);
 		}
 		emitLoadLocal(view, fn);
-		return type;
+		return bufferTypeOf(type.elem);
 	}
 
 	function emitSlotAddr(

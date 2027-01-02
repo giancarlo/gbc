@@ -982,6 +982,10 @@ ${source}`, expected, cwd => {
 		});
 	}
 
+	windowModuleCase('Slots windows preserve borrowed strings through source and standalone modules',
+		`export view = <T>(s: Slots<T>, i: Int32): Buffer<T> { window(s,i,i+1) };`,
+		`main { s=Slots<String>(4); set(s,2,'name\${2}'); get(@lib.view(s,2),0) >> out; unset(s,2); occupied(s,2) >> out }`, 'name2false');
+
 	windowModuleCase('Buffer windows borrow through source and standalone module boundaries',
 		`export sub = <T>(b: Buffer<T>, i: Int32): Buffer<T> { window(b,i,length(b)) };
 export read = (b: Buffer<Int32>): Int32 { get(b,0) };`,
@@ -1004,8 +1008,17 @@ main {
 	(length(e) == 0 && length(w) == 2 ? get(one,0) : 'bad') >> out;
 	get(w,1) >> out; '!' >> out; get(b,1) >> out
 }`;
-		const sys = { readFile: () => src, readBytes: () => new Uint8Array() };
-		const cases = [{ sys, debug: false, expected: 'firstsecond!0first' }];
+		const sparse = `sub = <T>(b: Slots<T>, i: Int32): Buffer<T> { window(b,i,i+2) };
+main {
+	b = Slots<String>(5); set(b,1,'first'); set(b,2,'second');
+	'B' >> out; w = sub(b,1); e = window(b,5,5); one = window(w,0,1);
+	(length(e) == 0 && length(w) == 2 ? get(one,0) : 'bad') >> out;
+	get(w,1) >> out; '!' >> out; get(b,1) >> out
+}`;
+		const cases = [src, sparse].map(source => ({
+			sys: { readFile: () => source, readBytes: () => new Uint8Array() },
+			debug: false, expected: 'firstsecond!0first',
+		}));
 		allocationTest(a, false, cases);
 		if (hasLinker) allocationTest(a, true, cases);
 	});
@@ -3505,6 +3518,40 @@ main {
 		slotCase(`sparse slots reject invalid dynamic capacity ${size}`, `
 			make = (n:Int32):own Slots<Int64> { Slots<Int64>(n) };
 			main { make(${size}) >> capacity >> out }`);
+
+	slotCase('Slots windows preserve inline record stride and ownership through nested reads', `
+		type Row = [key:Int32, name:String];
+		view = <T>(b:Slots<T>,i:Int32):Buffer<T> { window(b,i,i+2) };
+		read = (b:Buffer<Row>):String { get(window(b,1,2),0).name };
+		main {
+			b=Slots<Row>(10); set(b,7,[key=1,name='first']); set(b,8,[key=2,name='last\${8}']);
+			w=view(b,7); get(w,0).key >> out; read(w) >> out; unset(b,7); occupied(b,8) >> out
+		}`, '1last8true');
+
+	slotCase('Slots windows keep Buffer identity through recursive tagged calls', `
+		read = (a: Buffer<Int32> | String, n:Int32):Int32 {
+			n == 0 ? (a >> Buffer<Int32> { length($)*10+get($,0) } | String { length($) }) : read(a,n-1)
+		};
+		outer = (f:Bool):Int32 {
+			b=Slots<Int32>(2); set(b,1,7);
+			next read(f ? window(b,1,2) : 'abc',1)
+		};
+		main { outer(true) >> out; outer(false) >> out }`, '173');
+
+	slotCase('Slots windows permit empty endpoints and relative scalar reads', `
+		main {
+			b=Slots<Int32>(4); set(b,2,0); length(window(b,4,4)) >> out;
+			b -> window(2,3) -> get(0) >> out; [b,2,3] >> window >> length >> out;
+			set(b,2,7); get(b,2) >> out
+		}`, '0017');
+
+	for (const [label, setup, start, end] of [
+		['hole', '', 0, 3], ['cleared', 'set(b,1,1); unset(b,1);', 0, 3],
+		['extracted', 'set(b,1,1); extract(b,1) >> out;', 0, 3],
+		['past capacity', '', 3, 4], ['negative', '', -1, 0], ['reversed', '', 2, 1],
+	]) slotCase(`Slots windows trap before length on dynamic ${label}`, `
+		size = (b:Slots<Int32>,i:Int32,j:Int32):Int32 { length(window(b,i,j)) };
+		main { b=Slots<Int32>(3); set(b,0,0); set(b,2,0); ${setup} size(b,${start},${end}) >> out }`);
 
 	slotCase('Buffer windows retain their offset and extent in borrowed tagged unions', `
 		read = (a: Buffer<Int32> | String, n:Int32):Int32 {

@@ -12709,8 +12709,17 @@ check = (): Bool {
 	set(b,2,9); next valid && get(b,2) == 9
 };
 main { (check() ? 'ok' : 'bad') >> out }`;
-			for (const debug of [false, true]) {
-				const result = Program({ debug }).compile(src);
+			const sparse = `sub = <T>(b: Slots<T>, i: Int32): Buffer<T> { window(b,i,i+2) };
+check = (): Bool {
+	b = Slots<Int32>(4); set(b,1,7); set(b,2,8);
+	w = sub(b,1); e = window(b,4,4); one = window(w,1,2);
+	valid = length(e) == 0 && length(w) == 2 && length(one) == 1 &&
+		get(one,0) == 8 && get(w,0) == 7 && get(w,1) == 8;
+	unset(b,2); next valid && !occupied(b,2)
+};
+main { (check() ? 'ok' : 'bad') >> out }`;
+			for (const source of [src, sparse]) for (const debug of [false, true]) {
+				const result = Program({ debug }).compile(source);
 				a.equalValues(result.errors, []);
 				a.assert(result.bytes);
 				const output: string[] = [];
@@ -14759,6 +14768,56 @@ export target = (): Int32 { 0 }`,
 
 	h('Sparse slots', ({ testBlock, compileError, runtimeTrap, memoryLimit, modules }) => {
 		modules({
+			p: 'Borrowed window elements retain the sparse owner across generic module returns.',
+			files: {
+				'/read.gb': 'export view=<T>(s:Slots<T>,i:Int32):Buffer<T> { window(s,i,i+1) };',
+				'/main.gb': `(view) = @.read;
+main { b=Slots<String>(2); set(b,1,'x'); x=get(view(b,1),0); unset(b,1); x >> out }`,
+			},
+			entry: '/main.gb',
+			errors: 'overlaps live element borrow',
+		});
+		compileError({
+			src: 'export leak=(): Buffer<Int32> { b=Slots<Int32>(1); next window(b,1,1) }',
+			expected: 'dies with this block',
+		});
+		compileError({
+			src: 'export read=(b:var Slots<Int32>):Int32 { unset(b,1); next length(window(b,0,2)) }',
+			expected: 'vacant slot',
+		});
+		for (const expression of [
+			'occupied(b,1) ? 0 : length(window(b,0,2))',
+			'occupied(b,0) && !occupied(b,1) ? length(window(b,0,2)) : 0',
+			'occupied(b,0) && occupied(b,1) ? 0 : length(window(b,0,2))',
+			'!occupied(b,0) || !occupied(b,1) ? length(window(b,0,2)) : 0',
+		]) compileError({
+			src: `export read=(b:Slots<Int32>):Int32 { ${expression} }`,
+			expected: 'vacant slot',
+		});
+		compileError({
+			src: 'export read=(n:Int32):Int32 { b=Slots<Int64>(n); next length(window(b,300000000,300000000)) }',
+			expected: 'exceeds slot capacity',
+		});
+		testBlock({
+			p: 'A previous vacancy outside the range or refilled before borrowing does not invalidate a window.',
+			src: `#test { b=Slots<Int32>(3); equal(read(b),7) }
+export read=(b:var Slots<Int32>):Int32 {
+	empty = !occupied(b,1);
+	set(b,1,7);
+	next empty && !occupied(b,2) ? get(window(b,1,2),0) : 0
+};`, out: [],
+		});
+		for (const [body, expected] of [
+			["set(w,0,'bad')", 'cannot mutably borrow'],
+			['consume(b); get(w,0) >> out', 'used after its value moved'],
+			['unset(b,1); length(w) >> out', 'overlaps live element borrow'],
+			["x=get(window(w,0,1),0); set(b,1,'bad'); x >> out", 'overlaps live element borrow'],
+			['extract(b,1) >> out; get(w,0) >> out', 'overlaps live element borrow'],
+		] as const) compileError({
+			src: `consume=(s:own Slots<String>) { capacity(s) >> out };
+main { b=Slots<String>(2); set(b,1,'x'); w=window(b,1,2); ${body} }`, expected,
+		});
+		modules({
 			p: 'Borrow origins survive recursive generic slot reads across modules.',
 			files: {
 				'/read.gb': 'export read=<T>(b:Slots<T>,i:Int32):T { i==0 ? get(b,0) : read(b,i-1) };',
@@ -14802,6 +14861,14 @@ export target = (): Int32 { 0 }`,
 			out: [],
 		});
 		for (const [body, expected] of [
+			['length(window(b,3,4)) >> out', 'exceeds slot capacity'],
+			['length(window(b,2,1)) >> out', 'start must not exceed end'],
+			['length(window(b,-1,0)) >> out', 'start must be non-negative'],
+			['[b,1,2] >> window >> length >> out', 'vacant slot'],
+			['set(b,0,1); set(b,2,3); length(window(b,0,3)) >> out', 'vacant slot'],
+			['set(b,1,1); unset(b,1); length(window(b,1,2)) >> out', 'vacant slot'],
+			['set(b,1,1); extract(b,1) >> out; length(window(b,1,2)) >> out', 'vacant slot'],
+			['set(b,1,1); get(window(b,1,2),1) >> out', 'less than window length'],
 			['get(b,0) >> out', 'requires a live slot'],
 			['set(b,0,7); x=false || extract(b,0)==7; x >> out; get(b,0) >> out', 'requires a live slot'],
 			['set(b,0,7); x=true && extract(b,0)==7; x >> out; get(b,0) >> out', 'requires a live slot'],

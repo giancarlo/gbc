@@ -649,7 +649,7 @@ export function ProgramSymbolTable() {
 			returnBorrowOrigins: [0],
 			typeParams: [windowType],
 			parameters: [
-				param('b', bufferTypeOf(windowType)),
+				param('b', bufferTypeOf(windowType, 'either')),
 				param('start', BaseTypes.Int32),
 				param('end', BaseTypes.Int32),
 			],

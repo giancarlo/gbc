@@ -1358,8 +1358,7 @@ ${body}
 			return input;
 		}
 
-		function checkLiveRange(elem: Shape, data: string, extent: string) {
-			if (!hasResource(elem)) return;
+		function checkLiveRange(extent: string, check: (index: string) => void) {
 			const id = nextBlock++;
 			const test = `slots.test${id}`, read = `slots.read${id}`, done = `slots.done${id}`, step = `slots.step${id}`;
 			const entry = block;
@@ -1368,7 +1367,7 @@ ${body}
 			const index = register(`phi i32 [ 0, %${entry} ], [ %next${id}, %${step} ]`);
 			instruction(`br i1 ${register(`icmp eq i32 ${index}, ${extent}`)}, label %${done}, label %${read}`);
 			label(read);
-			checkedElement(elem, register(`getelementptr ${memoryType(elem)}, ptr ${data}, i32 ${index}`));
+			check(index);
 			instruction(`br label %${step}`);
 			label(step);
 			instruction(`%next${id} = add i32 ${index}, 1`);
@@ -1376,8 +1375,13 @@ ${body}
 			label(done);
 		}
 
-		function readElement(elem: Shape, slot: string): Value {
-			const input = checkedElement(elem, slot);
+		function readElement(elem: Shape, slot: string, node: Node): Value {
+			let input: Value;
+			if (windows && inline && inlineFields(elem, node)) {
+				const [address, borrowed, loaded, dense] = branches(register(`ptrtoint ptr ${slot} to i1`),
+					() => slot, () => checkedElement(elem, slot).operand);
+				input = { ...elem, operand: register(`phi ptr [ ${address}, %${borrowed} ], [ ${loaded}, %${dense} ]`) };
+			} else input = checkedElement(elem, slot);
 			retain(input);
 			return track(input);
 		}
@@ -1398,14 +1402,19 @@ ${body}
 			}
 		}
 
-		function sparseOperation(node: Node, op: string | undefined, elem: Shape, data: string, len: string, index: string, input?: Value): Value | undefined {
-			const ir = slotType(elem, node);
+		function slotBit(ir: string, data: string, len: string, index: string) {
 			const map = register(`getelementptr ${ir}, ptr ${data}, i32 ${len}`);
 			const address = register(`getelementptr i8, ptr ${map}, i32 ${register(`lshr i32 ${index}, 3`)}`);
 			const shift = register(`trunc i32 ${register(`and i32 ${index}, 7`)} to i8`);
 			const mask = register(`shl i8 1, ${shift}`);
 			const bits = register(`load i8, ptr ${address}`);
 			const bit = register(`and i8 ${bits}, ${mask}`);
+			return { bit, bits, address, mask };
+		}
+
+		function sparseOperation(node: Node, op: string | undefined, elem: Shape, data: string, len: string, index: string, input?: Value): Value | undefined {
+			const ir = slotType(elem, node);
+			const { bit, bits, address, mask } = slotBit(ir, data, len, index);
 			if (op === 'occupied') return value('i1', `icmp ne i8 ${bit}, 0`);
 			const slot = register(`getelementptr ${ir}, ptr ${data}, i32 ${index}`);
 			if (op === 'get' || op === 'extract') {
@@ -1428,6 +1437,42 @@ ${body}
 			if (first.type !== 'ptr') return { type: 'i32', operand: '1' };
 			return { type: 'i32', operand: type?.family === 'data'
 				? String(Object.keys(recordFields(type)).length) : length(first) };
+		}
+
+		function windowAddress(node: Node, elem: Shape, data: string, index: string) {
+			const address = (ir: string) => register(`getelementptr ${ir}, ptr ${data}, i32 ${index}`);
+			const dense = address(memoryType(elem));
+			if (!windows || !inline || !inlineFields(elem, node)) return dense;
+			const sparse = address(slotType(elem, node));
+			return register(`select i1 ${register(`ptrtoint ptr ${data} to i1`)}, ptr ${sparse}, ptr ${dense}`);
+		}
+
+		function borrowWindow(node: Node, result: CheckedAstType | undefined, first: Value, elem: Shape, index: string, len: string, third?: Value): Value {
+			if (!third || !result) return unsupported(node);
+			const end = scalarArgument(third, 'i32', node);
+			const reversed = register(`icmp ugt i32 ${index}, ${end}`);
+			const past = register(`icmp ugt i32 ${end}, ${len}`);
+			trapIf(register(`or i1 ${reversed}, ${past}`));
+			const extent = register(`sub i32 ${end}, ${index}`);
+			const base = bufferData(first);
+			if (first.heap?.storage === 'sparse') {
+				const ir = slotType(elem, node);
+				checkLiveRange(extent, offset => {
+					const { bit } = slotBit(ir, base, len, register(`add i32 ${index}, ${offset}`));
+					trapIf(register(`icmp eq i8 ${bit}, 0`));
+				});
+				const slot = register(`getelementptr ${ir}, ptr ${base}, i32 ${index}`);
+				const data = inlineFields(elem, node) ? slotValue(elem, slot, node, false).operand : slot;
+				return { ...first, heap: { ...result, elem: first.heap.elem }, view: true, data, extent };
+			}
+			const data = windowAddress(node, elem, base, index);
+			if (hasResource(elem)) {
+				const check = () => checkLiveRange(extent, i =>
+					checkedElement(elem, register(`getelementptr ${memoryType(elem)}, ptr ${data}, i32 ${i}`)));
+				if (inline && inlineFields(elem, node)) branches(register(`ptrtoint ptr ${data} to i1`), () => {}, check);
+				else check();
+			}
+			return { ...first, view: true, data, extent };
 		}
 
 		function bufferOperation(node: Node, bound: CheckedCall<Node>, args: readonly Value[], assigned?: Node): Value | undefined {
@@ -1455,23 +1500,13 @@ ${body}
 				return second;
 			}
 			const index = scalarArgument(second, 'i32', node);
-			if (op === 'window') {
-				if (!third) return unsupported(node);
-				const end = scalarArgument(third, 'i32', node);
-				const reversed = register(`icmp ugt i32 ${index}, ${end}`);
-				const past = register(`icmp ugt i32 ${end}, ${len}`);
-				trapIf(register(`or i1 ${reversed}, ${past}`));
-				const extent = register(`sub i32 ${end}, ${index}`);
-				const data = register(`getelementptr ${ir}, ptr ${bufferData(first)}, i32 ${index}`);
-				checkLiveRange(elem, data, extent);
-				return { ...first, view: true, data, extent };
-			}
+			if (op === 'window') return borrowWindow(node, bound.intrinsic?.returnType, first, elem, index, len, third);
 			checkBufferIndex(first, index, len, op);
 			const input = assigned ? storedElement(assigned, elem) : third;
 			if (type?.storage === 'sparse')
 				return sparseOperation(node, op, elem, payload(pointer), len, index, input);
+			if (op === 'get') return readElement(elem, windowAddress(node, elem, bufferData(first), index), node);
 			const slot = register(`getelementptr ${ir}, ptr ${bufferData(first)}, i32 ${index}`);
-			if (op === 'get') return readElement(elem, slot);
 			const previous = hasHeap(elem) ? heapPointer(loadMember(elem, slot)) : undefined;
 			if (op === 'unset') instruction(`store ${ir} zeroinitializer, ptr ${slot}${memberAlignment(elem)}`);
 			else if (op === 'set' && input) storeMember(input, elem, slot, node);
