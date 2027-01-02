@@ -2354,6 +2354,19 @@ export function createSemanticContext(
 		return BT.Unknown;
 	}
 
+	function pipeStageInput(kids: readonly Node[]) {
+		const source = kids[0];
+		let input = source && resolver(source);
+		for (let i = 1; i < kids.length - 1; i++) {
+			const stage = kids[i];
+			if (!stage) continue;
+			input = input && (stage.kind === 'ident' || stage.kind === '.')
+				? resolveFunctionStageReturn(stage, input) ?? resolver(stage)
+				: resolver(stage);
+		}
+		return input;
+	}
+
 	function resolvePipeType(node: NodeMap['>>']): Type {
 		const kids = node.children;
 		const last = kids[kids.length - 1];
@@ -2364,17 +2377,11 @@ export function createSemanticContext(
 			const tail = last.statements?.[last.statements.length - 1];
 			return tail ? resolver(tail) : BT.Unknown;
 		}
-		if (last.kind === 'ident') {
-			const input = kids.length > 1 ? kids[kids.length - 2] : undefined;
-			const specialized =
-				input && resolveFunctionStageReturn(last, resolver(input));
-			return specialized ?? resolveReturnType(last) ?? resolver(last);
-		}
-		if (last.kind === '.') {
-			const input = kids.length > 1 ? kids[kids.length - 2] : undefined;
-			const specialized =
-				input && resolveFunctionStageReturn(last, resolver(input));
+		if (last.kind === 'ident' || last.kind === '.') {
+			const input = pipeStageInput(kids);
+			const specialized = input && resolveFunctionStageReturn(last, input);
 			if (specialized) return specialized;
+			if (last.kind === 'ident') return resolveReturnType(last) ?? resolver(last);
 			const t = resolveMemberType(last);
 			return t.kind === 'function' ? (t.returnType ?? BT.Void) : t;
 		}

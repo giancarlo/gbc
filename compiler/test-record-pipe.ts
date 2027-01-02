@@ -50,6 +50,7 @@ main {
 		expand('expand(a)'),
 		expand('expand(expand(expand(expand(expand(a)))))'),
 		expand('a >> growPair', grow),
+		expand('a >> growPair >> growPair', grow),
 		expand('a >> growPair >> growPair', concrete),
 		{ source: concrete + `
 read = (x:Array<Array<String> >,y:Array<Int32>):Void { get(get(x,0),0) >> out; get(y,0) >> out };

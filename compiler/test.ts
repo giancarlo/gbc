@@ -6761,6 +6761,11 @@ export probe = (value: ${from}) {
 			a.equal(output, expected);
 			a.equal(counters[2], counters[1]);
 		}
+		const chain = recordPipeCases(true).find(({ source }) =>
+			source.includes('growPair = <T>') && source.includes('a >> growPair >> growPair'));
+		a.assert(chain);
+		const invalid = chain.source.replace('get(get(b.x,0),0)', 'get(get(b.x,0),0) + 1');
+		a.ok(Program().compile(invalid).errors.some(error => error.message.includes('cannot be applied to types "String" and "Int32"')));
 		const single = recordPipeCases(true)[0];
 		a.assert(single);
 		const inspect = single.source.replace('main {', 'inspect = (p:Pair<String>):Void { get(get(p.x,0),0) >> out }; main {')
