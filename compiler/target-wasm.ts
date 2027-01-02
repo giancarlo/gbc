@@ -5968,9 +5968,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (first?.kind !== 'ident') return;
 		const target = directFnTarget(first.symbol)?.fnSym;
 		if (!target || target.parameters?.length !== 1) return;
-		const param = target.parameters[0]?.type;
+		const param = target.parameters[0];
 		if (hasHandle(inferType(source, fn)) ||
-			argumentNeedsProjection(source, param, fn))
+			argumentNeedsProjection(source, param?.type, fn) ||
+			(source.kind === 'data' && param?.ownership === 'own' && param.type &&
+				isInlineData(param.type) && scalarOrVoidReturn(abiReturnType(target))))
 			return first.symbol;
 	}
 

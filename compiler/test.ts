@@ -6773,6 +6773,24 @@ export probe = (value: ${from}) {
 		}
 	});
 
+	s.test('recursive record pipes transfer matching literals once', (a: TestApi) => {
+		const record = '[i=[x=42,y=7],z=p.z+1]';
+		for (const step of [`show(${record})`, `${record} >> show`]) {
+			const { bytes, errors } = Program().compile(`
+type Inner=[x:Int32,y:Int32];
+type Outer=[i:Inner,z:Int32];
+show=(p:own Outer):Int32 { p.z < 100000 ? (${step}) : p.z };
+main { show([i=[x=1,y=2],z=0]) >> out }`);
+			a.equalValues(errors, []);
+			a.assert(bytes);
+			for (const wasm of [withAllocationProbe(bytes, false, true), bytes]) {
+				let output = '';
+				runWasm(wasm, chunk => { output += chunk; });
+				a.equal(output, '100000');
+			}
+		}
+	});
+
 	s.test('record pipe stages move array owners once and drop the remaining fields', (a: TestApi) => {
 		for (const { source, expected } of recordPipeCases(true)) {
 			const body = source.replace('main {', 'exercise = ():Void {') + '; main { exercise() }';

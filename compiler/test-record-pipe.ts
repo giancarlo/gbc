@@ -75,6 +75,11 @@ mixed = (y:Array<Int32>,x:own Array<Array<String> >):Void {
 };
 main { xs=${x}; ys=push(Array<Int32>(1),7); Pair<String>([x=xs,y=ys]) >> mixed }`, expected: '7abc1' },
 		choose(7), choose(8),
+		...(direct ? [{ source: `
+type Pair = [x:Int32,y:Int32];
+pass = (p:own Pair):own Pair { p };
+read = (p:Pair):Int32 { p.x };
+main { [x=42,y=7] >> pass >> read >> out }`, expected: '42' }] : []),
 		...(direct ? [forwarded('emit = (n:Int32):Void { n >> out }', '(emit(7) ?? a)')] : []),
 		forwarded('show = (p:Pair<String>):Void { get(p.y,0) >> out }', '(a -> show())'),
 		mixed(',n:Int32=8', 'n >> out; '),
