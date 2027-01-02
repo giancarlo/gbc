@@ -8212,6 +8212,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return wa.length === wb.length && wa.every((x, i) => x === wb[i]);
 	}
 
+	function canForwardResult(callee: SymbolMap['function'], fn: FuncBuilder): boolean {
+		const result = abiReturnType(callee) ?? BaseTypes.Void;
+		return sameWasmShape(result, fn.returnType) && !reorderedArgument(result, fn.returnType);
+	}
+
 	function tryTailCall(node: NodeMap['call'], fn: FuncBuilder): boolean {
 		const callee = node.children[0];
 		if (callee.kind !== 'ident') return false;
@@ -8233,7 +8238,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (!target) return false;
 		const { builderIdx, fnSym } = target;
 		if (!tailCallOwnedOk(fn, fnSym, argListFromCall(node.children[1]), target.inferred)) return false;
-		if (!sameWasmShape(abiReturnType(fnSym) ?? BaseTypes.Void, fn.returnType))
+		if (!canForwardResult(fnSym, fn))
 			return false;
 		if (
 			funcBuilders[builderIdx] === fn &&
@@ -8373,7 +8378,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const { builderIdx, fnSym } = target;
 		const params = fnSym.parameters ?? [];
 		if (params.length !== 1) return false;
-		if (!sameWasmShape(abiReturnType(fnSym) ?? BaseTypes.Void, fn.returnType))
+		if (!canForwardResult(fnSym, fn))
 			return false;
 		const st = inferType(source, fn);
 		if (params[0]?.ownership !== 'own' && reorderedArgument(st, params[0]?.type))

@@ -1890,6 +1890,29 @@ main {
 		}
 	});
 
+	s.test('tail calls forward structural results by label into named records', (a: TestApi) => {
+		for (const debug of [false, true]) {
+			const program = Program({ debug });
+			for (const pipe of [false, true]) for (const next of [false, true]) {
+				for (const fields of ['x:Int32,y:Int32', 'y:Int32,x:Int32']) {
+					const result = program.compile(`
+						type Point=[x:Int32,y:Int32];
+						source=(${pipe ? 'v:Int32' : ''}):[${fields}]{
+							9 >> out; next [y=7,x=${pipe ? 'v' : '42'}]
+						};
+						f=():Point{ ${next ? '1 >> out; next' : ''} ${pipe ? '42 >> source' : 'source()'} };
+						main { p=f(); p.x >> out; p.y >> out }
+					`);
+					a.equalValues(result.errors, []);
+					a.assert(result.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+					a.equalValues(output, next ? ['1', '9', '42', '7'] : ['9', '42', '7']);
+				}
+			}
+		}
+	});
+
 	s.test('next after output respects named record return types', (a: TestApi) => {
 		for (const debug of [false, true]) for (const test of [false, true]) {
 			const program = Program({ debug });
