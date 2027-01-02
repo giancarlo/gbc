@@ -80,7 +80,14 @@ type Pair = [x:Int32,y:Int32];
 pass = (p:own Pair):own Pair { p };
 read = (p:Pair):Int32 { p.x };
 main { [x=42,y=7] >> pass >> read >> out }`, expected: '42' }] : []),
-		...(direct ? [forwarded('emit = (n:Int32):Void { n >> out }', '(emit(7) ?? a)')] : []),
+		...['(emit(7) ?? a)', 'v=emit(7) ?? a; v'].map(value => ({
+			source: `
+emit = (n:Int32):Void { n >> out };
+read = (x:Array<Array<String> >,y:Array<Int32>):Void { get(get(x,0),0) >> out; get(y,0) >> out };
+main { a=[x=${x},y=push(Array<Int32>(1),7)]; ${value} >> read }`,
+			expected: '7abc17',
+		})),
+		forwarded('emit = (n:Int32):Void { n >> out }', '(emit(7) ?? a)'),
 		forwarded('show = (p:Pair<String>):Void { get(p.y,0) >> out }', '(a -> show())'),
 		mixed(',n:Int32=8', 'n >> out; '),
 		mixed('', ''),

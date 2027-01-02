@@ -945,6 +945,19 @@ long testwrite(int fd, const char *bytes, size_t size) {
 			writeFileSync(join(cwd, 'cases.gb'), sys.readFile('cases.gb')));
 	});
 
+	s.test('optional calls evaluate fallback only when absent across targets', a => {
+		checkTargets(a, `
+emit = (n:Int32):Void { n >> out };
+maybe = (n:Int32,s:String):String | Void { n % 2 == 0 ? s : emit(n) };
+fallback = (n:Int32):String { n >> out; next 'z' };
+main {
+	(maybe(1,'a') ?? fallback(5)) >> out;
+	(maybe(2,'b') ?? fallback(6)) >> out;
+	x=maybe(3,'c') ?? fallback(7); x >> out;
+	y=maybe(4,'d') ?? fallback(8); y >> out
+}`, '15zb37zd');
+	});
+
 	s.test('record pipe array owners survive allocator reuse across targets', a => {
 		const cases = recordPipeCases().map(({ source, expected }) => {
 			checkTargets(a, source, expected);

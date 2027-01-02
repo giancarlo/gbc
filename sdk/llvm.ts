@@ -2561,7 +2561,9 @@ ${members.join('\n')}
 				}
 				case '??': {
 					const [left, right] = node.children;
-					const { present, read } = optionalValue(left);
+					const optional = optionalValue(left);
+					if (!optional) return emit(right);
+					const { present, read } = optional;
 					branches(present, () => yieldValue(read()), () => emit(right));
 					return;
 				}
@@ -2594,6 +2596,10 @@ ${members.join('\n')}
 			if (left.kind !== 'call') return unsupported(left);
 			const bound = facts?.calls.get(left);
 			const target = bound?.target === undefined ? undefined : prepared?.[bound.target];
+			if (bound && target?.result === 'void' && !target.stream) {
+				emitBound(bound, left);
+				return;
+			}
 			if (!bound || target?.stream !== 'optional' || target.result === 'void') return unsupported(left);
 			const type = target.result;
 			const abi = abiType(type);
@@ -2691,11 +2697,11 @@ ${members.join('\n')}
 					return pipe(node) ?? unsupported(node);
 				case '->':
 					return thread(node) ?? unsupported(node);
-				case '??':
-					{
-						const { present, read } = optionalValue(node.children[0]);
-						return branch(present, read, () => expr(node.children[1]), node);
-					}
+				case '??': {
+					const [left, right] = node.children;
+					const optional = optionalValue(left);
+					return optional ? branch(optional.present, optional.read, () => expr(right), node) : expr(right);
+				}
 				default:
 					return unsupported(node);
 			}
