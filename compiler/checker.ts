@@ -2,7 +2,7 @@ import { CompilerError, slotCapacityLimit, inlinePipeOrder, type Position, text 
 
 import { createCtorLookup } from './ownership.js';
 import { createSpecializationKey } from './specialization.js';
-import { childNodes } from './node.js';
+import { childNodes, expressionEmitsSequence, hasStageCompletion } from './node.js';
 import type { InfixNode, Node, NodeMap } from './node.js';
 import {
 	BaseTypes as BT,
@@ -3684,6 +3684,50 @@ export function checker({
 		);
 	}
 
+	function checkPipeDone(node: Node, result: Type, valueMode: boolean, source: boolean) {
+		if (node.kind === 'fn') {
+			if (!source && hasStageCompletion(node, valueMode)) return;
+			for (const statement of node.statements ?? []) checkDoneReturn(statement, result, valueMode, true);
+		} else if (node.kind === '>>') {
+			for (const child of node.children) {
+				checkPipeDone(child, result, valueMode, source);
+				source = false;
+			}
+		} else if (source && node.kind === '?' && !node.children[2]) {
+			checkDoneReturn(node.children[0], result, valueMode);
+			checkPipeDone(node.children[1], result, valueMode, true);
+		} else if (!source && node.kind === '|') {
+			for (const arm of node.children) checkPipeDone(arm, result, valueMode, false);
+		} else checkDoneReturn(node, result, valueMode);
+	}
+
+	function checkDoneReturn(node: Node, result: Type, valueMode: boolean, fused = false) {
+		if (node.kind === 'fn') return;
+		if (node.kind === 'done')
+			return error(
+				`\`done\` returns no value. Return a value of type "${typeToStr(result)}" on every path.`,
+				node,
+			);
+		if (node.kind === '>>') return checkPipeDone(node, result, valueMode, true);
+		const sequence = fused && node.kind === '?' && node.children[2] && expressionEmitsSequence(node, multiple);
+		for (const child of childNodes(node)) {
+			if (!child) continue;
+			const forwardsMode = sequence || node.kind === 'next' || node.kind === ',' ||
+				(node.kind === '?' && !node.children[2] && child !== node.children[0]);
+			checkDoneReturn(child, result, valueMode || !forwardsMode, fused);
+		}
+	}
+
+	function checkDoneReturns(node: NodeMap['fn']) {
+		const { returnType, emissionType } = node.symbol;
+		if (returnType && emissionType && classifyEmission(emissionType).cardinality === 'one')
+			for (const statement of node.statements ?? []) {
+				checkDoneReturn(statement, returnType, statement.kind === 'next');
+				if (statement.kind === 'next' && statement.children?.[0] &&
+					classifyEmission(resolver(statement.children[0])).cardinality === 'one') break;
+			}
+	}
+
 	function checkFnDef(node: NodeMap['fn']) {
 		resolver(node);
 		for (const parameter of node.parameters ?? []) {
@@ -4867,7 +4911,7 @@ export function checker({
 		};
 	}
 
-	function walkPipeChildren(node: Node, repeating?: readonly Node[]) {
+	function walkPipeChildren(node: Node, repeating: readonly Node[] | undefined, pipeSource: boolean) {
 		if (!('children' in node)) return;
 		const children = node.children;
 		if (!children) return;
@@ -4876,7 +4920,9 @@ export function checker({
 			const child = children[i];
 			if (!child) continue;
 			if (node.kind === '>>' && i && until) propagateEager(node, child, until);
-			walkPipes(child, repeating);
+			const inline = node.kind === '>>' || node.kind === '|' || isThreadStage(node, child) ||
+				(node.kind === '?' && !node.children[2] && i === 1 && pipeSource);
+			walkPipes(child, repeating, inline, node.kind === '>>' && !i);
 			if (node.kind !== '>>' || i + 1 === children.length) continue;
 			const flow = stageFlow(child, i === 0);
 			if (!flow.guaranteed) until = undefined;
@@ -4885,7 +4931,7 @@ export function checker({
 		}
 	}
 
-	function walkPipes(node: Node, repeating?: readonly Node[]) {
+	function walkPipes(node: Node, repeating?: readonly Node[], inline = false, pipeSource = false) {
 		if (node.kind === 'fn')
 			for (const parameter of node.parameters ?? [])
 				if (parameter.type) resolver(parameter);
@@ -4909,11 +4955,14 @@ export function checker({
 			case 'typeident':
 				return;
 			default: {
-				walkPipeChildren(node, repeating);
+				walkPipeChildren(node, repeating, pipeSource);
 				if (node.kind === 'fn' || node.kind === 'main' || node.kind === 'test') walkStatements(node, repeating);
 			}
 		}
-		if (node.kind === 'fn') resolveFnType(node);
+		if (node.kind === 'fn') {
+			resolveFnType(node);
+			if (!inline) checkDoneReturns(node);
+		}
 	}
 
 	function checkZeroArityCall(node: Node, stage: boolean) {

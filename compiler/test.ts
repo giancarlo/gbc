@@ -2821,6 +2821,60 @@ main { i = 42; check('v\${i}', i) }`);
 		a.equalValues(output, ['0', '0', 'x42', 'v42']);
 	});
 
+	s.test('done cannot exit a function that owes a result', (a: TestApi) => {
+		for (const source of [
+			"f = (b: Bool): Int32 { b ? done : '' >> out; next 1 }; main { f(false) >> out }",
+			"f = (b: Bool) { b ? done : '' >> out; next 1 }; main { f(false) >> out }",
+			'helper = (cb: (Bool): Int32): Int32 { cb(false) }; main { helper((b: Bool): Int32 { b ? done; next 1 }) >> out }',
+			'f = (x: Int32): Int32 { x >> (v: Int32) { y = (v >> { $ == 0 ? done; next $ }) + 3; y >> out }; next 1 }; main { f(1) + 1 >> out }',
+			'f = (b: Bool): Int32 { { b ? done; next 1 } >> out; next 2 }; main { f(false) + 1 >> out }',
+			'f = (b: Bool): Int32 { b >> (v: Bool) { (v ? { v ? done; next 1; next 2 }) >> out }; next 3 }; main { f(true) + 1 >> out }',
+			'f = (x: Int32): Int32 { (x >> { $ == 0 ? done; next $ }) + 3 }; main { f(1) + 1 >> out }',
+		]) {
+			const result = Program().compile(source);
+			a.ok(!result.bytes);
+			const diagnostic = result.errors.find(e => e.position.start === source.indexOf('done'));
+			a.ok(diagnostic?.message.includes('done') && diagnostic.message.includes('Int32'));
+		}
+	});
+
+	s.test('done stays local to Void functions and nested stages', (a: TestApi) => {
+		const result = Program().compile(`log = (b: Bool): Void { b ? done; 'a' >> out };
+f = (b: Bool): Int32 { log(b); b >> (v: Bool) { v ? done; 'b' >> out };
+	b >> (v: Bool) { v >> (w: Bool) { w ? done; 'c' >> out } };
+	next b ? 2 : 1 };
+main { f(true) >> out; f(false) >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+		a.equalValues(output, ['2', 'a', 'b', 'c', '1']);
+	});
+
+	s.test('done completes a nested stage in a fused conditional sequence', (a: TestApi) => {
+		const result = Program().compile(`f = (b: Bool): Int32 {
+	b >> (v: Bool) { v ? ((v >> (w: Bool) { w ? done; next 1 }), 2) : (3, 4) } >> out;
+	next 1
+}; main { f(true) >> out; f(false) >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+		a.equalValues(output, ['2', '1', '3', '4', '1']);
+	});
+
+	s.test('an optional pipe source can exit its enclosing Void function', (a: TestApi) => {
+		const result = Program().compile(`f = (b: Bool): Void {
+	b >> (v: Bool) { (v ? { v ? done; next 1 }) >> out };
+	'x' >> out
+}; main { f(true); f(false) }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+		a.equalValues(output, ['x']);
+	});
+
 	s.test('done frees live owners but skips later allocations and transfers', (a: TestApi) => {
 		const source = `consume = (b: own Buffer<Int32>): Void { length(b) >> out };
 main {

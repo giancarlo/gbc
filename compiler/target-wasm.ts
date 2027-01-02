@@ -59,7 +59,7 @@ import {
 	type RuntimeErrorName,
 } from './runtime-errors.js';
 
-import { childNodes } from './node.js';
+import { childNodes, expressionEmitsSequence, hasStageCompletion } from './node.js';
 import { preparedInput } from './preparation.js';
 import type { BackendNode as Node, BackendNodeMap as NodeMap, ProgramInput, ExpressionContext } from './preparation.js';
 import type {
@@ -6233,8 +6233,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (
 			expr.kind === '?' &&
 			expr.children[2] &&
-			(expressionEmitsSequence(expr.children[1]) ||
-				expressionEmitsSequence(expr.children[2]))
+			expressionEmitsSequence(expr, callHasNonScalarEmission)
 		) {
 			emitConditional(expr, fn);
 			return;
@@ -6259,17 +6258,6 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		) {
 			fn.body.push(OP_DROP);
 		}
-	}
-
-	function expressionEmitsSequence(node: Node): boolean {
-		if (node.kind === 'call') return callHasNonScalarEmission(node);
-		if (node.kind === ',') return node.children.length > 1;
-		if (node.kind === '?')
-			return (
-				expressionEmitsSequence(node.children[1]) ||
-				(!!node.children[2] && expressionEmitsSequence(node.children[2]))
-			);
-		return false;
 	}
 
 	function emitConditional(node: NodeMap['?'], fn: FuncBuilder): void {
@@ -6977,13 +6965,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		});
 	}
 
-	function hasStageDone(node: Node | undefined): boolean {
-		if (!node || node.kind === 'fn') return false;
-		return node.kind === 'done' || childNodes(node).some(hasStageDone);
-	}
-
 	function beginStageCompletion(stage: NodeMap['fn'], fn: FuncBuilder) {
-		if (fn.pipeValue || !stage.statements?.some(hasStageDone)) return;
+		if (!hasStageCompletion(stage, !!fn.pipeValue)) return;
 		fn.body.push(OP_BLOCK, 0x40);
 		const priorOwners = new Set(fn.owned);
 		fn.completion = { depth: ++fn.blockDepth, priorOwners };
