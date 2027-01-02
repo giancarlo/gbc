@@ -4781,6 +4781,37 @@ id = { $ };`;
 		}
 	});
 
+	s.test('checked Float64 signatures are exact and stdlib-only', a => {
+		const members = 'Float64 | InvalidFloat | NumericOverflow';
+		const result = 'own ' + members;
+		const invalid = 'type InvalidFloat = [reason: String];';
+		const message = 'constructor arm must return Float64';
+		for (const [input, output] of [
+			['s: own String', result],
+			['s: Bool', result],
+			['s: String, n: Int32', result],
+			['s: String', members],
+			['s: String', 'own Float64 | InvalidFloat'],
+			['s: String', 'own Float64 | NumericOverflow | Bool'],
+			['s: String', result + ' | Bool'],
+			['s: String', 'Int32'],
+		]) {
+			const source = `${invalid} type NumericOverflow = [operation: String];
+extend Float64 (${input}): ${output} { ${output === 'Int32' ? '1' : '1.25'} };`;
+			a.throws(() => buildStdlibBundle('/index.gb', '/test.gb', {
+				readFile: () => source,
+				readBytes: path => { throw new Error(path); },
+			}), { message: `module "/index.gb" line 2: ${message}` });
+		}
+		const spoof = `${invalid} extend Float64 (s: String): ${result} { 1.25 };`;
+		a.ok(Program().compile(spoof + ' main {}').errors.some(e => e.message.includes(message)));
+		const sys = {
+			readFile: (path: string) => path === '/main.gb' ? 'lib = @.lib; main {}' : spoof,
+			readBytes: (path: string): never => { throw new Error(path); },
+		};
+		a.throws(() => Program({ sys }).compileFile('/main.gb'), { message: `module "/lib.gb" line 1: ${message}` });
+	});
+
 	s.test('numeric constructors dispatch declared arms before scalar conversion', (a: TestApi) => {
 		const source = `extend Float64 (s: String): Float64 { 1.25 };
 extend Float64 (flag: Bool, x: Float64): Float64 { flag ? x : 0.0 };

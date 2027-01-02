@@ -85,7 +85,7 @@ export function checker({
 	errors,
 }: {
 	linkedBorrows?: LinkedBorrows;
-	checkedConstructor?: (target: Symbol) => { input: Type; success: Type; failure: Type } | undefined;
+	checkedConstructor?: (target: Symbol) => { input: Type; members: Type[] } | undefined;
 	sliceSymbol?: Symbol;
 	outputSymbol?: Symbol;
 	root: Node;
@@ -4021,7 +4021,7 @@ export function checker({
 		const checked = contract && input?.type && sameType(input.type, contract.input) &&
 			armSym.parameters?.length === 1 && input.ownership === 'borrow' &&
 			armSym.returnOwnership === 'own' && rt?.kind === 'type' && rt.family === 'union' &&
-			rt.members.length === 2 && rt.members.includes(contract.success) && rt.members.includes(contract.failure);
+			rt.members.length === contract.members.length && contract.members.every(member => rt.members.includes(member));
 		if (rt?.kind === 'type' && rt.name !== targetName && !checked)
 			error(
 				`constructor arm must return ${targetName}`,

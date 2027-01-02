@@ -1228,6 +1228,67 @@ export ok = (n: Int32): Int32 { n };`);
 	});
 
 
+	s.test('checked Float64 constructors preserve recoverable results across backends', (a: TestApi) => {
+		const root = new URL('../../compiler/stdlib/', import.meta.url).pathname;
+		const packaged = readFileSync(new URL('./stdlib.gbm', import.meta.url));
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-float-'));
+		const result = 'own Float64 | InvalidFloat | NumericOverflow';
+		const extension = `
+type InvalidFloat = Error;
+extend Float64 (s: String): ${result} {
+	'!' >> out;
+	next s == 'bad' ? InvalidFloat() : s == 'large' ? NumericOverflow([operation = 'float']) : 1.25
+};
+export fromSource = (s: String): ${result} { Float64(s) };`;
+		const imported = `
+export convert = <T>(s: T): ${result} { Float64(s) };
+export recurse = (s: String, n: Int32): ${result} {
+	n == 0 ? (s -> Float64()) : recurse(s, n - 1)
+};`;
+		const calls = ['Float64(ARG)', 'ARG -> Float64()', 'ARG >> { Float64($) }', 'fromSource(ARG)', 'lib.convert(ARG)', 'lib.recurse(ARG, 2)'];
+		const main = `lib = @.lib;
+extend Float64 (b: Bool): Float64 { b ? 3.5 : 0.0 };
+main {
+	${calls.flatMap(call => ["'ok'", "'bad'", "'large'"].map(value =>
+		`${call.replace('ARG', value)} >> Float64 { $ >> out } | InvalidFloat { 'I' >> out } | NumericOverflow { 'O' >> out };`)).join('\n')}
+	Float64(2) >> out;
+	Float64(true) >> out
+}`;
+		const sys = {
+			readFile: (path: string) => path === '/lib.gb' ? imported : main,
+			readBytes: (path: string): never => { throw new Error(path); },
+		};
+		try {
+			const bundle = buildStdlibBundle(join(root, 'index.gb'), join(root, 'test.gb'), {
+				readFile: path => readFileSync(path, 'utf8') + (path.endsWith('/index.gb') ? extension : ''),
+				readBytes: path => readFileSync(path),
+			});
+			const compiler = createCompiler(bundle);
+			const bare = compiler.Program().compile("f = (): Float64 { Float64('ok') }; main { f() >> out }");
+			a.ok(bare.errors.some(e => e.message.includes('InvalidFloat')), bare.errors[0]?.message);
+			for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+				if (target === 'llvm-wasm' && !hasLinker) continue;
+				const compiled = compiler.Program({ sys }).compileFile('/main.gb', { target });
+				a.equalValues(compiled.errors, []);
+				const artifact = join(directory, target);
+				const expected = '!1.25!I!O'.repeat(calls.length) + '23.5';
+				if (target === 'llvm') {
+					a.assert(compiled.ir);
+					buildNative(compiled.ir, artifact);
+					a.equal(execFileSync(artifact, { encoding: 'utf8' }), expected);
+				} else {
+					if (compiled.ir) buildLlvmWasm(compiled.ir, artifact);
+					const output: string[] = [];
+					runWasm(compiled.bytes ?? readFileSync(artifact), text => output.push(text));
+					a.equal(output.join(''), expected);
+				}
+			}
+		} finally {
+			createCompiler(packaged);
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
 	s.test('both Wasm backends evaluate transfer arguments and resume after Unsupported', (a: TestApi) => {
 		const root = new URL('../../compiler/stdlib/', import.meta.url).pathname;
 		const packaged = readFileSync(new URL('./stdlib.gbm', import.meta.url));

@@ -217,14 +217,18 @@ function loadModule(
 	if (!api.errors.length) {
 		const standard = extraSymbols !== stdlibEntrySymbols;
 		const linked = standard ? definitions : [...stdlibDefs, ...(definitions ?? [])];
-		const failure = standard && typeScope.get('InvalidUtf8')?.type;
+		const invalidUtf8 = standard && typeScope.get('InvalidUtf8')?.type;
+		const invalidFloat = standard && typeScope.get('InvalidFloat')?.type;
+		const overflow = standard && typeScope.get('NumericOverflow')?.type;
 		checker({
 			root, linkedRoot: prepareProgram(root, linked).linkedRoot, linkedBorrows, errors: api.errors,
 			sliceSymbol: extraSymbols?.slice, outputSymbol: extraSymbols?.out,
 			checkedConstructor: target => {
 				const success = target.name && typesTable.get(target.name)?.type;
-				if (failure && success === BaseTypes.String)
-					return { input: bufferTypeOf(BaseTypes.Uint8), success, failure };
+				if (invalidUtf8 && success === BaseTypes.String)
+					return { input: bufferTypeOf(BaseTypes.Uint8), members: [success, invalidUtf8] };
+				if (invalidFloat && overflow && success === BaseTypes.Float64)
+					return { input: BaseTypes.String, members: [success, invalidFloat, overflow] };
 			},
 		}).run();
 	}

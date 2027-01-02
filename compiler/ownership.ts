@@ -637,6 +637,11 @@ export function createCtorLookup(root: Node) {
 				typeCtorArms.set(nm, arms);
 			}
 
+	function returnsTarget(result: Type | undefined, target: ResolvedType) {
+		return result === target || (isNumericType(target) && result?.kind === 'type' &&
+			result.family === 'union' && result.members.includes(target));
+	}
+
 	function findCallArm(
 		target: Type,
 		args: Node | undefined,
@@ -653,7 +658,7 @@ export function createCtorLookup(root: Node) {
 		const arms = typeCtorArms.get(target.name)?.flatMap(node => {
 			const { symbol } = node;
 			const result = symbol.returnType;
-			if (result === target) return [{ node, symbol }];
+			if (returnsTarget(result, target)) return [{ node, symbol }];
 			if (target.family !== 'data') return [];
 			const app = target.generic;
 			const pattern = result?.kind === 'type' && result.family === 'data' && result.generic;
@@ -717,7 +722,7 @@ export function createCtorLookup(root: Node) {
 	}
 
 	function hasNumericCandidate(target: ResolvedType, args: Node | undefined) {
-		return typeCtorArms.get(target.name)?.some(({ symbol }) => symbol.returnType === target &&
+		return typeCtorArms.get(target.name)?.some(({ symbol }) => returnsTarget(symbol.returnType, target) &&
 			!bindCallArguments(symbol.parameters ?? [], argListFromCall(args)).errors.length);
 	}
 
