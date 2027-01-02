@@ -9501,7 +9501,7 @@ main {
 			out: ['6'],
 		});
 		compileError({
-			p: 'Overload arms share a result type unless every arm preserves its first input type. This permits width-preserving scalar operations without allowing unrelated functions to share a name.',
+			p: 'Apart from mutable Void arms, overloads may preserve each first input type instead of sharing a result type. This permits width-preserving scalar operations without allowing unrelated functions to share a name.',
 			src: 'f = (n: Int32): Int32 { n } | (s: String): Bool { length(s) == 0 }; main { f(5) >> out }',
 			expected: 'must return the same type',
 		});
@@ -9511,6 +9511,27 @@ main {
 			src: 'same(Float32(1.5))',
 			ast: '(call :same (call typeident 1.5))',
 			out: ['1.5'],
+		});
+		const mutate = '(b: var Buffer<Int32>): Void { set(b,0,7) }';
+		const preserve = '(n: Int32): Int32 { n }';
+		for (const pre of [
+			`keep = ${mutate} | ${preserve}`,
+			`keep = ${preserve} | ${mutate}`,
+			`keep = ${preserve}; extend keep ${mutate}`,
+			`keep = ${mutate}; extend keep ${preserve}`,
+		]) {
+			expr({
+				p: 'A mutable Void arm can accompany a receiver-preserving arm in either order.',
+				pre,
+				src: 'keep(5)',
+				ast: '(call :keep 5)',
+				out: ['5'],
+			});
+		}
+		compileError({
+			p: 'A mutable Void arm cannot overlap a receiver-preserving arm.',
+			src: `keep = ${mutate} | (b: own Buffer<Int32>): own Buffer<Int32> { b }; main {}`,
+			expected: 'ambiguous overload',
 		});
 		compileError({
 			p: 'Two arms may not accept the same input type. Overload resolution must have a single answer, so a dispatch with two arms for one parameter type is rejected as ambiguous rather than silently preferring one.',
@@ -9546,7 +9567,7 @@ b = Buffer<Int32>(1)`,
 			expected: 'not a dispatch',
 		});
 		compileError({
-			p: 'An arm added with `extend` must return the overload’s established return type — the same uniform-return rule that governs the original arms.',
+			p: 'An extension must follow the same result rules as the original arms.',
 			src: 'size = (n: Int32): Int32 { n }; extend size (s: String): Bool { true }; main { size(5) >> out }',
 			expected: 'must return the same type',
 		});

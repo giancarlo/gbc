@@ -5785,11 +5785,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function callReturnUnion(
 		callNode: NodeMap['call'],
+		fn: FuncBuilder,
 	): ResolvedType | undefined {
 		const callee = callNode.children[0];
 		if (callee.kind !== 'ident') return undefined;
 		const signature = functionTypeOf(callee.symbol);
-		const rt = signature ? abiReturnType(signature) : undefined;
+		if (!signature) return;
+		const rt = signature.overloads ? inferType(callNode, fn) : abiReturnType(signature);
 		if (rt?.kind === 'type' && rt.family === 'union') return rt;
 		return undefined;
 	}
@@ -5890,7 +5892,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		let originalUnion: ResolvedType | undefined;
 		const originalSource = source;
 		while (source.kind === 'call' && !fn.pipeValue) {
-			if (!originalUnion) originalUnion = callReturnUnion(source);
+			if (!originalUnion) originalUnion = callReturnUnion(source, fn);
 			const r = tryInlinePipeCall(source, stages, fn);
 			if (r.kind === 'done') return BaseTypes.Void;
 			if (r.kind === 'stop') break;
@@ -7074,7 +7076,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const call: NodeMap['call'] = { ...stage, kind: 'call', children: [stage, args] };
 			return hasNonScalarEmission(target)
 				? consumingExpression(fn, () => compilePipeSource([call, ...rest], fn))
-				: drivePipeValue(call, rest, callReturnUnion(call), call, fn);
+				: drivePipeValue(call, rest, callReturnUnion(call, fn), call, fn);
 		}, names);
 	}
 

@@ -99,3 +99,62 @@ probe('stale source', `main {
 	moved = transfer(b,Array<NativeHandle>(1));
 	length(b) >> out; length(moved) >> out
 }`, /NativeHandle used after move/);
+
+const mixedSet = 'extend set <T>(a:own [T,Int32],k:Int32,v:own T):own [T,Int32] { a };';
+
+probe('owned and mutable set', `${mixedSet}
+	main {
+		m = set([1,2],0,4); m.0 >> out;
+		b = Buffer<Int32>(1); set(b,0,7); get(b,0) >> out
+	}`, '17');
+
+probe('owned set rejects a borrowed tuple', `${mixedSet}
+	export bad = (a:[Buffer<NativeHandle>,Int32]) {
+		m = set(a,0,Buffer<NativeHandle>(1)); m.1 >> out
+	};
+	main {}`, /cannot move borrowed/);
+
+probe('mutable set rejects a shared buffer', `${mixedSet}
+	export bad = (b:Buffer<Int32>) { set(b,0,7) };
+	main {}`, /cannot mutably borrow shared binding/);
+
+const pipeStages = `
+	keep = (x:var Array<Int32>):Void {} | (b:own Buffer<Int32>):own Buffer<Int32> { b };
+	mutate = (b:var Buffer<Int32>):Void { set(b,0,7); get(b,0) >> out };
+`;
+
+probe('owned overload feeds a mutable stage', `${pipeStages}
+	main { Buffer<Int32>(1) >> keep >> mutate }`, '7');
+
+probe('specialized owned overload feeds a mutable stage', `${pipeStages}
+	forward = <T>(x:own T):Void { x >> keep >> mutate };
+	main { forward(Buffer<Int32>(1)) }`, '7');
+
+probe('specialized owned overload rejects a shared input', `${pipeStages}
+	forward = <T>(x:T):Void { x >> keep >> mutate };
+	main { forward(Buffer<Int32>(1)) }`, /cannot move shared borrow into .own. stage/);
+
+probe('specialized call source feeds a mutable stage', `${pipeStages}
+	forward = <T>(x:own T):Void { keep(x) >> mutate };
+	main { forward(Buffer<Int32>(1)) }`, '7');
+
+for (const source of ['[Buffer<Int32>(1),2]', "('s',[Buffer<Int32>(1),2])"])
+	probe(`generic pipe arm rejects forwarding a shared field from ${source}`, `${pipeStages}
+	forward = (s:String):Void {};
+	extend forward <T>(x:[T,Int32]):Void { x.0 >> keep >> mutate };
+	main { ${source} >> forward }`, /cannot move shared borrow into .own. stage/);
+
+probe('specialized call source rejects a shared input', `${pipeStages}
+	forward = <T>(x:T):Void { keep(x) >> mutate };
+	main { forward(Buffer<Int32>(1)) }`, /cannot move borrowed "x"/);
+
+for (const stages of ['keep', 'keep >> keep'])
+	probe(`only emitting union arms feed the mutable stage through ${stages}`, `${pipeStages}
+	forward = (x:own Array<Int32> | Buffer<Int32>):Void { x >> ${stages} >> mutate };
+	main { forward(Array<Int32>(1)); forward(Buffer<Int32>(1)) }`, '7');
+
+probe('union dispatch checks the generic arm for shared transfers', `${pipeStages}
+	forward = (s:String):Void {};
+	extend forward <T>(x:T):Void { x >> keep >> mutate };
+	export checkUnion = (x:String | Buffer<Int32>):Void { x >> forward };
+	main {}`, /cannot move shared borrow into .own. stage/);

@@ -140,6 +140,8 @@ export function checker({
 		callTypeBindings,
 	} = semantic;
 	const outputOwnershipChecked = new Set<SymbolMap['function']>();
+	const selectedStageOwnership = new WeakMap<Node, OwnershipMode | undefined>();
+	const deferredPipeStages = new WeakSet<Node>();
 	const borrowedInputs = new WeakSet<Node>();
 	const embeddedMembers = new Map<Symbol, Symbol[]>();
 	type Block = NodeMap['fn' | 'main' | 'test'];
@@ -1004,33 +1006,42 @@ export function checker({
 			const [source, ...stages] = node.children;
 			if (!source) return;
 			let inputs = context.streamInputs(source);
+			const checkOwnership = specializedPipeOwnership(source, context);
 			for (const stage of stages) {
 				const input = inputs.length === 1 && inputs[0] ? inputs[0] : unionOf(inputs);
 				visitStage?.(stage, input);
-				const chosen = pipeStageFn(stage);
+				if (context !== semantic) checkOwnership(stage, input);
+				const target = pipeStageFn(stage);
 				if (resolve !== resolver && (stage.kind === 'ident' || stage.kind === '.' || stage.kind === 'fn'))
 					checkPipeInput(stage, stage === stages[0] ? pipeSourceType(source, input) : input, stage === stages[0] ? source : undefined, resolve);
-				if (chosen && genericFunction(chosen)) {
-					inputs = [...new Set(inputs)].flatMap(value => {
-						const args = semantic.pipeArgumentTypes(value, chosen);
-						if (!args.some(hasUnresolvedType))
-							checkTypeArgConstraints(chosen, callTypeBindings(chosen, args), stage);
-						specialize(chosen, args);
-						const emission = context.specializedCallEmission(chosen, args);
-						return emission ? emissionElements(emission) : [stageEmitType(stage, value, context)];
-					});
-				} else {
-					const emission = context.stageEmissionType(stage, true);
-					inputs = emission ? emissionElements(emission) : [stageEmitType(stage, input, context)];
-				}
+				inputs = specializedStageOutputs(stage, target, inputs, input, context);
 				if (context !== semantic) inputs = inputs.map(type => context.reduceType(type));
 			}
 		}
 	}
 
+	function specializedStageOutputs(stage: Node, target: SymbolMap['function'] | undefined,
+		inputs: Type[], input: Type, context: typeof semantic) {
+		if (target?.overloads || genericFunction(target)) {
+			return [...new Set(target?.overloads ? inputs.flatMap(pipeMembers) : inputs)].flatMap(value => {
+				const chosen = selectedPipeStage(stage, value);
+				if (!chosen) return [stageEmitType(stage, value, context)];
+				const args = semantic.pipeArgumentTypes(value, chosen);
+				if (!args.some(hasUnresolvedType))
+					checkTypeArgConstraints(chosen, callTypeBindings(chosen, args), stage);
+				specialize(chosen, args);
+				const emission = context.specializedCallEmission(chosen, args);
+				return emission ? emissionElements(emission) : [stageEmitType(stage, value, context)];
+			});
+		} else {
+			const emission = context.stageEmissionType(stage, true);
+			return emission ? emissionElements(emission) : [stageEmitType(stage, input, context)];
+		}
+	}
+
 	const checkedRecords = new WeakSet<Node>();
 	const checkedConstructors = new WeakSet<Node>();
-	const constructorSpecializations = new Set<typeof resolver>();
+	const moveSpecializations = new Set<typeof resolver>();
 
 	function checkArgumentOperands(node: Node): void {
 		if (node.kind === 'data') {
@@ -1108,7 +1119,7 @@ export function checker({
 		const read = fn.overloads?.find(isStringRead);
 		if (chosen && !read) return chosen;
 		const raw = argumentNodes(args);
-		if (fn.overloads?.some(arm => arm.typeParams?.length) && fn.overloads.some(arm => {
+		if (fn.overloads?.some(arm => arm.typeParams?.length || arm.returnOwnership !== fn.returnOwnership) && fn.overloads.some(arm => {
 			const bound = bindCallArguments(arm.parameters ?? [], raw);
 			return !bound.errors.length && bound.arguments.some(arg => arg && hasUnresolvedType(resolve(arg)));
 		})) return;
@@ -1277,9 +1288,11 @@ export function checker({
 		resolve: typeof resolver,
 	) {
 		if (node.children[0].kind === 'typeident') {
-			constructorSpecializations.add(resolve);
+			moveSpecializations.add(resolve);
 			return checkMutableCallArgs(fn, node, args, threadArgCount, false, resolve);
 		}
+		if (fn.parameters?.some(param => param.ownership === 'own') && deferredCallResult(node))
+			moveSpecializations.add(resolve);
 		const stage = deferredStageCalls.get(node);
 		const checkOverlap = stage || (!threadArgCount && !inlineCalls.has(node) && fn.parameters?.some(param => param.ownership === 'var') &&
 			args.some(arg => arg && isTypeParam(resolver(arg))));
@@ -1300,7 +1313,10 @@ export function checker({
 	function deferredInitializer(arg: Node | undefined) {
 		arg = fieldRoot(arg);
 		if (arg?.kind !== 'ident' || arg.symbol.definition?.kind !== 'def') return;
-		const value = collapsedValue(arg.symbol.definition.value);
+		return deferredCallResult(collapsedValue(arg.symbol.definition.value));
+	}
+
+	function deferredCallResult(value: Node) {
 		if (value.kind !== 'call') return;
 		const fn = semantic.resolveFunctionType(value.children[0]);
 		if (!fn?.overloads?.some(arm => arm.returnOwnership !== fn.returnOwnership)) return;
@@ -1645,20 +1661,23 @@ export function checker({
 		const ovs = dt.overloads;
 		const rts = ovs.map(o => o.returnType ?? BT.Void);
 		const first = rts[0];
+		const isVoidMutator = (arm: (typeof ovs)[number], result: Type) =>
+			arm.parameters?.[0]?.ownership === 'var' &&
+			result.kind === 'type' &&
+			result.family === 'void';
 		const uniformOrVoidMutator =
 			first &&
 			ovs.every((arm, i) => {
 				const result = rts[i];
 				return !!result && (
-					(arm.parameters?.[0]?.ownership === 'var' &&
-						result.kind === 'type' &&
-						result.family === 'void') ||
+					isVoidMutator(arm, result) ||
 					isTypeParam(first) ||
 					isTypeParam(result) ||
 					(canAssign(first, result) && canAssign(result, first))
 				);
 			});
 		const widthPreserving = ovs.every(arm => {
+			if (isVoidMutator(arm, arm.returnType ?? BT.Void)) return true;
 			const input = arm.parameters?.[0]?.type;
 			const output = arm.returnType;
 			return (
@@ -3525,10 +3544,18 @@ export function checker({
 		checkCallArgs(fn, types, stage, args, resolve, defaultsOnly ? bound?.defaulted : undefined);
 	}
 
+	function pipeMembers(type: Type) {
+		return type.kind === 'type' && type.family === 'union' ? type.members : [type];
+	}
+
+	function selectedPipeStage(stage: Node, input: Type) {
+		const target = pipeStageFn(stage);
+		return target?.overloads ? semantic.selectPipeOverload(target.overloads, input) : target;
+	}
+
 	function recordPipeGrowth(stage: Node, emit: Type, source: Node) {
 		if (emit.kind !== 'type' || (emit.family !== 'buffer' && emit.family !== 'data')) return;
-		const target = pipeStageFn(stage);
-		const arm = target?.overloads ? semantic.selectPipeOverload(target.overloads, emit) : target;
+		const arm = selectedPipeStage(stage, emit);
 		if (arm) recordGrowth(arm, source, 0);
 	}
 
@@ -3666,6 +3693,7 @@ export function checker({
 	}
 
 	function pipeOutputOwnership(node: Node): OwnershipMode | undefined {
+		if (selectedStageOwnership.has(node)) return selectedStageOwnership.get(node);
 		if (node.kind === '|') {
 			const left = pipeOutputOwnership(node.children[0]);
 			const right = pipeOutputOwnership(node.children[1]);
@@ -3686,12 +3714,17 @@ export function checker({
 		if (!source) return;
 		if (source.kind === 'fn')
 			for (const statement of source.statements ?? []) checkStageBodyOwnership(statement, source, false);
+		if (deferredCallResult(source)) deferredPipeStages.add(source);
 		let type: Type | undefined;
 		let next = 1;
 		for (let i = 1; i < children.length; i++) {
 			const stage = children[i];
 			const input = children[i - 1];
 			if (!stage || !input) continue;
+			if (deferredPipeStages.has(input)) {
+				if (pipeStageFn(stage)?.overloads) deferredPipeStages.add(stage);
+				continue;
+			}
 			checkStageInput(stage, pipeOutputOwnership(input), i === 1 ? source : undefined, () => {
 				type ??= pipeSourceType(source, resolver(source));
 				while (next < i) {
@@ -3703,20 +3736,45 @@ export function checker({
 		}
 	}
 
-	function checkStageInput(stage: Node, mode: OwnershipMode | undefined, source: Node | undefined, input: () => Type): void {
+	function specializedPipeOwnership(source: Node, context: typeof semantic) {
+		let previous = source;
+		const outputs = new WeakMap<Node, OwnershipMode | undefined>();
+		return (stage: Node, input: Type) => {
+			if (deferredPipeStages.has(stage) || deferredPipeStages.has(previous)) {
+				const mode = previous === source && source.kind === 'call'
+					? expressionOwnership(source, context.effectiveCallFunction)
+					: outputs.has(previous) ? outputs.get(previous) : pipeOutputOwnership(previous);
+				checkStageInput(stage, mode, previous === source ? source : undefined, () => input, outputs);
+			}
+			previous = stage;
+		};
+	}
+
+	function checkOverloadedStage(stage: Node, arms: SymbolMap['function'][], type: Type,
+		mode: OwnershipMode | undefined, source: Node | undefined, outputs: typeof selectedStageOwnership) {
+		if (outputs === selectedStageOwnership && hasUnresolvedType(type)) {
+			deferredPipeStages.add(stage);
+			return;
+		}
+		for (const member of pipeMembers(type)) {
+			const match = semantic.selectPipeOverload(arms, member);
+			if (!match) continue;
+			checkStageParameter(stage, mode, match, source);
+			if (classifyEmission(match.emissionType ?? match.returnType ?? BT.Void).cardinality === 'zero') continue;
+			const mixed = outputs.has(stage) && outputs.get(stage) !== match.returnOwnership;
+			outputs.set(stage, mixed ? 'borrow' : match.returnOwnership);
+		}
+	}
+
+	function checkStageInput(stage: Node, mode: OwnershipMode | undefined, source: Node | undefined, input: () => Type, outputs = selectedStageOwnership): void {
 		if (stage.kind === '|') {
-			checkStageInput(stage.children[0], mode, source, input);
-			checkStageInput(stage.children[1], mode, source, input);
+			checkStageInput(stage.children[0], mode, source, input, outputs);
+			checkStageInput(stage.children[1], mode, source, input, outputs);
 			return;
 		}
 		const fn = pipeStageFn(stage);
 		if (fn?.overloads) {
-			const type = input();
-			const members = type.kind === 'type' && type.family === 'union' ? type.members : [type];
-			for (const member of members) {
-				const match = semantic.selectPipeOverload(fn.overloads, member);
-				if (match) checkStageParameter(stage, mode, match, source);
-			}
+			checkOverloadedStage(stage, fn.overloads, input(), mode, source, outputs);
 		} else if (fn) checkStageParameter(stage, mode, fn, source);
 		if (stage.kind === 'fn') {
 			for (const statement of stage.statements ?? []) checkStageBodyOwnership(statement, stage, mode === 'borrow');
@@ -4336,7 +4394,7 @@ export function checker({
 			if (!linkedBorrows) errors.push(...interpolationErrors(root, borrows));
 			for (const block of ownershipBlocks) {
 				const contexts = elementContexts.get(block);
-				if (contexts?.some(context => constructorSpecializations.has(context.resolver)))
+				if (contexts?.some(context => moveSpecializations.has(context.resolver)))
 					for (const context of contexts) checkMoves(block, context);
 				else checkMoves(block, semantic);
 			}

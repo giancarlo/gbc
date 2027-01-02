@@ -1607,6 +1607,13 @@ export function createSemanticContext(
 	function resolveFunctionStageReturn(stage: Node, input: Type): Type | undefined {
 		const fnSym = resolveFunctionType(stage);
 		if (!fnSym) return undefined;
+		if (fnSym.overloads && input.kind === 'type' && input.family === 'union') {
+			const results = input.members.flatMap(member => {
+				const result = resolveFunctionStageReturn(stage, member);
+				return result && classifyEmission(result).cardinality !== 'zero' ? [result] : [];
+			});
+			return unionOf(results);
+		}
 		const effective = fnSym.overloads && selectPipeOverload(fnSym.overloads, input) || fnSym;
 		const rt = functionElementReturn(effective);
 		if (!rt) return undefined;

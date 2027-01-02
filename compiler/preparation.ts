@@ -971,7 +971,7 @@ export function prepareCheckedProgram(
 			const alternatives: CheckedStage<Node>[] = [];
 			const results: Type[] = [];
 			const candidates = inputs.flatMap(input => input.kind === 'type' && input.family === 'union' &&
-				input.members.every(member => member === BaseTypes.Bool || isNumericType(member)) ? input.members : [input]);
+				(declared.overloads || input.members.every(member => member === BaseTypes.Bool || isNumericType(member))) ? input.members.filter(member => member !== BaseTypes.Void) : [input]);
 			for (const input of new Set(candidates)) {
 				const packTarget = source?.kind !== 'data' ? undefined
 					: declared.overloads && positionalTuple(input)
