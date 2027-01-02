@@ -1,3 +1,4 @@
+import { integerBenchmark, integerCases, iterations, literals } from './test-integer.js';
 import { conversionCases } from './test-conversions.js';
 import { highlight as createHighlight } from './highlight.js';
 import { spec } from './test-api.js';
@@ -9235,6 +9236,52 @@ main {
 		throws(() => match('42_'));
 		throws(() => match('4__2'));
 		throws(() => match('0_xBadFace'));
+	});
+
+	h('parseInteger', ({ compileError }) => {
+		for (const [args, type] of [['1,0,1', 'String'], ["'1',false,1", 'Int32'], ["'1',0,1.5", 'Int32']])
+			compileError({ src: `main { parseInteger(${args}) >> out }`, expected: `parameter of type "${type}"` });
+	});
+
+	s.test('parseInteger keeps unchecked scanner helpers private', a => {
+		const program = Program();
+		for (const name of ['integerDigit', 'integerNext', 'skipIntegerDigits', 'integerDigits', 'integerMagnitude'])
+			a.equal(program.symbolTable.get(name), undefined);
+		a.ok(program.compile('main { integerDigit(50) >> out }').errors.length > 0);
+		a.ok(Program().compile('main { x: IntegerResult = 0; x >> out }').errors.length > 0);
+	});
+
+	s.test('parseInteger parses complete byte ranges and round trips exact tagged values', (a: TestApi) => {
+		const { sys, expected } = integerCases();
+		const result = Program({ sys }).compileFile('/main.gb');
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		let output = '';
+		runWasm(result.bytes, text => output += text);
+		a.equal(output, expected);
+	});
+
+	s.test('parseInteger direct Wasm benchmark', (a: TestApi) => {
+		const result = Program().compile(integerBenchmark);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		let start = 0, index = 0, output = '';
+		const { exports } = instantiateWasm(withAllocationProbe(result.bytes), text => {
+			output += text;
+			if (text === '<') {
+				counters[1] = 0;
+				start = performance.now();
+			} else if (text === '>') {
+				const rate = Math.round(iterations * 1000 / (performance.now() - start));
+				const report = `wasm ${literals[index++]}: ${rate} parses/s, ${counters[1]} allocations`;
+				console.log(report);
+				a.equal(counters[1], 0, report);
+			}
+		});
+		const counters = new Uint32Array(exports.memory.buffer, probeOffset, 4);
+		a.assert(typeof exports.main === 'function');
+		exports.main();
+		a.equal(output, 'true<>true'.repeat(literals.length));
 	});
 
 	h('Boolean Literals', ({ expr }) => {

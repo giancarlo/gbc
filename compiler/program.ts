@@ -819,6 +819,11 @@ const builtinSymbols = ProgramSymbolTable().globalScope;
 const builtinTypes = TypesSymbolTable().globalScope;
 
 const privateStdlibNames = new Set([
+	'integerDigit',
+	'integerNext',
+	'skipIntegerDigits',
+	'integerDigits',
+	'integerMagnitude',
 	'argumentSnapshot',
 	'internalArgumentMissing',
 	'internalArgumentFailure',

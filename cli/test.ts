@@ -1,3 +1,4 @@
+import { integerBenchmark, integerCases, iterations, literals } from '../compiler/test-integer.js';
 import { throws } from 'node:assert/strict';
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
@@ -108,6 +109,82 @@ long testwrite(int fd, const char *bytes, size_t size) {
 			a.equal(output, expected);
 			a.equal(live.size, 0);
 		}
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+function benchmarkInteger(a: TestApi, wasm: boolean) {
+	const target = wasm ? 'llvm-wasm' : 'llvm';
+	const { errors, ir } = Program().compile(integerBenchmark, { target });
+	a.equalValues(errors, []);
+	a.assert(ir);
+	const directory = mkdtempSync(join(process.cwd(), '.gbc-integer-'));
+	const object = join(directory, 'case.o'), artifact = join(directory, 'case');
+	const results: [number, number][] = [];
+	let output = '';
+	try {
+		const native = nativeToolchain(process.platform, process.arch);
+		const triple = wasm ? 'wasm32-unknown-unknown' : native.target;
+		compileObject(ir.replace(/@(calloc|write|isatty)\b/g, '@test$1'), `-mtriple=${triple}`, object, wasm);
+		if (wasm) {
+			execFileSync('wasm-ld', ['--no-entry', '--export=main', '--allow-undefined', object, '-o', artifact]);
+			let start = 0, allocations = 0;
+			const env = {
+				fflush: () => 0,
+				free() {},
+				testcalloc() {
+					allocations++;
+					return memory.grow(1) * 65536;
+				},
+				out_buffer(pointer: number, length: number) {
+					const text = Buffer.from(memory.buffer, pointer, length).toString();
+					if (text === '<') {
+						allocations = 0;
+						start = performance.now();
+					} else if (text === '>') results.push([performance.now() - start, allocations]);
+					else output += text;
+				},
+			};
+			const instance = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(artifact)), { env });
+			const memory = instance.exports.memory;
+			instance.exports.main();
+		} else {
+			const wrapper = join(directory, 'host.c');
+			writeFileSync(wrapper, `#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+static int allocations;
+static struct timespec start;
+void *testcalloc(size_t count, size_t size) {
+	allocations++;
+	return calloc(count, size);
+}
+int testisatty(int fd) { return 1; }
+long testwrite(int fd, const char *bytes, size_t size) {
+	if (size == 1 && *bytes == '<') {
+		allocations = 0;
+		clock_gettime(CLOCK_MONOTONIC, &start);
+	} else if (size == 1 && *bytes == '>') {
+		struct timespec end;
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		printf("[%f,%d]", (end.tv_sec-start.tv_sec)*1000.0 + (end.tv_nsec-start.tv_nsec)/1e6, allocations);
+	} else fwrite(bytes, 1, size, stdout);
+	return size;
+}`);
+			execFileSync(native.command, [...native.args, object, wrapper, '-o', artifact]);
+			output = execFileSync(artifact, { encoding: 'utf8' }).replace(/\[[^\]]+\]/g, row => {
+				results.push(JSON.parse(row) as [number, number]);
+				return '';
+			});
+		}
+		a.equal(output, 'truetrue'.repeat(literals.length));
+		a.equal(results.length, literals.length);
+		results.forEach(([ms, count], i) => {
+			const report = `${target} ${literals[i]}: ${Math.round(iterations * 1000 / ms)} parses/s, ${count} allocations`;
+			console.log(report);
+			a.equal(count, 0, report);
+		});
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
@@ -746,8 +823,11 @@ main { lib.value() >> out }`);
 	});
 
 	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
-	if (hasLinker)
+	s.test('parseInteger native benchmark', a => benchmarkInteger(a, false));
+	if (hasLinker) {
 		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
+		s.test('parseInteger LLVM Wasm benchmark', a => benchmarkInteger(a, true));
+	}
 
 	function checkTargets(a: TestApi, source: string, expected: string, setup?: (directory: string) => void) {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-values-'));
@@ -768,6 +848,12 @@ main { lib.value() >> out }`);
 			rmSync(directory, { recursive: true, force: true });
 		}
 	}
+
+	s.test('parseInteger exact results, errors and recovery across targets', a => {
+		const { sys, expected } = integerCases();
+		checkTargets(a, sys.readFile('main.gb'), expected, cwd =>
+			writeFileSync(join(cwd, 'cases.gb'), sys.readFile('cases.gb')));
+	});
 
 	s.test('mutable buffer calls from source and standalone bundles across targets', a => {
 		for (const dependency of ['lib.gb', 'lib.gbm'])

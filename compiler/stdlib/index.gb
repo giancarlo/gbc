@@ -155,6 +155,55 @@ type InvalidRange = Error;
 type IoError = Error;
 type NotFound = Error;
 
+export type InvalidInteger = Error;
+
+integerDigit = (c: Int32): Int32 {
+	c >= 48 && c <= 57 ? c - 48
+		: c >= 65 && c <= 70 ? c - 55
+		: c >= 97 && c <= 102 ? c - 87 : 16
+};
+
+integerNext = (s: String, i: Int32, end: Int32): Int32 {
+	i == end || get(s, i) != 95 ? i : i + 1 == end ? -1 : i + 1
+};
+
+skipIntegerDigits = (s: String, i: Int32, end: Int32, bound: Int32): Int32 {
+	i < 0 || i == end || integerDigit(Int32(get(s, i))) >= bound ? i
+		: skipIntegerDigits(s, integerNext(s, i + 1, end), end, bound)
+};
+
+integerDigits = (s: String, i: Int32, end: Int32, negative: Bool, base: Uint64,
+	cutoff: Uint64, last: Uint64, value: Uint64): own Int64 | Uint64 | InvalidInteger | NumericOverflow | InvalidRange {
+	d = i >= 0 && i < end ? Uint64(integerDigit(Int32(get(s, i)))) : Uint64(16);
+	next i == end ? (
+		negative ? (value == 9223372036854775808 ? -9223372036854775808 : Int64(0) - Int64(value))
+		: value <= Uint64(9223372036854775807) ? Int64(value) : value
+	) : d >= base ? InvalidInteger()
+		: value > cutoff || (value == cutoff && d > last) ? (
+			skipIntegerDigits(s, i, end, Int32(base)) == end
+				? NumericOverflow([operation = 'parseInteger']) : InvalidInteger()
+		) : integerDigits(s, integerNext(s, i + 1, end), end, negative, base, cutoff, last, value * base + d)
+};
+
+integerMagnitude = (s: String, i: Int32, end: Int32, negative: Bool): own Int64 | Uint64 | InvalidInteger | NumericOverflow | InvalidRange {
+	base = (end - i >= 2 && get(s, i) == 48 ? Int32(get(s, i + 1)) : 0) >> {
+		Uint64($ == 120 ? 16 : $ == 98 ? 2 : 10)
+	};
+	limit = negative ? 9223372036854775808 : 18446744073709551615;
+	cutoff = base == 16 ? limit / 16 : base == 2 ? limit / 2 : limit / 10;
+	first = base == 10 ? i : i + 2;
+	next first == end ? InvalidInteger()
+		: integerDigits(s, skipIntegerDigits(s, first, end, 1), end, negative, base, cutoff,
+			limit - cutoff * base, Uint64(0))
+};
+
+export parseInteger = (source: String, start: Int32, end: Int32): own Int64 | Uint64 | InvalidInteger | NumericOverflow | InvalidRange {
+	start < 0 || start > end || end > length(source) ? InvalidRange()
+		: start == end ? InvalidInteger()
+		: get(source, start) == 45 ? integerMagnitude(source, start + 1, end, true)
+		: integerMagnitude(source, start, end, false)
+};
+
 external argumentCountHost: (): Int32;
 external argumentHost: (index: Int32, bytes: var Buffer<Uint8>): Int32;
 external environmentHost: (name: String, bytes: var Buffer<Uint8>): Int32;
