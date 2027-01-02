@@ -7209,6 +7209,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return driveCallResult(rest, specReturn.get(idx) ?? armReturnOrVoid(abiReturnType(target)), fn, target, inputType);
 	}
 
+	function stageUnionParameter(symbol: GbcSymbol) {
+		const params = functionTypeOf(symbol)?.parameters;
+		const target = params?.length === 1 ? params[0]?.type : undefined;
+		return target && isUnionType(target) ? target : undefined;
+	}
+
 	function driveIdentStage(
 		stage: NodeMap['ident'],
 		inputType: Type,
@@ -7236,6 +7242,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (builderIdx !== undefined)
 			return driveDirectCallStage(stage, builderIdx, inputType, rest, fn);
 		if (fnValue) return driveFnStage(fnValue, inputType, rest, fn);
+		if (template && stageUnionParameter(sym))
+			return driveSpecializedStage(stage, template, template.symbol, inputType, rest, fn);
 		const dispatched = driveOverloadDispatch(stage, inputType, rest, fn);
 		if (dispatched) return dispatched;
 		if (sym.kind === 'function' && sym.flags & Flags.External)
@@ -7317,9 +7325,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 	): Type {
 		if (stage.kind === 'ident') {
-			const params = functionTypeOf(stage.symbol)?.parameters;
-			const target = params?.length === 1 ? params[0]?.type : undefined;
-			if (target && isUnionType(target)) {
+			const target = stageUnionParameter(stage.symbol);
+			if (target) {
 				coerceFallbackValue(inputType, target, fn);
 				return driveIdentStage(stage, target, rest, fn);
 			}

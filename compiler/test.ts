@@ -3951,6 +3951,23 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('Direct Wasm pipes strings into imported union parameters', (a: TestApi) => {
+		const compile = (type: string, input: string) => Program({ sys: {
+			readFile: path => path === '/row.gb' ? `export acceptRow = (x:${type}):Void {}` :
+				`m = @.row; main { ${input} >> m.acceptRow }`,
+			readBytes: () => new Uint8Array(),
+		} }).compileFile('/main.gb', { target: 'wasm' });
+		const union = 'String | Int32';
+		for (const type of [union, 'String']) {
+			const result = compile(type, "'abc'");
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			a.ok(WebAssembly.validate(result.bytes));
+			a.equal(runWasm(result.bytes).exitCode, 0);
+		}
+		const bad = compile(union, 'true');
+		a.ok(bad.errors.some(error => error.message.includes('pipe stage does not consume')));
+	});
 	s.test('Union parameters retain anonymous tuple positions', (a: TestApi) => {
 		const program = Program();
 		const tuple = '[Buffer<Int32>,Int32]';
