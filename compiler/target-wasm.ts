@@ -3977,7 +3977,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		node: NodeMap['call'],
 	): Type {
 		const arm = ownership.findRecordArm(target, args, preparation.semantic, arg => inferType(arg, fn));
-		if (arm) return compileTemplateCall(arm, args, fn);
+		if (arm) return compileTemplateCall(arm.node, args, fn, arm.symbol);
 		const visible = Object.keys(target.members).filter(
 			k => k !== '__trace',
 		);
@@ -4726,8 +4726,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		templateNode: NodeMap['fn'],
 		args: Node | undefined,
 		fn: FuncBuilder,
+		fnSym = templateNode.symbol,
 	): Type {
-		const fnSym = templateNode.symbol;
 		const params = templateNode.parameters ?? [];
 		const argList = resolveArgNodes(fnSym.parameters ?? [], argListFromCall(args));
 		const bindings = new Map<GbcSymbol, SymbolMap['function']>();
@@ -4749,7 +4749,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			(projections ??= new Map()).set(i, member);
 			argTypes[i] = member;
 		});
-		const builderIdx = getOrCreateSpec(templateNode, argTypes, bindings);
+		const builderIdx = getOrCreateSpec(templateNode, argTypes, bindings, fnSym.constructorBindings);
 		compileCallArgs(args, fnSym, fn, () => emitFixedCall(fn, builderIdx), bindings, false, projections);
 		return specReturn.get(builderIdx) ?? abiReturnType(fnSym) ?? BaseTypes.Void;
 	}
@@ -8088,12 +8088,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		template: NodeMap['fn'],
 		argTypes: Type[],
 		bindings: Map<GbcSymbol, SymbolMap['function']> = new Map(),
+		constructorBindings?: Map<string, Type>,
 	): number {
-		const key = specKey(template, argTypes, bindings);
+		const key = specKey(template, argTypes, bindings, constructorBindings);
 		const cached = specCache.get(key);
 		if (cached !== undefined) return cached;
 		const params = template.parameters ?? [];
-		const scope = preparation.createEnvironment(environment, new Map());
+		const scope = preparation.createEnvironment(environment, new Map(constructorBindings));
 		bindTypeArguments(template, params, argTypes, scope.typeArguments, bindings);
 		for (const [symbol, bound] of bindings) scope.bindings.set(symbol, bound);
 		params.forEach((p, i) => {

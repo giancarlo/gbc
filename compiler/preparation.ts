@@ -130,7 +130,7 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 			return { output, classification: classifyEmission(fixedEmissionType([output])) };
 		}
 		const declared = callee.kind === 'typeident'
-			? constructors.findRecordArm(callee.symbol.type, call.children[1], semantic, resolveType)?.symbol
+			? constructors.findRecordArm(typeOf(callee.symbol, environment), call.children[1], semantic, resolveType)?.symbol
 			: resolveFunction(callee);
 		if (!declared) return;
 		const target = semantic.selectCallFunction(declared, call.children[1], resolveType, select) ?? declared;
@@ -808,7 +808,7 @@ export function prepareCheckedProgram(
 			const parameters = target.parameters ?? [];
 			const keyTypes = input ? [input] : typeArguments.size ? argTypes
 				: argTypes.filter((_, index) => (node.parameters?.[index]?.symbol.type ?? BaseTypes.Unknown) === BaseTypes.Unknown);
-			const key = specializationKey(node, keyTypes, fnArguments);
+			const key = specializationKey(node, keyTypes, fnArguments, target.constructorBindings);
 			const instanceScope: InstanceScope = instanceScopes.get(key) ?? { requested: new Set<Node>() };
 			instanceScopes.set(key, instanceScope);
 			const id = specializations.instantiate(key, () => {
@@ -848,7 +848,7 @@ export function prepareCheckedProgram(
 		function constructorType(node: NodeMap['call'], callee: NodeMap['typeident'], args: Node | undefined): Type {
 			const target = preparation.typeOf(callee.symbol, environment);
 			if (target.kind === 'type' && target.family === 'data') {
-				const arm = ownership().findRecordArm(callee.symbol.type, args, semantic, resolve);
+				const arm = ownership().findRecordArm(target, args, semantic, resolve);
 				if (arm) {
 					const { call, result } = bind(arm.symbol, argumentNodes(args), node);
 					calls.set(node, call);
@@ -1055,6 +1055,15 @@ export function prepareCheckedProgram(
 			return preparation.expressionType(node, context);
 		}
 
+		function recordLiteralType(node: NodeMap['data']): Type {
+			for (const child of node.children) resolve(child);
+			const nominal = preparation.nominalOf(node, environment);
+			if (nominal) return nominal;
+			if (returnType?.kind === 'type' && returnType.family === 'data' && returnType.generic)
+				return preparation.expressionType(node, context);
+			return preparation.concreteType(resolveCheckedType(node), environment.typeArguments);
+		}
+
 		function infer(node: Node): Type {
 			switch (node.kind) {
 				case 'ident': {
@@ -1064,10 +1073,7 @@ export function prepareCheckedProgram(
 						? preparation.expressionType(node, context) : resolveCheckedType(node);
 				}
 				case 'string': case 'interp': return literalFacts(node);
-				case 'data': {
-					for (const child of node.children) resolve(child);
-					return preparation.nominalOf(node, environment) ?? preparation.concreteType(resolveCheckedType(node), environment.typeArguments);
-				}
+				case 'data': return recordLiteralType(node);
 				case '.': return memberType(node);
 				case 'call': return callType(node);
 				case '>>': return pipelineType(node);

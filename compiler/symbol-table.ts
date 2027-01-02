@@ -90,6 +90,7 @@ type SymbolProp = {
 	type: { type: Type };
 	literal: { value: unknown };
 	function: {
+		constructorBindings?: Map<string, Type>;
 		parameters?: SymbolMap['parameter' | 'variable'][];
 		emissionType?: ResolvedType;
 		returnType?: Type;
@@ -367,12 +368,27 @@ export function unifyTypeParam(
 		argType.kind === 'type' &&
 		argType.family === 'data'
 	) {
-		const positions = Object.keys(argType.members);
-		for (const [i, key] of Object.keys(paramType.members).entries()) {
-			const actual = Number.isNaN(Number(key)) ? key : positions[i];
-			unifyTypeParam(paramType.members[key]?.type,
-				actual === undefined ? undefined : argType.members[actual]?.type, names, out);
-		}
+		unifyRecordTypeParam(paramType, argType, names, out);
+	}
+}
+
+function unifyRecordTypeParam(
+	paramType: Extract<ResolvedType, { family: 'data' }>,
+	argType: Extract<ResolvedType, { family: 'data' }>,
+	names: Set<string>,
+	out: Map<string, Type>,
+) {
+	const pattern = paramType.generic;
+	const actual = argType.generic;
+	if (pattern && pattern.declaration === actual?.declaration) {
+		pattern.args.forEach((arg, i) => unifyTypeParam(arg, actual.args[i], names, out));
+		return;
+	}
+	const positions = Object.keys(argType.members);
+	for (const [i, key] of Object.keys(paramType.members).entries()) {
+		const actual = Number.isNaN(Number(key)) ? key : positions[i];
+		unifyTypeParam(paramType.members[key]?.type,
+			actual === undefined ? undefined : argType.members[actual]?.type, names, out);
 	}
 }
 

@@ -14293,7 +14293,71 @@ main { b = mk(9); s = runtime.stack(b); length(s) >> out; reduce(s, '', appendNa
 	});
 
 	h('Generics', ({ h }) => {
-		h('Generic type aliases', ({ ast, rule }) => {
+		h('Generic type aliases', ({ ast, rule, compileError }) => {
+			compileError({
+				src: `type Box<T> = [x:Buffer<T>,n:Int32];
+extend Box <U>(n:Int32):own Box<U> { [x=Buffer<Bool>(1),n=n] };
+main { b=4 -> Box<Int32>(); b.n >> out }`,
+				expected: 'not assignable to return type',
+			});
+			compileError({
+				src: `type Box<T> = [x:Buffer<T>,n:Int32];
+extend Box <U>():own Box<U> { a=Buffer<U>(1); get(a,0) >> out; next [x=a,n=0] };
+main { a=Box<Int32>(); b=Box<NativeHandle>(); a.n >> out; b.n >> out }`,
+				expected: 'cannot inspect an opaque NativeHandle',
+			});
+			compileError({
+				src: `type Pair<T> = [x:T,y:T];
+type Box<T> = [x:T,n:Int32];
+extend Box <U>(p:Pair<U>):own Box<U> { [x=p.x,n=2] };
+main { p=Pair<Int32>([x=4,y=3]); b=Box<Bool>(p); b.x >> out }`,
+				expected: 'not assignable',
+			});
+			compileError({
+				src: `type Box<T> = [x:Buffer<T>,n:Int32];
+extend Box <U>():own Box<U> { a=Buffer<U>(1); get(a,0) >> out; next [x=a,n=0] };
+wrap = <V>(v:Buffer<V>) { b=Box<V>(); b.n >> out; length(v) >> out }; main { wrap(Buffer<NativeHandle>(1)) }`,
+				expected: 'cannot inspect an opaque NativeHandle',
+			});
+			compileError({
+				src: `type Box<T> = [x:Int32,n:Int32];
+extend Box <U>():own Box<U> { a=Buffer<U>(1); get(a,0) >> out; next [x=0,n=0] };
+main { a=Box<Int32>(); b=Box<NativeHandle>(); a.n >> out; b.n >> out }`,
+				expected: 'cannot inspect an opaque NativeHandle',
+			});
+			for (const [parameter, use, argument] of [
+				['Tag<V>', 'v.x', 'Tag<NativeHandle>([x=1,y=0])'],
+				['Buffer<Tag<V> >', 'length(v)', 'Buffer<Tag<NativeHandle> >(1)'],
+			])
+				compileError({
+					src: `type Tag<T> = [x:Int32,y:Int32];
+type Box<T> = [x:Int32,n:Int32];
+extend Box <U>():own Box<U> { a=Buffer<U>(1); get(a,0) >> out; next [x=0,n=0] };
+wrap = <V>(v:${parameter}) { b=Box<V>(); b.n >> out; ${use} >> out };
+main { wrap(${argument}) }`,
+					expected: 'cannot inspect an opaque NativeHandle',
+				});
+			compileError({
+				src: `type Box<T> = [x:T,n:Int32];
+extend Box <U>():own Box<U> { Box<U>([x=true,n=0]) };
+main { b=Box<Int32>(); b.x >> out }`,
+				expected: 'not assignable to "Box"',
+			});
+			const box = 'type Box<T> = [x:T,n:Int32]; extend Box <U>(x:U):own Box<U> { [x=x,n=0] };';
+			rule({
+				p: 'Explicit record type arguments bind constructor result parameters before value arguments are checked.',
+				src: `${box} main { b=4 -> Box<Int32>(); c=Box<Int32>([x=5,n=2]); b.x >> out; c.x >> out }`,
+				ast: `(root (type :Box (, (parameter :T ? ?)) (data (, (propdef :x typeident ?) (propdef :n typeident ?)))) (extend :Box (fn (, (parameter :U ? ?)) (parameter :x typeident ?) typeident (next (data (, (propdef :x ? :x) (propdef :n ? 0)))))) (main (def :b ? (-> 4 (call typeident ?))) (def :c ? (call typeident (data (, (propdef :x ? 5) (propdef :n ? 2))))) (>> (. :b :x) :out) (>> (. :c :x) :out)))`,
+				out: ['4', '5'],
+			});
+			compileError({
+				src: `${box} main { b=Box<Int32>(true); b.x >> out }`,
+				expected: 'not assignable',
+			});
+			compileError({
+				src: 'type Box<T> = [x:T,n:Int32]; extend Box ():own Box<Bool> { [x=true,n=0] }; main { b=Box<Int32>(); b.x >> out }',
+				expected: 'requires its structural value',
+			});
 			ast({
 				src: `type Result<T> = T | Error`,
 				ast: `(type :Result (, (parameter :T ? ?)) typeident)`,

@@ -30,6 +30,8 @@ export function createSpecializationEnvironment(
 export function createSpecializationKey() {
 	function typeKey(t: Type): string {
 		if (t.kind !== 'type') return 'fn';
+		if (t.family === 'data' && t.generic)
+			return t.name + '<' + t.generic.args.map(typeKey).join(',') + '>';
 		if (t.family === 'data')
 			return (
 				t.name + '[' +
@@ -46,8 +48,8 @@ export function createSpecializationKey() {
 	}
 
 	const key = createKey<GbcSymbol, Type>(typeKey);
-	return (template: NodeMap['fn'], argTypes: Type[], bindings: Map<GbcSymbol, SymbolMap['function']>) =>
-		key(template.symbol, argTypes, bindings);
+	return (template: NodeMap['fn'], argTypes: Type[], bindings: Map<GbcSymbol, SymbolMap['function']>, constructorBindings?: Map<string, Type>) =>
+		key(template.symbol, constructorBindings ? [...constructorBindings.values(), ...argTypes] : argTypes, bindings);
 }
 
 export function bindTypeArguments(
@@ -80,7 +82,11 @@ export function specializeType(type: Type, bindings: Map<string, Type>, reduce: 
 			const concrete = member.type ? specializeType(member.type, bindings, reduce) : undefined;
 			return [key, !concrete || concrete === member.type ? member : { ...member, type: concrete }];
 		}));
-		return Object.entries(type.members).every(([key, member]) => members[key] === member) ? type : { ...type, members };
+		const app = type.generic;
+		const args = app?.args.map(arg => specializeType(arg, bindings, reduce));
+		if (Object.entries(type.members).every(([key, member]) => members[key] === member) &&
+			!args?.some((arg, i) => arg !== app?.args[i])) return type;
+		return { ...type, members, generic: app && args && { ...app, args } };
 	}
 	if (type.family === 'union') {
 		const members = type.members.map(member => specializeType(member, bindings, reduce));

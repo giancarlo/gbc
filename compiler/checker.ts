@@ -94,7 +94,7 @@ export function checker({
 	const nestedStageInputs = new Map<NodeMap['fn'], NodeMap['$']>();
 	function resolveConstructor(call: NodeMap['call'], resolve: (node: Node) => Type): SymbolMap['function'] | undefined {
 		const [callee, args] = call.children;
-		if (callee.kind === 'typeident') return findRecordArm(callee.symbol.type, args, semantic, resolve)?.symbol;
+		if (callee.kind === 'typeident') return findRecordArm(resolve(callee), args, semantic, resolve)?.symbol;
 	}
 	const semantic = createSemanticContext(false, undefined, stageInputs, resolveConstructor);
 	const {
@@ -582,7 +582,10 @@ export function checker({
 		slots?: readonly number[],
 	) {
 		const params = chosen.parameters;
-		if (!params?.length) return;
+		if (!params?.length) {
+			if (chosen.constructorBindings) checkTypeArgConstraints(chosen, chosen.constructorBindings, node);
+			return;
+		}
 		argTypes.forEach((_, i) => recordGrowth(chosen, argNodes[i], i, argNodes[1], node));
 		if (isStringRead(chosen)) checkStringIndex(argNodes[0], argNodes[1]);
 		if (isUnset(chosen))
@@ -715,7 +718,8 @@ export function checker({
 			);
 			return;
 		}
-		const at = resolve(args);
+		const value = resolve(args);
+		const at = target.generic && args.kind === 'data' ? semantic.specializeRecordFields(value, resolve) ?? value : value;
 		if (
 			at.kind === 'type' &&
 			at.family !== 'unknown' &&
@@ -881,7 +885,7 @@ export function checker({
 			const arg = args[index];
 			if (arg?.kind === 'function') functions.set(parameter, arg);
 		});
-		const id = specializationKey(template, args, functions);
+		const id = specializationKey(template, args, functions, fn.constructorBindings);
 		if (checkedSpecializations.has(id)) return;
 		checkedSpecializations.add(id);
 		const bindings = callTypeBindings(fn, args);
@@ -926,6 +930,7 @@ export function checker({
 	function genericStage(stage: Node | undefined) {
 		if (stage?.kind !== 'call') return false;
 		const fn = resolveType(stage.children[0]);
+		if (fn?.kind === 'type' && fn.family === 'data') return !!fn.generic;
 		return genericFunction(fn) || (fn?.kind === 'function' && fn.overloads?.some(genericFunction));
 	}
 
@@ -940,7 +945,7 @@ export function checker({
 	function checkRecordConstructor(node: NodeMap['call'], resolve: typeof resolver) {
 		const [callee, args] = node.children;
 		if (callee.kind !== 'typeident') return;
-		const type = callee.symbol.type;
+		const type = resolve(callee);
 		if (type.kind !== 'type' || type.family !== 'data') return;
 		if (resolve === resolver) {
 			if (checkedConstructors.has(node)) return resolveConstructor(node, resolve);
@@ -1767,6 +1772,7 @@ export function checker({
 		concrete?: typeof semantic,
 	) {
 		const resolve = concrete?.resolver ?? resolveType;
+		const appliedRecord = ret.kind === 'type' && ret.family === 'data' && ret.generic;
 		const localRecordOnly = node.statements?.length !== 1 && !hasHandle(ret);
 		if (localRecordOnly && (!node.returnType || ret.kind !== 'type' || ret.family !== 'data')) return;
 		function checkValue(value: Node | undefined) {
@@ -1785,7 +1791,8 @@ export function checker({
 					: resolve(value);
 				return checkLocalRecordReturn(value, expected, actual);
 			}
-			const type = resolve(value);
+			const type = concrete && appliedRecord && value.kind === 'data'
+				? concrete.specializeRecordFields(concrete.resolveType(value)) : resolve(value);
 			if (type && !isTypeParam(type) && !canAssign(ret, type) && !branchesFit(value, ret, resolve))
 				error(
 					`Type "${typeToStr(type)}" is not assignable to return type "${typeToStr(ret)}"`,
@@ -2243,11 +2250,11 @@ export function checker({
 				target.emissionType.ownerships[0] === 'own';
 		}
 
-		function body(block: Block, types: Type[] = []) {
+		function body(block: Block, types: Type[] = [], target?: SymbolMap['function']) {
 			const fn = block.kind === 'fn' ? block : undefined;
 			const locals = new Map<Symbol, Value>();
 			let defaults: Map<Symbol, Value> | undefined;
-			const bindings = fn && types.length ? callTypeBindings(fn.symbol, types) : new Map<string, Type>();
+			const bindings = target ? callTypeBindings(target, types) : new Map<string, Type>();
 			const concrete = (type: Type) => bindings.size ? reduceType(type, bindings) : type;
 			const typeOf = (node: Node): Type =>
 				forwardedType(node) ?? (node.kind === 'ident' ? locals.get(node.symbol)?.type : undefined) ?? concrete(resolver(node));
@@ -2281,14 +2288,18 @@ export function checker({
 				for (const root of value.roots) state.moved.add(root);
 			}
 
+			function checkHandleBindings(target: SymbolMap['function'], actual: Type[], output: Type) {
+				if (usesHandle(output) || actual.some(usesHandle)) checkSpecialization(target, actual);
+			}
+
 			function checkSpecialization(target: SymbolMap['function'], actual: Type[]) {
 				const definition = target.definition;
 				if (definition?.kind !== 'fn' || !definition.statements) return;
 				if (!definition.typeParameters?.length && ownershipBlocks.has(definition)) return;
-				const id = key(definition, actual, new Map());
+				const id = key(definition, actual, new Map(), target.constructorBindings);
 				if (checked.has(id)) return;
 				checked.add(id);
-				body(definition, actual);
+				body(definition, actual, target);
 			}
 
 			const embeddedOwners = new Map<Symbol, Symbol>();
@@ -2382,8 +2393,8 @@ export function checker({
 			}
 
 			function invoke(call: NodeMap['call'], state: State, carrier?: Node, initial?: Value): Value | undefined {
-				const target = effectiveCallFunction(call);
 				const [callee, args] = call.children;
+				const target = callee.kind === 'typeident' ? resolveConstructor(call, typeOf) : effectiveCallFunction(call);
 				const raw = argumentNodes(args);
 				if (!target) return construct(call, state);
 				if (callee.kind === 'ident' && callee.symbol === outputSymbol &&
@@ -2395,8 +2406,11 @@ export function checker({
 						error('conflicting move and borrow of NativeHandle', call);
 				const output = typeOf(call);
 				const resource = hasHandle(output);
-				if (!values.size && !resource) return;
 				const actual = bound.arguments.map(arg => arg ? values.get(arg)?.type ?? typeOf(arg) : BT.Unknown);
+				if (!values.size && !resource) {
+					checkHandleBindings(target, actual, output);
+					return;
+				}
 				const roles = target.parameters?.flatMap((param, i) => param.type && isNativeHandle(param.type) ? [i] : []);
 				if (roles?.length && !errors.length)
 					checkCallArgs(target, actual, call, bound.arguments, typeOf, roles);
@@ -2960,6 +2974,10 @@ export function checker({
 		if (tail) checkOwnedReturn(tail, owned, fn, context);
 	}
 
+	function usesHandle(type: Type | undefined): boolean {
+		return !!type && semantic.someType(type, isNativeHandle);
+	}
+
 	let handles = false;
 	function inferBorrowReturns(): void {
 		const seen = new Set<Node>();
@@ -2975,7 +2993,7 @@ export function checker({
 			}
 			if (!handles && (node.kind === 'ident' || node.kind === 'typeident' || node.kind === 'parameter')) {
 				const type = node.symbol.type;
-				handles = hasHandle(type) || (type?.kind === 'function' && hasHandle(type.returnType)) ||
+				handles = usesHandle(type) || (type?.kind === 'function' && hasHandle(type.returnType)) ||
 					(node.symbol.kind === 'function' && hasHandle(node.symbol.returnType));
 			}
 			if (node.kind === 'fn' && node.statements) {

@@ -2,14 +2,14 @@ import { text } from '@cxl/gbc.sdk';
 import { childNodes } from './node.js';
 import type { Node, NodeMap } from './node.js';
 import type { ExpressionContext, ThreadResolution } from './preparation.js';
-import type { SpecializationEnvironment } from './specialization.js';
+import { specializeType, type SpecializationEnvironment } from './specialization.js';
 import { argumentNodes as argListFromCall, bindCallArguments, type createSemanticContext, composes, dataItems, dispatchArms, itemValue, numericConversion, resolveArgNodes } from './semantic.js';
-import { BaseTypes, BufferSymbol, Flags, StackIntrinsic, hasHandle, isCollection, isHeapType, isIntType } from './symbol-table.js';
+import { BaseTypes, BufferSymbol, Flags, unifyTypeParam, StackIntrinsic, hasHandle, isCollection, isHeapType, isIntType } from './symbol-table.js';
 import type { OwnershipMode, ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
 type EmissionType = Extract<ResolvedType, { family: 'emission' }>;
 
-type ConstructorResolution = Pick<ReturnType<typeof createSemanticContext>, 'selectOverload' | 'callArgumentTypes'>;
+type ConstructorResolution = Pick<ReturnType<typeof createSemanticContext>, 'selectOverload' | 'callArgumentTypes' | 'sameType' | 'reduceType' | 'functionTypeParameters'>;
 
 interface OwnershipResolution {
 	constructors: ReturnType<typeof createCtorLookup>;
@@ -345,8 +345,8 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			return true;
 		const type = typeOf(callee.symbol, context.environment);
 		if (type.kind === 'type' && type.family === 'data') {
-			const arm = findRecordArm(callee.symbol.type, args, resolution.semantic, arg => expressionType(arg, context));
-			return arm ? fnReturnsOwned(arm, context) : hasHandle(type);
+			const arm = findRecordArm(type, args, resolution.semantic, arg => expressionType(arg, context));
+			return arm ? fnReturnsOwned(arm.node, context) : hasHandle(type);
 		}
 		if (args && type.kind === 'type' && isIntType(type))
 			return !!numericConversion(type, args, expressionType(args, context))?.checked;
@@ -638,9 +638,24 @@ export function createCtorLookup(root: Node) {
 		args: Node | undefined,
 		semantic: ConstructorResolution,
 		resolve: (node: Node) => Type,
-	): NodeMap['fn'] | undefined {
+	): { node: NodeMap['fn']; symbol: SymbolMap['function'] } | undefined {
 		if (target.kind !== 'type' || target.family !== 'data') return;
-		const arms = typeCtorArms.get(target.name)?.filter(arm => arm.symbol.returnType === target);
+		const arms = typeCtorArms.get(target.name)?.flatMap(node => {
+			const { symbol } = node;
+			const result = symbol.returnType;
+			if (result === target) return [{ node, symbol }];
+			const app = target.generic;
+			const pattern = result?.kind === 'type' && result.family === 'data' && result.generic;
+			if (!app || !pattern || pattern.declaration !== app.declaration || pattern.args.length !== app.args.length) return [];
+			const names = new Set(semantic.functionTypeParameters(symbol).map(t => t.name ?? ''));
+			const bindings = new Map<string, Type>();
+			pattern.args.forEach((arg, i) => unifyTypeParam(arg, app.args[i], names, bindings));
+			if (!pattern.args.every((arg, i) => {
+				const actual = app.args[i];
+				return actual && semantic.sameType(specializeType(arg, bindings, semantic.reduceType), actual);
+			})) return [];
+			return [{ node, symbol: { ...symbol, constructorBindings: bindings, returnType: target } }];
+		});
 		if (!arms?.length) return;
 		const raw = argListFromCall(args);
 		const candidates = arms.map(arm => arm.symbol).filter(fn =>

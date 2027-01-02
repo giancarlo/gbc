@@ -805,6 +805,30 @@ main { b = Buffer<Int32>(1); @lib.put(b) >> out }`, '5', cwd => {
 	const grid = `type Grid = [ cells: Buffer<Float32> ];
 extend Grid (r: Int32, c: Int32): own Grid { [ cells = Buffer<Float32>(r*c) ] };`;
 
+	s.test('explicit generic record constructors across targets', a => {
+		checkTargets(a, `type Box<T> = [x:Array<T>,n:Int32];
+extend Box <T>():own Box<T> { [x=Array<T>(0),n=0] };
+main { b=Box<Int32>(); b.n >> out }`, '0');
+		checkTargets(a, `type Box<T> = [x:T,n:Int32];
+extend Box <U>(v:U):own Box<U> { Box<U>([x=v,n=0]) };
+main { b=Box<Int32>(7); b.x >> out }`, '7');
+		checkTargets(a, `type Pair<T> = [x:T,y:T];
+type Box<T> = [x:T,n:Int32];
+extend Box <U>(p:Pair<U>):own Box<U> { [x=p.x,n=2] };
+main { p=Pair<Int32>([x=4,y=3]); b=Box<Int32>(p); b.x >> out }`, '4');
+		checkTargets(a, `type Pair<T> = [x:T,y:T];
+type Box<T> = [n:Int32,m:Int32];
+extend Box <U>():own Box<Pair<U> > { [n=1,m=2] };
+main { b=Box<Pair<Int32> >(); b.n >> out }`, '1');
+		checkTargets(a, `type Pair<K,V> = [a:Buffer<K>,b:Buffer<V>];
+extend Pair <X,Y>():own Pair<X,Y> { [a=Buffer<X>(2),b=Buffer<Y>(2)] };
+main {
+	p=Pair<Int32,Float64>(); q=Pair<Float64,Int32>();
+	set(p.a,1,7); set(q.a,1,2.5); set(q.b,1,8);
+	get(p.a,1) >> out; get(q.a,1) >> out; get(q.b,1) >> out
+}`, '72.58');
+	});
+
 	s.test('record constructor extensions across targets', a => {
 		const source = (call: string) => `${grid}
 main { m = ${call}; length(m.cells) >> out }`;

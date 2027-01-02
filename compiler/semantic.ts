@@ -352,7 +352,7 @@ function functionTypeParameters(fn: SymbolMap['function']): Type[] {
 function callTypeBindings(fn: SymbolMap['function'], args: Type[]): Map<string, Type> {
 	const parameters = functionTypeParameters(fn);
 	const names = new Set(parameters.map(type => type.name).filter((name): name is string => !!name));
-	const bindings = new Map<string, Type>();
+	const bindings = new Map(fn.constructorBindings);
 	(fn.parameters ?? []).forEach((param, index) => unifyTypeParam(param.type, args[index], names, bindings));
 	return bindings;
 }
@@ -943,6 +943,8 @@ function canAssign(to: Type, a: Type): boolean {
 
 function sameType(a: Type, b: Type): boolean {
 	if (a === b) return true;
+	if (a.kind === 'type' && a.family === 'data' && b.kind === 'type' && b.family === 'data')
+		return sameRecordApplication(a, b);
 	return (
 		a.kind === 'type' &&
 		b.kind === 'type' &&
@@ -1067,9 +1069,7 @@ function sameRecordApplication(a: RecordShape, b: RecordShape): boolean {
 	return a.name === b.name && !!left && left.declaration === right?.declaration &&
 		left.args.length === right.args.length && left.args.every((arg, i) => {
 			const other = right.args[i];
-			return !!other && (sameType(arg, other) ||
-				arg.kind === 'type' && arg.family === 'data' &&
-				other.kind === 'type' && other.family === 'data' && sameRecordApplication(arg, other));
+			return !!other && sameType(arg, other);
 		});
 }
 
@@ -1231,7 +1231,7 @@ function someType(t: Type, matches: (type: Type) => boolean, seen = new Set<Type
 			(t.rest !== undefined && someType(t.rest, matches, seen))
 		);
 	if (t.family === 'data')
-		return Object.values(t.members).some(
+		return !!t.generic?.args.some(arg => someType(arg, matches, seen)) || Object.values(t.members).some(
 			m => m.type !== undefined && someType(m.type, matches, seen),
 		);
 	if (t.family === 'buffer' || t.family === 'vector')
