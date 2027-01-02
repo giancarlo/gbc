@@ -194,7 +194,7 @@ integerMagnitude = (s: String, i: Int32, end: Int32, negative: Bool): own Int64 
 	};
 	limit = negative ? 9223372036854775808 : 18446744073709551615;
 	cutoff = base == 16 ? limit / 16 : base == 2 ? limit / 2 : limit / 10;
-	first = base == 10 ? i : i + 2;
+	first = base == 10 ? i : integerNext(s, i + 2, end);
 	next first == end ? InvalidInteger()
 		: integerDigits(s, skipIntegerDigits(s, first, end, 1), end, negative, base, cutoff,
 			limit - cutoff * base, Uint64(0))
