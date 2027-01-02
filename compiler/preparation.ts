@@ -627,6 +627,7 @@ export function prepareCheckedProgram(
 	const hostExports = options.hostExports?.map(node => hostEntry(node, semantic));
 	const exports: { name: string; target: number; node: NodeMap['def'] }[] = [];
 	let errorText: number | undefined;
+	let float64Text: CheckedCall<Node> | undefined;
 
 	for (const declaration of [...standardDefinitions, ...definitions, ...root.children]) {
 		if (declaration.kind !== 'def' && declaration.kind !== 'extend') continue;
@@ -882,11 +883,19 @@ export function prepareCheckedProgram(
 			return preparation.concreteType(preparation.expressionType(node, context), environment.typeArguments);
 		}
 
-		function prepareErrorOutput(type: Type, node: Node): void {
-			const error = OriginIntrinsic.parameters?.[0]?.type;
-			if (errorText !== undefined || !error || !containsTrace(type)) return;
-			const arm = ownership().findCtorArm('String', error, context);
-			if (arm) errorText = bind(arm.symbol, [node], node, error).call.target;
+		function prepareOutput(type: Type, node: Node): void {
+			if (type.kind !== 'type') return;
+			if (type.family === 'union') {
+				for (const member of type.members) prepareOutput(member, node);
+			} else if (type.family === 'float' && type.size === 8 && float64Text === undefined) {
+				const arm = ownership().findCtorArm('String', BaseTypes.Float64, context);
+				if (arm) float64Text = bind(arm.symbol, [node], node, BaseTypes.Float64).call;
+			} else if (errorText === undefined && containsTrace(type)) {
+				const error = OriginIntrinsic.parameters?.[0]?.type;
+				if (!error) return;
+				const arm = ownership().findCtorArm('String', error, context);
+				if (arm) errorText = bind(arm.symbol, [node], node, error).call.target;
+			}
 		}
 
 		function callType(node: NodeMap['call']): Type {
@@ -894,7 +903,7 @@ export function prepareCheckedProgram(
 			if (callee.kind === 'typeident') return constructorType(node, callee, args);
 			if (callee.kind === 'ident' && callee.symbol === output) {
 				const argumentsList = argumentNodes(args);
-				for (const arg of argumentsList) prepareErrorOutput(resolve(arg), arg);
+				for (const arg of argumentsList) prepareOutput(resolve(arg), arg);
 				calls.set(node, {
 					arguments: argumentsList, evaluationOrder: argumentsList.map((_, index) => index),
 					defaulted: [], output: true,
@@ -1020,7 +1029,7 @@ export function prepareCheckedProgram(
 			prepareInlinePipeline(source, inputs);
 			for (const [index, stage] of pipeline.entries()) {
 				if (stage.kind === 'ident' && stage.symbol === output) {
-					for (const input of inputs) prepareErrorOutput(input, stage);
+					for (const input of inputs) prepareOutput(input, stage);
 					inputs = [];
 				} else if (stage.kind === 'ident' || stage.kind === '.') {
 					inputs = namedStage(stage, index === 0 ? source : undefined, inputs);
@@ -1173,6 +1182,6 @@ export function prepareCheckedProgram(
 		main: body, output, canAssign: semantic.canAssign, instances: specializations.finish(),
 		entry: { globals: [...usedInitial, ...globals], statements: entryStatements, exports: hostExports && exports,
 			debug: options.debug, testMode: options.testMode, sourcePaths: options.sourcePaths,
-			traceType: StackIntrinsic.returnType, errorText },
+			traceType: StackIntrinsic.returnType, errorText, float64Text },
 	};
 }

@@ -267,6 +267,7 @@ export interface CheckedProgram<Context extends AstContext> {
 		readonly testMode: boolean;
 		readonly traceType?: CheckedAstType;
 		readonly errorText?: number;
+		readonly float64Text?: CheckedCall<AstNode<Context>>;
 		readonly sourcePaths?: ReadonlyMap<string, string>;
 	};
 	readonly instances: readonly {

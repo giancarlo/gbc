@@ -2078,7 +2078,9 @@ ${members.join('\n')}
 				}
 				return;
 			}
-			if (input.heap?.family === 'data' && recordFields(input.heap)['__trace']) {
+			if (input.type === 'double' && entry?.float64Text) {
+				input = emitBound(entry.float64Text, node, input) ?? unsupported(node);
+			} else if (input.heap?.family === 'data' && recordFields(input.heap)['__trace']) {
 				const formatter = entry?.errorText;
 				const target = formatter === undefined ? undefined : prepared?.[formatter];
 				if (!target) return unsupported(node);

@@ -5077,6 +5077,71 @@ main { spin(0, 0) >> out }`), ['200000']);
 		a.equalValues(test.errors, []);
 		a.ok(test.ir);
 	});
+	s.test('LLVM standard output selects the Float64 String arm', (a: TestApi) => {
+		const arm = "extend String (f: Float64): own String { 'value=${f == 3.0}' };";
+		const program = Program();
+		const calls = /call ptr @gb\.fn\.\d+\(double /g;
+		const fallback = /call i32 @(gb\.format\.float|ftoa)\(/g;
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			for (const source of [
+				'main { out(3.0) }',
+				'main { 4.0 >> out }',
+				'pick = (b: Bool): Float64 | Bool { b ? 3.0 : false }; main { pick(true) >> out }',
+			]) {
+				const result = program.compile(arm + source, { target });
+				a.assert(result.ir);
+				a.equal(result.ir.match(calls)?.length, 1);
+				a.equal(result.ir.match(fallback), null);
+			}
+			const defaults = program.compile(`extend String (f: Float64, n: Int32 = 7): own String { String(n) };
+				main { out(3.0); 4.0 >> out }`, { target });
+			a.assert(defaults.ir);
+			a.equal(defaults.ir.match(/call ptr @gb\.fn\.\d+\(double [^,]+, i32 7\)/g)?.length, 2);
+			const plain = program.compile('main { out(3.0); 4.0 >> out }', { target });
+			a.assert(plain.ir);
+			a.equal(plain.ir.match(fallback)?.length, 2);
+			const mixed = program.compile(arm + 'main { Float32(1.5) >> out; 7 >> out; IoError() >> out; out(3.0) }', { target });
+			a.assert(mixed.ir);
+			a.equal(mixed.ir.match(fallback)?.length, 1);
+			a.equal(mixed.ir.match(calls)?.length, 1);
+		}
+		const files = Program({ sys: {
+			readFile: () => arm + '#test { out(3.0); 4.0 >> out } export target = (): Int32 { 5 }',
+			readBytes: () => new Uint8Array(),
+		} });
+		const test = files.compileFile('/main.gb', { target: 'llvm', testMode: true });
+		a.assert(test.ir);
+		a.equal(test.ir.match(calls)?.length, 2);
+		a.equal(test.ir.match(/call void @gb\.test\.output\(/g)?.length, 2);
+	});
+
+	s.test('Bundled Float64 String arm handles standard output but not raw strings', (a: TestApi) => {
+		const index = `extend String (f: Float64): own String { f == 3.0 ? 'special' : 'other' };
+			export out = (f: Float64) { out_buffer(String(f)) };
+			export raw = () { out_buffer('raw') };`;
+		const bundle = buildStdlibBundle('/index.gb', '/test.gb', {
+			readFile: path => path === '/index.gb' ? index : 'export verify = (n: Int32) { n };',
+			readBytes(path) { throw new Error(path); },
+		});
+		try {
+			const program = createCompiler(bundle).Program();
+			const source = 'main { raw(); out(3.0); 4.0 >> out }';
+			const direct = program.compile(source);
+			a.assert(direct.bytes);
+			const output: string[] = [];
+			runWasm(direct.bytes, text => output.push(text));
+			a.equal(output.join(''), 'rawspecialother');
+			for (const target of ['llvm', 'llvm-wasm'] as const) {
+				const result = program.compile(source, { target });
+				a.assert(result.ir);
+				a.equal(result.ir.match(/call ptr @gb\.fn\.\d+\(double /g)?.length, 2);
+				a.equal(result.ir.match(/call void @out_buffer\(/g)?.length, 3);
+			}
+		} finally {
+			createCompiler(packagedStdlib);
+		}
+	});
+
 	s.test('LLVM prepares global initialization and host entries from the checked source', (a: TestApi) => {
 		let source = 'value = 42; export read = (): Int32 { value }';
 		const program = Program({ sys: { readFile: () => source, readBytes: () => new Uint8Array() } });
