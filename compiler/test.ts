@@ -1890,6 +1890,33 @@ main {
 		}
 	});
 
+	s.test('next after output respects named record return types', (a: TestApi) => {
+		for (const debug of [false, true]) for (const test of [false, true]) {
+			const program = Program({ debug });
+			const compile = test ? program.compileTest : program.compile;
+			for (const local of [false, true]) for (const type of ['Other', 'Point', '[x:Int32,y:Int32]']) {
+				const result = compile(`
+					type Point=[x:Int32,y:Int32];
+					${type === 'Other' ? 'type Other=[x:Int32,y:Int32];' : ''}
+					source=():${type}{ [y=7,x=42] };
+					${test ? 'export ' : ''}f=():Point{ 1 >> out; ${local ? 'r=source(); next r' : 'next source()'} };
+					${test ? '#test' : 'main'} { p=f(); p.x >> out }
+					${test ? 'export target = (): Int32 { 1 };' : ''}
+				`);
+				if (type === 'Other') {
+					a.ok(result.errors.some(e => e.message === 'Type "Other" is not assignable to return type "Point"'));
+					a.equal(result.bytes, undefined);
+				} else {
+					a.equalValues(result.errors, []);
+					a.assert(result.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+					a.equalValues(output, ['1', '42']);
+				}
+			}
+		}
+	});
+
 	s.test('local record returns check each concrete field specialization', (a: TestApi) => {
 		const make = 'make=<T>(v:T):[x:Int32,y:Int32] { r=[y=7,x=v]; next r };';
 		for (const debug of [false, true]) {

@@ -1863,6 +1863,13 @@ export function checker({
 		check(node.children[1]);
 	}
 
+	function returnTypeError(value: Node, ret: Type, type: Type) {
+		error(
+			`Type "${typeToStr(type)}" is not assignable to return type "${typeToStr(ret)}"`,
+			value,
+		);
+	}
+
 	function checkLocalRecordReturn(value: Node, ret: Type, type: Type | undefined) {
 		if (
 			ret.kind !== 'type' || ret.family !== 'data' ||
@@ -1870,7 +1877,7 @@ export function checker({
 			canAssign(ret, type)
 		) return;
 		const mismatch = incompatibleField(ret, type);
-		if (!mismatch) return;
+		if (!mismatch) return returnTypeError(value, ret, type);
 		const { key, expected, actual } = mismatch;
 		if (!actual) return error(`Missing record field: ${key}`, value);
 		const name = actual.kind === 'type' && actual.family === 'literal' &&
@@ -1909,10 +1916,7 @@ export function checker({
 			const type = concrete && appliedRecord && value.kind === 'data'
 				? concrete.specializeRecordFields(concrete.resolveType(value)) : resolve(value);
 			if (type && !isTypeParam(type) && !canAssign(ret, type) && !branchesFit(value, ret, resolve))
-				error(
-					`Type "${typeToStr(type)}" is not assignable to return type "${typeToStr(ret)}"`,
-					value,
-				);
+				returnTypeError(value, ret, type);
 		}
 		for (const statement of node.statements ?? []) {
 			if (statement.kind === 'next') checkValue(statement.children?.[0]);
