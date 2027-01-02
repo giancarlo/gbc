@@ -29,18 +29,36 @@ export readSignal = (source: NativeHandle): own SignalResult {
 	}
 };
 
-export type Options = [
-	path: String, args: Buffer<String>, cwd: String,
-	inheritEnvironment: Bool, environment: Buffer<String>, managedGroup: Bool
-];
+export type Inherit = [inherit: Bool];
+export type Pipe = [pipe: Bool];
+export type Discard = [discard: Bool];
+export type Route = Inherit | Pipe | Discard | NativeHandle;
+
+export inherit = (): own Route { Inherit([inherit=true]) };
+export pipe = (): own Route { Pipe([pipe=true]) };
+export discard = (): own Route { Discard([discard=true]) };
+
+mode = (route: Route): Int32 {
+	route >> Inherit { -1 } | Pipe { -2 } | Discard { -3 } | NativeHandle { 0 }
+};
+
 export type Running = [running: Bool];
 export type Exited = [code: Int32];
 export type Signaled = [signal: Int32];
 
-type SpawnResult = Child | Unsupported | InvalidRange | OutOfMemory | IoError;
+export type SpawnResult = Child | Unsupported | InvalidRange | OutOfMemory | IoError;
 type Result = Exited | Signaled | Unsupported | IoError;
 
-external spawnHost: (path: String, args: Buffer<String>, cwd: String, env: Buffer<String>, inherit: Int32, managed: Int32): own SpawnResult;
+external spawnHost: (path: String, args: Buffer<String>, cwd: String, env: Buffer<String>, inherit: Int32, managed: Int32,
+	input: Int32, output: Int32, error: Int32, stdin: Route, stdout: Route, stderr: Route): own SpawnResult;
+
+type Endpoint = NativeHandle | Closed | Unsupported | OutOfMemory;
+external takeStreamHost: (child: Child, index: Int32): own Endpoint;
+
+export takeStdin = (child: Child): own Endpoint { takeStreamHost(child,0) };
+export takeStdout = (child: Child): own Endpoint { takeStreamHost(child,1) };
+export takeStderr = (child: Child): own Endpoint { takeStreamHost(child,2) };
+
 external waitHost: (child: Child, flags: Int32): Int32;
 
 hasSeparator = (entry: String, start: Int32, end: Int32): Bool {
@@ -59,13 +77,16 @@ environmentValid = (env: Buffer<String>, start: Int32, end: Int32): Bool {
 		: environmentValid(env,start,mid) ? environmentValid(env,mid,end) : false
 };
 
-environmentMode = (options: Options): Int32 {
-	length(options.environment) == 0 ? (options.inheritEnvironment ? 1 : 0)
-		: options.inheritEnvironment ? -1 : environmentValid(options.environment,0,length(options.environment)) ? 0 : -1
+environmentMode = (inherit: Bool, env: Buffer<String>): Int32 {
+	length(env) == 0 ? (inherit ? 1 : 0)
+		: inherit ? -1 : environmentValid(env,0,length(env)) ? 0 : -1
 };
 
-export spawn = (options: Options): own SpawnResult {
-	spawnHost(options.path, options.args, options.cwd, options.environment, environmentMode(options), options.managedGroup ? 1 : 0)
+export spawn = (managedGroup: Bool, path: String, args: Buffer<String>, cwd: String,
+	inheritEnvironment: Bool, environment: Buffer<String>,
+	stdin: Route, stdout: Route, stderr: Route): own SpawnResult {
+	spawnHost(path,args,cwd,environment,environmentMode(inheritEnvironment,environment),managedGroup ? 1 : 0,
+		mode(stdin),mode(stdout),mode(stderr),stdin,stdout,stderr)
 };
 
 exited = (n: Int32): own Exited { [code = n / 256] };

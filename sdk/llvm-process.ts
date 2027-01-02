@@ -135,8 +135,29 @@ close:
 done:
   ret void
 }
+define internal void @gb.close.streams(ptr %streams) {
+entry:
+  br label %next
+next:
+  %i = phi i32 [ 0, %entry ], [ %inc, %advance ]
+  %slot = getelementptr i32, ptr %streams, i32 %i
+  %fd = load i32, ptr %slot
+  %open = icmp sge i32 %fd, 0
+  br i1 %open, label %close, label %advance
+close:
+  call i32 @close(i32 %fd)
+  br label %advance
+advance:
+  %inc = add i32 %i, 1
+  %done = icmp eq i32 %inc, 3
+  br i1 %done, label %end, label %next
+end:
+  ret void
+}
 define internal void @gb.drop.child(ptr %object) {
   %slot = getelementptr %gb.heap, ptr %object, i32 1
+  %streams = getelementptr i32, ptr %slot, i32 4
+  call void @gb.close.streams(ptr %streams)
   call void @gb.cleanup.child(ptr %slot, i1 true)
   ret void
 }`;
@@ -191,7 +212,7 @@ failure:
 success:
   ret i32 0
 }
-define internal i32 @gb.spawn(ptr %path, ptr %args, i32 %argc, ptr %cwd, i32 %length, ptr %env, i32 %envc, i32 %inherit, i32 %managed, ptr %owner) {
+define internal i32 @gb.spawn(ptr %path, ptr %args, i32 %argc, ptr %cwd, i32 %length, ptr %env, i32 %envc, i32 %inherit, i32 %managed, ptr %owner, ptr %routes, ptr %streams) {
 entry:
   %useParent = icmp ne i32 %inherit, 0
   %rejected = icmp slt i32 %inherit, 0
@@ -236,7 +257,7 @@ launch:
   %parent = load ptr, ptr @environ
   %vars = select i1 %useParent, ptr %parent, ptr %envp
   %where = load ptr, ptr %directory
-  %pid = call i32 @gb.launch(ptr %argv, ptr %vars, ptr %where, i32 %managed, ptr %owner)
+  %pid = call i32 @gb.route(ptr %argv, ptr %vars, ptr %where, i32 %managed, ptr %owner, ptr %routes, ptr %streams)
   br label %cleanup
 cleanup:
   %result = phi i32 [ %p, %executable ], [ %a, %arguments ], [ %e, %environment ], [ %d, %copy ], [ %pid, %launch ]
@@ -315,7 +336,93 @@ finish:
 failure:
   ret i1 false
 }
-define internal i32 @gb.launch(ptr %argv, ptr %env, ptr %cwd, i32 %managed, ptr %owner) {
+declare i32 @dup2(i32, i32)
+@gb.null = private constant [10 x i8] c"/dev/null\\00"
+define internal i32 @gb.stage(i32 %fd) {
+  %low = icmp ult i32 %fd, 3
+  br i1 %low, label %move, label %keep
+move:
+  %copy = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 1030, i32 3)
+  call i32 @close(i32 %fd)
+  ret i32 %copy
+keep:
+  ret i32 %fd
+}
+define internal i32 @gb.route.fd(i32 %route, i32 %i, ptr %endpoint) {
+entry:
+  %input = icmp eq i32 %i, 0
+  switch i32 %route, label %redirect [ i32 -1, label %inherit i32 -2, label %pipe i32 -3, label %discard ]
+inherit:
+  ret i32 -2
+discard:
+  %mode = select i1 %input, i32 ${closeOnExec}, i32 ${closeOnExec | 1}
+  %null = call i32 (ptr, i32, ...) @open(ptr @gb.null, i32 %mode)
+  %dev = call i32 @gb.stage(i32 %null)
+  ret i32 %dev
+redirect:
+  %flags = call i32 (i32, i32, ...) @fcntl(i32 %route, i32 3)
+  %access = and i32 %flags, 3
+  %forbidden = select i1 %input, i32 1, i32 0
+  %wrong = icmp eq i32 %access, %forbidden
+  %invalid = icmp eq i32 %access, 3
+  %bad = or i1 %wrong, %invalid
+  br i1 %bad, label %error, label %duplicate
+duplicate:
+  %copy = call i32 (i32, i32, ...) @fcntl(i32 %route, i32 1030, i32 3)
+  ret i32 %copy
+pipe:
+  %fds = alloca [2 x i32]
+  %rc = call i32 @pipe2(ptr %fds, i32 ${closeOnExec})
+  %ok = icmp eq i32 %rc, 0
+  br i1 %ok, label %split, label %error
+split:
+  %slot = getelementptr i32, ptr %fds, i32 1
+  %reader = load i32, ptr %fds
+  %writer = load i32, ptr %slot
+  %local = select i1 %input, i32 %writer, i32 %reader
+  %remote = select i1 %input, i32 %reader, i32 %writer
+  %parent = call i32 @gb.stage(i32 %local)
+  store i32 %parent, ptr %endpoint
+  %status = call i32 @gb.nonblocking(i32 %parent)
+  %ready = icmp eq i32 %status, 0
+  br i1 %ready, label %child, label %abort
+abort:
+  call i32 @close(i32 %remote)
+  br label %error
+child:
+  %fd = call i32 @gb.stage(i32 %remote)
+  ret i32 %fd
+error:
+  ret i32 -1
+}
+define internal i32 @gb.route(ptr %argv, ptr %env, ptr %cwd, i32 %managed, ptr %owner, ptr %routes, ptr %streams) {
+entry:
+  %sources = alloca [3 x i32]
+  store [3 x i32] [i32 -1, i32 -1, i32 -1], ptr %sources
+  br label %next
+next:
+  %i = phi i32 [ 0, %entry ], [ %inc, %advance ]
+  %slot = getelementptr i32, ptr %routes, i32 %i
+  %route = load i32, ptr %slot
+  %endpoint = getelementptr i32, ptr %streams, i32 %i
+  %fd = call i32 @gb.route.fd(i32 %route, i32 %i, ptr %endpoint)
+  %source = getelementptr i32, ptr %sources, i32 %i
+  store i32 %fd, ptr %source
+  %failed = icmp eq i32 %fd, -1
+  br i1 %failed, label %cleanup, label %advance
+advance:
+  %inc = add i32 %i, 1
+  %done = icmp eq i32 %inc, 3
+  br i1 %done, label %launch, label %next
+launch:
+  %pid = call i32 @gb.launch(ptr %argv, ptr %env, ptr %cwd, i32 %managed, ptr %owner, ptr %sources)
+  br label %cleanup
+cleanup:
+  %result = phi i32 [ -3, %next ], [ %pid, %launch ]
+  call void @gb.close.streams(ptr %sources)
+  ret i32 %result
+}
+define internal i32 @gb.launch(ptr %argv, ptr %env, ptr %cwd, i32 %managed, ptr %owner, ptr %sources) {
 entry:
   %fds = alloca [2 x i32]
   %mask = alloca [16 x i64]
@@ -336,7 +443,11 @@ channel:
 start:
   %reader = load i32, ptr %fds
   %slot = getelementptr i32, ptr %fds, i32 1
-  %writer = load i32, ptr %slot
+  %raw = load i32, ptr %slot
+  %writer = call i32 @gb.stage(i32 %raw)
+  %valid = icmp sge i32 %writer, 0
+  br i1 %valid, label %spawn, label %abort
+spawn:
   %pid = call i32 @fork()
   %forked = icmp eq i32 %pid, 0
   br i1 %forked, label %setup, label %parent
@@ -360,6 +471,22 @@ session:
   %createdSession = icmp sgt i32 %sid, 0
   br i1 %createdSession, label %descriptors, label %report
 descriptors:
+  br label %install
+install:
+  %i = phi i32 [ 0, %descriptors ], [ %inc, %advance ]
+  %source = getelementptr i32, ptr %sources, i32 %i
+  %sourceFd = load i32, ptr %source
+  %skip = icmp slt i32 %sourceFd, 0
+  br i1 %skip, label %advance, label %redirect
+redirect:
+  %dup = call i32 @dup2(i32 %sourceFd, i32 %i)
+  %installed = icmp eq i32 %dup, %i
+  br i1 %installed, label %advance, label %report
+advance:
+  %inc = add i32 %i, 1
+  %done = icmp eq i32 %inc, 3
+  br i1 %done, label %isolate, label %install
+isolate:
   %cloexec = call i64 (i64, ...) @syscall(i64 436, i64 3, i64 4294967295, i64 4)
   %safe = icmp eq i64 %cloexec, 0
   br i1 %safe, label %signals, label %fallback

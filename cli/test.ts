@@ -1549,7 +1549,7 @@ main {
 		}
 	});
 
-	s.test('process launch, child ownership and terminal status', (a: TestApi) => {
+	s.test('process launch, routed streams, child ownership and terminal status', (a: TestApi) => {
 		if (process.platform !== 'linux') a.ok(true);
 		else {
 			const cwd = mkdtempSync(join(process.cwd(), '.gbc-process-'));
@@ -1568,9 +1568,12 @@ main {
 					compileObject(result.ir, '-mtriple=' + host.target, artifact + '.o');
 					const fallback = ['-DFALLBACK', '-Wl,--wrap=syscall,--wrap=poll'];
 					for (const flags of [[], fallback, [...fallback, '-DNO_GROUP'], [...fallback, '-DNO_PIDFD'], ['-DNO_SOCKET', '-Wl,--wrap=socketpair']]) {
-						execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc', ...flags, '-o', artifact]);
+						execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc,--wrap=read,--wrap=write', ...flags, '-o', artifact]);
+						writeFileSync(join(cwd, 'input'), 'z');
+						writeFileSync(join(cwd, 'redirect'), '');
 						const env = { ...process.env, VALUE: 'parent' };
 						a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 10000 }), 'ok');
+						a.equal(readFileSync(join(cwd, 'redirect'), 'utf8'), 'xyz');
 					}
 				}
 			} finally {
@@ -1592,9 +1595,11 @@ main {
 					const source = `main {
 						args = Buffer<String>(1);
 						set(args,0,'marker');
-						@process.spawn([managedGroup=true,path='/usr/bin/touch',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+						@process.spawn([managedGroup=true,path='/usr/bin/touch',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+							stdin=@process.pipe(),stdout=@process.pipe(),stderr=@process.pipe()])
 							>> Child { 'unexpected' >> out } | Unsupported { 'unsupported' >> out } | InvalidRange { 'invalid' >> out } | IoError { 'io' >> out } | OutOfMemory { 'oom' >> out };
-						@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+						@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+							stdin=@process.pipe(),stdout=@process.pipe(),stderr=@process.pipe()])
 							>> (child: own Child) {
 								${missing === 'NO_PIDFD' ? `
 									@process.stop(child,10) >> (r: @process.Exited) { 'exit' >> out } | (r: @process.Signaled) { 'signal' >> out }
@@ -1610,7 +1615,7 @@ main {
 					a.assert(result.ir);
 					if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
 					compileObject(result.ir, '-mtriple=' + host.target, artifact + '.o');
-					execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc,--wrap=syscall', '-DFALLBACK', '-DLIMITED', '-D' + missing, '-o', artifact]);
+					execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc,--wrap=read,--wrap=write,--wrap=syscall', '-DFALLBACK', '-DLIMITED', '-D' + missing, '-o', artifact]);
 					const env = { ...process.env, VALUE: 'parent' };
 					a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 10000 }),
 						missing === 'NO_PIDFD' ? 'unsupportedmissingmissingmissing0' : 'unsupported0');
@@ -1624,7 +1629,8 @@ main {
 
 	s.test('process operations are disabled outside native Linux', (a: TestApi) => {
 		const source = `main {
-			@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+			@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+				stdin=@process.pipe(),stdout=@process.discard(),stderr=@process.inherit()])
 				>> (c: own Child) {
 					@process.watch(c) >> NativeHandle { 'watch' >> out } | Error { 'error' >> out };
 					@process.signal(c,15) >> Int32 { 'sent' >> out } | Error { 'error' >> out };
@@ -1638,13 +1644,16 @@ main {
 				| IoError { 'io' >> out } | OutOfMemory { 'oom' >> out }
 		}`;
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-process-disabled-'));
-		try {
+		function verify(source: string, expected: string) {
 			for (const target of ['wasm', 'llvm-wasm', 'llvm'] as const) {
 				const result = Program().compile(source, { target, nativeOS: 'darwin' });
 				a.equalValues(result.errors, []);
 				if (target === 'llvm') {
 					a.assert(result.ir);
-					a.ok(!/@(fork|waitpid|execve|setsid|syscall|gb\.watch|gb\.signal)\b/.test(result.ir));
+					a.ok(!/@(fork|waitpid|execve|setsid|syscall|gb\.watch|gb\.signal|pipe2|dup2)\b/.test(result.ir));
+					const artifact = join(directory, 'disabled');
+					buildNative(result.ir, artifact);
+					a.equal(execFileSync(artifact, [], { encoding: 'utf8', timeout: 10000 }), expected);
 					continue;
 				}
 				const linked = join(directory, 'disabled.wasm');
@@ -1654,9 +1663,37 @@ main {
 				}
 				const output: string[] = [];
 				runWasm(result.bytes ?? readFileSync(linked), text => output.push(text));
-				a.equalValues(output, ['Unsupported']);
+				a.equal(output.join(''), expected);
 			}
+			const isolated = Program().compileTest(source.replace('main {', '#test {') + ' export target = (): Int32 { 1 };',
+				{ target: 'llvm', nativeOS: 'linux' });
+			a.assert(isolated.ir);
+			const output: string[] = [];
+			runNativeTests(isolated.ir, chunk => output.push(chunk));
+			a.equal(output.join(''), expected);
+		}
+		const root = new URL('../../compiler/stdlib/', import.meta.url).pathname;
+		const packaged = readFileSync(new URL('./stdlib.gbm', import.meta.url));
+		const processModule = join(root, 'process.gb');
+		try {
+			verify(source, 'Unsupported');
+			const opaqueTokenBundle = buildStdlibBundle(join(root, 'index.gb'), join(root, 'test.gb'), {
+				readFile: path => {
+					const text = readFileSync(path, 'utf8');
+					return path === processModule ? text.replace(/(take\w+[: =]+\(child: )Child/g, '$1IoError') : text;
+				},
+				readBytes: path => readFileSync(path),
+			}, [join(root, 'time.gb'), processModule]);
+			createCompiler(opaqueTokenBundle);
+			verify(`main {
+				c = IoError();
+				${['takeStdin', 'takeStdout', 'takeStderr'].map(op => `@process.${op}(c)
+					>> Unsupported { 'Unsupported' >> out } | NativeHandle { 'pipe' >> out }
+					| Closed { 'closed' >> out } | OutOfMemory { 'oom' >> out };`).join('\n')}
+				'after' >> out
+			}`, 'UnsupportedUnsupportedUnsupportedafter');
 		} finally {
+			createCompiler(packaged);
 			rmSync(directory, { recursive: true, force: true });
 		}
 	});

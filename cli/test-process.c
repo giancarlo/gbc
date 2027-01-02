@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <stdarg.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -27,6 +28,27 @@ static void notify(int signal) {
 
 static void cooperate(int signal) {
 	_exit(23);
+}
+
+static void duplex(void) {
+	unsigned char data[4096];
+	for (int i = 0; i < 3; i++) {
+		assert(!(fcntl(i, F_GETFL) & O_NONBLOCK));
+		assert(fcntl(i, F_GETPIPE_SZ) < 2097152);
+	}
+	for (int i = 0; i < 512; i++) {
+		for (int j = 0; j < sizeof(data); j++) data[j] = i + j;
+		assert(write(1, data, sizeof(data)) == sizeof(data));
+		for (int j = 0; j < sizeof(data); j++) data[j] ^= 255;
+		assert(write(2, data, sizeof(data)) == sizeof(data));
+		for (int n = 0; n < sizeof(data); ) {
+			int size = read(0, data + n, sizeof(data) - n);
+			assert(size > 0);
+			n += size;
+		}
+		for (int j = 0; j < sizeof(data); j++) assert(data[j] == (unsigned char)(j + i + 7));
+	}
+	assert(read(0, data, 1) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -61,6 +83,26 @@ int main(int argc, char **argv) {
 		for (;;) pause();
 	}
 	if (argc == 2) {
+		for (int i = 3; i < 100; i++) assert(fcntl(i, F_GETFD) < 0 && errno == EBADF);
+		if (!strcmp(argv[1], "duplex")) {
+			duplex();
+			return 0;
+		}
+		if (!strcmp(argv[1], "sentinel")) {
+			creat("launched", 0600);
+			return 1;
+		}
+		if (!strcmp(argv[1], "mixed")) {
+			char ch;
+			assert(read(0, &ch, 1) == 0);
+			assert(write(1, "x", 1) == 1 && write(2, "y", 1) == 1);
+			return 0;
+		}
+		if (!strcmp(argv[1], "input")) {
+			char ch;
+			assert(read(0, &ch, 1) == 1 && ch == 'z');
+			return 0;
+		}
 		assert(!strcmp(argv[1], "pause"));
 		pause();
 		return 1;
@@ -84,7 +126,10 @@ static int fail_next;
 int __real_flock(int, int);
 int __wrap_flock(int fd, int op) {
 	int rc = __real_flock(fd, op);
-	if (!rc) fail_next = 1;
+	struct stat file, trigger;
+	if (!rc && !stat("fail-next-allocation", &trigger) && !fstat(fd, &file)
+		&& file.st_dev == trigger.st_dev && file.st_ino == trigger.st_ino)
+		fail_next = 1;
 	return rc;
 }
 
@@ -177,6 +222,33 @@ int __wrap_socketpair(int domain, int type, int protocol, int *fds) {
 
 static int before, groups;
 
+ssize_t __real_read(int, void *, size_t);
+ssize_t __real_write(int, const void *, size_t);
+
+static void check_pipe(int fd, size_t size) {
+	if (size < 4096) return;
+	struct stat st;
+	assert(!fstat(fd, &st));
+	if (S_ISFIFO(st.st_mode)) {
+		assert(fcntl(fd, F_GETFL) & O_NONBLOCK);
+		assert(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+	}
+}
+
+ssize_t __wrap_read(int fd, void *data, size_t size) {
+	check_pipe(fd, size);
+	return __real_read(fd, data, size);
+}
+
+ssize_t __wrap_write(int fd, const void *data, size_t size) {
+	if (size == 1 && *(const char *)data == 'z') {
+		assert(!(fcntl(fd, F_GETFL) & O_NONBLOCK));
+		assert(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+	}
+	check_pipe(fd, size);
+	return __real_write(fd, data, size);
+}
+
 __attribute__((constructor)) static void setup(void) {
 #ifndef LIMITED
 	int fd = syscall(434, getpid(), 0);
@@ -207,5 +279,6 @@ __attribute__((destructor)) static void verify(void) {
 	}
 	assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
 	assert(before == descriptors());
+	assert(access("launched", F_OK) < 0 && errno == ENOENT);
 }
 #endif

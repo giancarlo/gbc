@@ -1616,6 +1616,23 @@ ${members.join('\n')}
 			return enabled && (name === 'pipeHost' || !entry?.testMode);
 		}
 
+		function streamRoutes(node: Node, args: readonly Value[]): string {
+			const routes = storage('[3 x i32]');
+			for (let i = 0; i < 3; i++) {
+				const mode = args[6 + i] ?? unsupported(node);
+				const route = args[9 + i] ?? unsupported(node);
+				const redirect = register(`icmp eq i32 ${mode.operand}, 0`);
+				const fd = branch(redirect, () => {
+					const pointer = register(`inttoptr i64 ${route.operand} to ptr`);
+					const raw = register(`load i32, ptr ${payload(pointer)}`);
+					return value('i32', `select i1 ${register(`icmp slt i32 ${raw}, 0`)}, i32 -4, i32 ${raw}`);
+				}, () => mode, node, { type: 'i32' });
+				const to = register(`getelementptr i32, ptr ${routes}, i32 ${i}`);
+				instruction(`store i32 ${fd.operand}, ptr ${to}`);
+			}
+			return routes;
+		}
+
 		function emitAcquisition(node: Node, enabled: boolean, name: Acquisition, args: readonly Value[]): Value {
 			const result = shape(facts?.types.get(node), node);
 			const variant = (name: string) => result.variants?.find(item => item.heap?.name === name)?.heap ?? unsupported(node);
@@ -1640,6 +1657,24 @@ ${members.join('\n')}
 				});
 			}
 
+			if (name === 'takeStreamHost') return takeStream();
+
+			function takeStream(): Value {
+				const [child, index] = args;
+				if (!child || !index) return unsupported(node);
+				const offset = register(`add i32 ${index.operand}, 4`);
+				const slot = register(`getelementptr i32, ptr ${payload(child.operand)}, i32 ${offset}`);
+				const fd = register(`load i32, ptr ${slot}`);
+				function transfer(cell: Value): Value {
+					instruction(`store i32 ${fd}, ptr ${payload(cell.operand)}`);
+					instruction(`store i32 -1, ptr ${slot}`);
+					return track(cell);
+				}
+				return branch(register(`icmp sge i32 ${fd}, 0`),
+					() => endpoint(variant('NativeHandle'), [], transfer),
+					() => fallibleError(node, variant('Closed'), result), node, result);
+			}
+
 			if (name === 'spawnHost') {
 				const [path, argv, cwd, env, inherit, managed] = args;
 				if (!path || !argv || !cwd || !env || !inherit || !managed) return unsupported(node);
@@ -1647,7 +1682,7 @@ ${members.join('\n')}
 				runtime.add(nativeHandle).add(nativeFcntl).add('declare ptr @__errno_location()').add(childRuntime);
 				runtime.add('declare i64 @read(i32, ptr, i64)').add('declare i64 @write(i32, ptr, i64)');
 				runtime.add('declare i32 @pipe2(ptr, i32)');
-				runtime.add(nativeOpen).add(launchRuntime(nativePath, closeOnExec));
+				runtime.add(nativeOpen).add(nativeNonblocking).add(launchRuntime(nativePath, closeOnExec));
 				function launchError(pid: string) {
 					const error = (kind: string) => fallibleError(node, variant(kind), result);
 					const memory = () => staticOom(node, oom);
@@ -1657,10 +1692,13 @@ ${members.join('\n')}
 					const failure = () => branch(register(`icmp eq i32 ${pid}, -4`), memory, io, node, result);
 					return branch(register(`icmp eq i32 ${pid}, -2`), () => error('InvalidRange'), failure, node, result);
 				}
-				const child = allocate(variant('Child'), 16, 0, 0, '@gb.drop.child', true);
+				const routes = streamRoutes(node, args);
+				const child = allocate(variant('Child'), 28, 0, 0, '@gb.drop.child', true);
 				return acquire(child, [], () => {
 					const slot = payload(child.operand);
-					const pid = register(`call i32 @gb.spawn(ptr ${path.operand}, ptr ${payload(argv.operand)}, i32 ${length(argv)}, ptr ${cwd.operand}, i32 ${length(cwd)}, ptr ${payload(env.operand)}, i32 ${length(env)}, i32 ${inherit.operand}, i32 ${managed.operand}, ptr ${slot})`);
+					const streams = register(`getelementptr i32, ptr ${slot}, i32 4`);
+					instruction(`store [3 x i32] [i32 -1, i32 -1, i32 -1], ptr ${streams}`);
+					const pid = register(`call i32 @gb.spawn(ptr ${path.operand}, ptr ${payload(argv.operand)}, i32 ${length(argv)}, ptr ${cwd.operand}, i32 ${length(cwd)}, ptr ${payload(env.operand)}, i32 ${length(env)}, i32 ${inherit.operand}, i32 ${managed.operand}, ptr ${slot}, ptr ${routes}, ptr ${streams})`);
 					instruction(`store i32 ${pid}, ptr ${slot}`);
 					return branch(register(`icmp sgt i32 ${pid}, 0`), () => track(child), () => {
 						instruction(`call void @gb.release(ptr ${child.operand})`);

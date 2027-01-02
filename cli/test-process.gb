@@ -1,4 +1,4 @@
-check = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out; done };
+check = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out };
 
 finished = (child: Child, expected: Int32) {
 	check(@process.wait(child) >> (r: @process.Exited) { r.code == expected }
@@ -7,21 +7,28 @@ finished = (child: Child, expected: Int32) {
 		| (r: @process.Signaled) { 0 - r.signal == expected } | (r: @process.Running) { false } | Error { false }); done
 };
 
-run = (options: @process.Options, expected: Int32) {
-	@process.spawn(options) >> (child: own Child) {
+inherited = (path: String, args: Buffer<String>, cwd: String, inheritEnvironment: Bool,
+	environment: Buffer<String>): own @process.SpawnResult {
+	route = @process.inherit();
+	next @process.spawn([managedGroup=false,path=path,args=args,cwd=cwd,inheritEnvironment=inheritEnvironment,environment=environment,
+		stdin=route,stdout=route,stderr=route])
+};
+
+run = (result: own @process.SpawnResult, expected: Int32) {
+	result >> (child: own Child) {
 		finished(child,expected);
 		finished(child,expected)
 	} | Error { 'launch' >> out }
 };
 
-failure = (options: @process.Options, invalid: Bool) {
-	@process.spawn(options) >> Child { 'unexpected' >> out } | IoError { check(!invalid); done }
+failure = (result: own @process.SpawnResult, invalid: Bool) {
+	result >> Child { 'unexpected' >> out } | IoError { check(!invalid); done }
 		| InvalidRange { check(invalid); done }
 		| Unsupported { 'unsupported' >> out } | OutOfMemory { 'oom' >> out }
 };
 
-abandon = (options: @process.Options) {
-	@process.spawn(options) >> (child: own Child) {
+abandon = (result: own @process.SpawnResult) {
+	result >> (child: own Child) {
 		check(@process.status(child) >> (r: @process.Running) { r.running } | (r: @process.Exited) { false }
 			| (r: @process.Signaled) { false } | Error { false }); done
 	} | Error { 'failed' >> out }
@@ -38,16 +45,151 @@ largeInput = () {
 		set(env,i,'A=B')
 	};
 	set(env,100000,doubleKey(18,'K'));
-	failure([managedGroup=false,path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=env],true)
+	failure(inherited([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=env]),true)
 };
 
-allocationFailure = (options: @process.Options) {
+allocationFailure = (env: Buffer<String>) {
+	route = @process.inherit();
+	args = Buffer<String>(0);
 	@fs.tryLock('fail-next-allocation') >> (lock: own NativeHandle) {
-		@process.spawn(options) >> Child { 'unexpected' >> out } | IoError { 'io' >> out }
+		@process.spawn([managedGroup=false,path='./probe',args=args,cwd='',inheritEnvironment=false,environment=env,
+			stdin=route,stdout=route,stderr=route]) >> Child { 'unexpected' >> out } | IoError { 'io' >> out }
 			| InvalidRange { 'invalid' >> out } | Unsupported { 'unsupported' >> out }
 			| OutOfMemory { check(true); done };
 		check(close(lock) >> Int32 { true } | Error { false }); done
 	} | Error { 'lock' >> out }
+};
+
+taken = (child: Child) {
+	check(@process.takeStdin(child) >> Closed { true } | NativeHandle { false } | Unsupported { false } | OutOfMemory { false });
+	check(@process.takeStdout(child) >> Closed { true } | NativeHandle { false } | Unsupported { false } | OutOfMemory { false });
+	check(@process.takeStderr(child) >> Closed { true } | NativeHandle { false } | Unsupported { false } | OutOfMemory { false }); done
+};
+
+submit = (q: var @event.Loop, h: own NativeHandle, mask: Int32, stream: Int32): Bool {
+	@event.submit(q,h,mask,0.0,stream) >> Int64 { $ > Int64(0) } | Error { false }
+};
+
+send = (h: NativeHandle, buf: var Buffer<Uint8>, offset: Int32): Int32 {
+	loop >> (j: Int32) {
+		j >= length(buf) ? break;
+		n = offset + j;
+		set(buf,j,Uint8((n + n / 4096 + 7) & 255))
+	};
+	next writeFrom(h,buf,0,offset + length(buf) > 2097152 ? 2097152 - offset : length(buf)) >> Int32 { $ } | WouldBlock { 0 } | Interrupted { 0 }
+		| IoError { -2 } | InvalidRange { -2 } | Closed { -2 } | Unsupported { -2 }
+};
+
+receive = (h: NativeHandle, buf: var Buffer<Uint8>, offset: Int32, which: Int32): Int32 {
+	readInto(h,buf,0,length(buf)) >> (size: Int32) {
+		loop >> (j: Int32) {
+			j >= size ? break;
+			n = offset + j;
+			first = (n + n / 4096) & 255;
+			check(Int32(get(buf,j)) == (which == 1 ? first : 255 - first))
+		};
+		next size
+	} | EndOfFile { -1 } | WouldBlock { 0 } | Interrupted { 0 }
+		| IoError { -2 } | InvalidRange { -2 } | Closed { -2 } | Unsupported { -2 }
+};
+
+exchange = (q: var @event.Loop, totals: var Buffer<Int32>, buf: var Buffer<Uint8>) {
+	slot = @event.slot(q);
+	i = get(q.reservations,slot);
+	offset = get(totals,i);
+	n = get(q.entries,slot).handle >> NativeHandle {
+		i == 0 ? send($,buf,offset) : receive($,buf,offset,i)
+	} | Listener { -2 } | Pending { -2 };
+	check(n >= -1);
+	set(totals,i,n > 0 ? offset + n : offset);
+	n < 0 || (i == 0 && offset + n == 2097152) ? @event.release(q)
+		: check(@event.rearm(q,i == 0 ? PollWrite : PollRead,0.0) >> Int64 { true } | Error { false })
+};
+
+duplex = (child: Child, q: var @event.Loop) {
+	check(@process.takeStdin(child) >> (h: own NativeHandle) { submit(q,h,PollWrite,0) } | Error { false });
+	check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,PollRead,1) } | Error { false });
+	check(@process.takeStderr(child) >> (h: own NativeHandle) { submit(q,h,PollRead,2) } | Error { false });
+	taken(child);
+	totals = Buffer<Int32>(3);
+	buf = Buffer<Uint8>(16384);
+	loop >> (j: Int32) {
+		@event.count(q) == 0 ? break;
+		ready = @event.step(q,2000) >> Int64 { $ > Int64(0) } | Error { false };
+		check(ready);
+		!ready ? break;
+		exchange(q,totals,buf)
+	};
+	check(get(totals,0) == 2097152 && get(totals,1) == 2097152 && get(totals,2) == 2097152);
+	finished(child,0)
+};
+
+probeArgs = (arg: own String): own Buffer<String> {
+	args = Buffer<String>(1);
+	set(args,0,arg);
+	next args
+};
+
+saveOutput = (q: var @event.Loop) {
+	@process.spawn([managedGroup=false,path='./probe',args=probeArgs('mixed'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+		stdin=@process.discard(),stdout=@process.pipe(),stderr=@process.discard()])
+		>> (child: own Child) {
+			finished(child,0);
+			@fs.tryLock('fail-next-allocation') >> (lock: own NativeHandle) {
+				check(@process.takeStdout(child) >> OutOfMemory { true } | NativeHandle { false }
+					| Closed { false } | Unsupported { false });
+				check(close(lock) >> Int32 { true } | Error { false }); done
+			} | Error { 'lock' >> out };
+			check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,PollRead,0) } | Error { false });
+			taken(child)
+		} | Error { 'mixed' >> out }
+};
+
+afterDrop = (q: var @event.Loop) {
+	saveOutput(q);
+	check(@event.step(q,2000) >> Int64 { $ > Int64(0) } | Error { false });
+	get(q.entries,@event.slot(q)).handle >> (h: NativeHandle) {
+		b = Buffer<Uint8>(1);
+		check(readInto(h,b,0,1) >> Int32 { $ == 1 } | Error { false });
+		check(Int32(get(b,0)) == 120);
+		check(readInto(h,b,0,1) >> EndOfFile { true } | Int32 { false } | Closed { false } | IoError { false }
+			| WouldBlock { false } | Interrupted { false } | Unsupported { false } | InvalidRange { false }); done
+	} | Listener { 'listener' >> out } | Pending { 'pending' >> out };
+	@event.release(q)
+};
+
+lifecycle = () {
+	@event.create(1,1) >> (q: own @event.Loop) { afterDrop(q) } | Error { 'after' >> out };
+	@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+		stdin=@process.pipe(),stdout=@process.discard(),stderr=@process.inherit()])
+		>> (child: own Child) {
+			finished(child,0);
+			@process.takeStdin(child) >> (h: own NativeHandle) {
+				check(writeFrom(h,Buffer<Uint8>(1),0,1) >> IoError { true } | Int32 { false }
+					| InvalidRange { false } | Unsupported { false } | Interrupted { false } | Closed { false } | WouldBlock { false }); done
+			} | Error { 'early' >> out };
+			taken(child)
+		} | Error { 'true' >> out }
+};
+
+redirect = () {
+	@fs.tryLock('redirect') >> (h: own NativeHandle) {
+		run(@process.spawn([managedGroup=false,path='./probe',args=probeArgs('mixed'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+			stdin=@process.discard(),stdout=h,stderr=h]),0);
+		b = Buffer<Uint8>(1);
+		set(b,0,Uint8(122));
+		check(writeFrom(h,b,0,1) >> Int32 { $ == 1 } | Error { false });
+		check(close(h) >> Int32 { true } | Error { false }); done
+	} | Error { 'lock' >> out };
+	@fs.tryLock('input') >> (h: own NativeHandle) {
+		run(@process.spawn([managedGroup=false,path='./probe',args=probeArgs('input'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+			stdin=h,stdout=@process.discard(),stderr=@process.discard()]),0)
+	} | Error { 'input' >> out };
+	@fs.tryLock('invalid') >> (h: own NativeHandle) {
+		check(close(h) >> Int32 { true } | Error { false });
+		failure(@process.spawn([managedGroup=false,path='./probe',args=probeArgs('sentinel'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+			stdin=@process.pipe(),stdout=@process.pipe(),stderr=h]),false)
+	} | Error { 'invalid' >> out }
 };
 
 observe = (q: var @event.Loop, child: Child, cancel: Bool) {
@@ -77,7 +219,8 @@ subscribe = (q: var @event.Loop) {
 
 tree = (q: var @event.Loop, args: Buffer<String>, explicit: Bool) {
 	subscribe(q);
-	@process.spawn([managedGroup=true,path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+	@process.spawn([managedGroup=true,path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+		stdin=@process.inherit(),stdout=@process.inherit(),stderr=@process.inherit()])
 		>> (child: own Child) {
 			notification(q);
 			check(@process.signal(child,15) >> Int32 { $ == 0 } | Error { false });
@@ -119,7 +262,8 @@ shutdown = (q: var @event.Loop, mode: String, cancel: Bool, expected: Int32) {
 	args = Buffer<String>(1);
 	set(args,0,'${mode}');
 	subscribe(q);
-	@process.spawn([managedGroup=mode == 'member',path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+	@process.spawn([managedGroup=mode == 'member',path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+		stdin=@process.pipe(),stdout=@process.discard(),stderr=@process.inherit()])
 		>> (child: own Child) {
 			notification(q);
 			mode == 'member' ? finished(child,31);
@@ -146,7 +290,8 @@ shutdown = (q: var @event.Loop, mode: String, cancel: Bool, expected: Int32) {
 supervise = (q: var @event.Loop) {
 	sleep = Buffer<String>(1);
 	set(sleep,0,'pause');
-	@process.spawn([managedGroup=false,path='./probe',args=sleep,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+	@process.spawn([managedGroup=false,path='./probe',args=sleep,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+		stdin=@process.inherit(),stdout=@process.inherit(),stderr=@process.inherit()])
 		>> (child: own Child) {
 			observe(q,child,true);
 			check(@process.signalGroup(child,9) >> Int32 { false } | InvalidRange { true } | Closed { false } | IoError { false } | Unsupported { false });
@@ -170,7 +315,7 @@ main {
 	check(available('TEST_PIDFD') ? (@event.create(1,0) >> (q: own @event.Loop) { supervise(q); next true } | Error { false }) : true);
 	fault = Buffer<String>(1);
 	set(fault,0,'KEY=value');
-	allocationFailure([managedGroup=false,path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=fault]);
+	allocationFailure(fault);
 	largeInput();
 	literalArgs = Buffer<String>(3);
 	set(literalArgs,0,'one two');
@@ -178,31 +323,43 @@ main {
 	set(literalArgs,2,'');
 	replacement = Buffer<String>(1);
 	set(replacement,0,'VALUE=a=b');
-	run([managedGroup=false,path='../probe',args=literalArgs,cwd='sub',inheritEnvironment=false,environment=replacement],127);
-	run([managedGroup=false,path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=Buffer<String>(0)],42);
+	run(inherited([path='../probe',args=literalArgs,cwd='sub',inheritEnvironment=false,environment=replacement]),127);
+	run(inherited([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=Buffer<String>(0)]),42);
 	@process.signals() >> (subscription: own NativeHandle) {
-		run([managedGroup=false,path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)],-15);
+		run(inherited([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)]),-15);
 		check(close(subscription) >> Int32 { true } | Error { false }); done
 	} | Error { 'subscription' >> out };
 	bad = Buffer<String>(1);
 	set(bad,0,'no-separator');
-	failure([managedGroup=false,path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=bad],true);
+	failure(inherited([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=bad]),true);
 	emptyKey = Buffer<String>(1);
 	set(emptyKey,0,'=value');
-	failure([managedGroup=false,path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=emptyKey],true);
+	failure(inherited([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=false,environment=emptyKey]),true);
 	conflict = Buffer<String>(1);
 	set(conflict,0,'KEY=value');
-	failure([managedGroup=false,path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=conflict],true);
+	failure(inherited([path='./probe',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=conflict]),true);
 	nul = Buffer<String>(1);
 	set(nul,0,'a\00b');
-	failure([managedGroup=false,path='./probe',args=nul,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)],true);
+	failure(inherited([path='./probe',args=nul,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)]),true);
 	loop >> (i: Int32) {
 		i == 20 ? break;
-		failure([managedGroup=false,path='missing',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)],false);
-		failure([managedGroup=false,path='./probe',args=Buffer<String>(0),cwd='missing',inheritEnvironment=true,environment=Buffer<String>(0)],false);
+		failure(@process.spawn([managedGroup=false,path='missing',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+			stdin=@process.pipe(),stdout=@process.pipe(),stderr=@process.pipe()]),false);
+		abandon(@process.spawn([managedGroup=false,path='./probe',args=probeArgs('pause'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+			stdin=@process.pipe(),stdout=@process.pipe(),stderr=@process.pipe()]));
+		failure(inherited([path='missing',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)]),false);
+		failure(inherited([path='./probe',args=Buffer<String>(0),cwd='missing',inheritEnvironment=true,environment=Buffer<String>(0)]),false);
 		sleep = Buffer<String>(1);
 		set(sleep,0,'pause');
-		abandon([managedGroup=false,path='./probe',args=sleep,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+		abandon(inherited([path='./probe',args=sleep,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)]))
 	};
+	redirect();
+	lifecycle();
+	traffic = probeArgs('duplex');
+	@process.spawn([managedGroup=false,path='./probe',args=traffic,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
+		stdin=@process.pipe(),stdout=@process.pipe(),stderr=@process.pipe()])
+		>> (child: own Child) {
+			@event.create(3,3) >> (q: own @event.Loop) { duplex(child,q) } | Error { 'loop' >> out }
+		} | Error { 'duplex' >> out };
 	'ok' >> out
 }
