@@ -265,7 +265,9 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 		const arm = callee.symbol.type === BaseTypes.String
 			? constructors.findCallArm(callee.symbol.type, node.children[1], semantic, resolve)
 			: undefined;
-		return arm?.symbol.returnType ?? semantic.bufferCtorType(node) ?? semantic.scalarCtorType(node, resolve, hasNumericArm(resolve)) ?? typeOf(callee.symbol, context.environment);
+		const buffer = semantic.bufferCtorType(node);
+		if (buffer) return concreteType(buffer, context.environment.typeArguments);
+		return arm?.symbol.returnType ?? semantic.scalarCtorType(node, resolve, hasNumericArm(resolve)) ?? typeOf(callee.symbol, context.environment);
 	}
 
 	function inferCallType(node: NodeMap['call'], context: ExpressionContext): Type {
@@ -999,6 +1001,15 @@ export function prepareCheckedProgram(
 			}
 		}
 
+		function visitArm(arm: Node, fallback?: Type): void {
+			if (arm.kind !== 'fn') return;
+			const armType = preparation.stageInputType(arm, environment);
+			const parameter = arm.parameters?.[0];
+			if (parameter && armType && armType !== parameter.symbol.type)
+				types.set(parameter.symbol, armType);
+			visitBlock(arm, armType ?? fallback);
+		}
+
 		function pipelineType(node: NodeMap['>>']): Type {
 			const [source, ...pipeline] = node.children;
 			if (!source) return BaseTypes.Unknown;
@@ -1012,10 +1023,9 @@ export function prepareCheckedProgram(
 					inputs = namedStage(stage, index === 0 ? source : undefined, inputs);
 				} else if (stage.kind === 'fn' || stage.kind === '|') {
 					const input = inputs.reduce(mergeValueTypes, BaseTypes.Void);
-					for (const arm of stage.kind === 'fn' ? [stage] : astDispatchArms<CompilerAstContext>(stage) ?? []) {
-						if (arm.kind === 'fn')
-							visitBlock(arm, preparation.stageInputType(arm, environment) ?? (inputs.length === 1 ? inputs[0] : input));
-					}
+					const fallback = inputs.length === 1 ? inputs[0] : input;
+					for (const arm of stage.kind === 'fn' ? [stage] : astDispatchArms<CompilerAstContext>(stage) ?? [])
+						visitArm(arm, fallback);
 					inputs = stage.kind === 'fn' ? emissionTypes(preparation.functionResult(stage.symbol, environment.typeArguments))
 						: [preparation.stageReturn(stage, input, context)];
 				}

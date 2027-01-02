@@ -2853,6 +2853,17 @@ require('node:module').syncBuiltinESMExports();
 					set(rows,0,[key=2,items=Buffer<NativeHandle>(capacity(row.items))]);
 					capacity(get(rows,0).items) >> out
 				}`],
+		['dispatch specialized array elements after transfer and overwrite', 'b2empty', `type Empty = [vacant: Bool];
+				probe = <T>(x: own T, y: own T) {
+					a = Array<T | Empty>(2);
+					set(a,0,x);
+					set(a,1,y);
+					b = transfer(a,Array<T | Empty>(4));
+					set(b,0,[vacant=true]);
+					get(b,1) >> T { $ >> out } | Empty { 'bad' >> out };
+					get(b,0) >> T { 'bad' >> out } | Empty { 'empty' >> out }
+				};
+				main { probe('a\${1}','b\${2}') }`],
 		['borrow and store named records in reordered structural layouts', '442', `type Row = [handles:Buffer<NativeHandle>,key:Int32];
 				main {
 					b = Buffer<[key:Int32,handles:Buffer<NativeHandle>]>(1);

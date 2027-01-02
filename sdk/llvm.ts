@@ -2200,8 +2200,9 @@ ${members.join('\n')}
 		}
 
 		function armType(arm: Node): CheckedAstType | undefined {
-			if (arm.kind === 'fn' && arm.parameters?.length === 1)
-				return arm.parameters[0]?.symbol.type;
+			if (arm.kind !== 'fn' || arm.parameters?.length !== 1) return;
+			const symbol = arm.parameters[0]?.symbol;
+			if (symbol) return facts?.types.get(symbol) ?? symbol.type;
 		}
 
 		function literalTest(input: Value, literal: number | boolean): string {
