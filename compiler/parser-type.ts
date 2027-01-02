@@ -4,7 +4,7 @@ import { syntheticNext, type Node, type NodeMap } from './node.js';
 import type { ScannerToken } from './scanner.js';
 import {
 	AnyData,
-	BufferSymbol,
+	BufferSymbol, SlotsSymbol,
 	VectorSymbol,
 	Flags,
 	bufferTypeOf,
@@ -468,7 +468,7 @@ export function parseType(
 		// `Buffer<T>` builds a runtime-length collection type whose `elem` is the
 		// argument (a type param placeholder for a generic `Buffer<T>` param —
 		// substituted at monomorphization).
-		if (sym === BufferSymbol) {
+		if (sym === BufferSymbol || sym === SlotsSymbol) {
 			const a = argNodes[0];
 			const elem = typeArgument(a) ?? AnyData;
 			return {
@@ -477,7 +477,7 @@ export function parseType(
 					kind: 'type',
 					name: sym.name,
 					flags: 0,
-					type: bufferTypeOf(elem),
+					type: bufferTypeOf(elem, sym === SlotsSymbol ? 'sparse' : undefined),
 				},
 			};
 		}

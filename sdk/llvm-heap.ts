@@ -1,8 +1,12 @@
-export const references = `%gb.heap = type { i64, ptr, i32, i32 }
+export function references(inline: boolean) {
+	const skip = inline ? `  %bit = ptrtoint ptr %object to i1
+  %zero = icmp eq ptr %object, null
+  %null = or i1 %zero, %bit` : '  %null = icmp eq ptr %object, null';
+	return `%gb.heap = type { i64, ptr, i32, i32 }
 declare void @free(ptr)
 define internal void @gb.retain(ptr %object) {
 entry:
-  %null = icmp eq ptr %object, null
+${skip}
   br i1 %null, label %end, label %read
 read:
   %count = load i64, ptr %object
@@ -17,7 +21,7 @@ end:
 }
 define internal void @gb.release(ptr %object) {
 entry:
-  %null = icmp eq ptr %object, null
+${skip}
   br i1 %null, label %end, label %read
 read:
   %count = load i64, ptr %object
@@ -42,6 +46,7 @@ free:
 end:
   ret void
 }`;
+}
 
 export const allocator = `declare ptr @calloc(i64, i64)
 define internal ptr @gb.try.allocate(i64 %size, i32 %length, i32 %capacity, ptr %destructor) {
@@ -82,7 +87,19 @@ entry:
   ret ptr %result
 }`;
 
-export function dropBuffer(name: string, drop: string): string {
+export function dropBuffer(name: string, drop: string, sparse?: string): string {
+	const test = sparse ? `  %map = getelementptr ${sparse}, ptr %data, i32 %length
+  %byte = lshr i32 %index, 3
+  %address = getelementptr i8, ptr %map, i32 %byte
+  %bits = load i8, ptr %address
+  %offset = and i32 %index, 7
+  %shift = trunc i32 %offset to i8
+  %mask = shl i8 1, %shift
+  %bit = and i8 %bits, %mask
+  %live = icmp ne i8 %bit, 0
+  br i1 %live, label %release, label %advance
+release:
+` : '';
 	return `define internal void ${name}(ptr %object) {
 entry:
   %data = getelementptr %gb.heap, ptr %object, i32 1
@@ -90,11 +107,11 @@ entry:
   %length = load i32, ptr %header
   br label %test
 test:
-  %index = phi i32 [ 0, %entry ], [ %next, %drop ]
+  %index = phi i32 [ 0, %entry ], [ %next, %${sparse ? 'advance' : 'drop'} ]
   %end = icmp eq i32 %index, %length
   br i1 %end, label %finish, label %drop
 drop:
-${drop}
+${test}${drop}${sparse ? '\n  br label %advance\nadvance:' : ''}
   %next = add i32 %index, 1
   br label %test
 finish:

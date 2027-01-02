@@ -1,5 +1,5 @@
 import { decodeEscapes } from './literals.js';
-import { inlinePipeOrder, isResourceHost, resourceResults, sleb128, sleb128big, text, uleb128 } from '@cxl/gbc.sdk';
+import { slotCapacityLimit, inlinePipeOrder, isResourceHost, resourceResults, sleb128, sleb128big, text, uleb128 } from '@cxl/gbc.sdk';
 import { checkHostVectorSignature } from './checker.js';
 
 import {
@@ -170,7 +170,9 @@ const OP_I32_LOAD = 0x28;
 const OP_I64_LOAD = 0x29;
 const OP_F32_LOAD = 0x2a;
 const OP_F64_LOAD = 0x2b;
+const OP_I32_LOAD8_S = 0x2c;
 const OP_I32_LOAD8_U = 0x2d;
+const OP_I32_LOAD16_S = 0x2e;
 const OP_I32_LOAD16_U = 0x2f;
 const OP_I32_STORE = 0x36;
 const OP_I64_STORE = 0x37;
@@ -1698,6 +1700,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		loadBase: () => void,
 		elemType: Type | undefined,
 		fn: FuncBuilder,
+		sparse: boolean,
 	) {
 		if (!typeOwnsHeap(elemType) || elemType?.kind !== 'type') return;
 		const stride = fieldBytes(elemType);
@@ -1736,7 +1739,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_I32_MUL);
 			fn.body.push(OP_I32_ADD);
 		};
+		if (sparse) {
+			slotBit(base, i, stride, fn).read();
+			fn.body.push(OP_IF, 0x40);
+		}
 		freeMemberAt(addr, undefined, elemType, 0, fn);
+		if (sparse) fn.body.push(OP_END);
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(i, fn.body);
 		fn.body.push(OP_I32_CONST, 1, OP_I32_ADD);
@@ -1796,7 +1804,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		};
 		loadEptr();
 		fn.body.push(OP_IF, 0x40);
-		emitCollectionElemFrees(loadEptr, mt.elem, fn);
+		emitCollectionElemFrees(loadEptr, mt.elem, fn, mt.storage === 'sparse');
 		loadEptr();
 		emitFixedCall(fn, freeBuilderIdx);
 		fn.body.push(OP_END);
@@ -1811,7 +1819,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	) {
 		if (t?.kind !== 'type') return;
 		if (t.family === 'buffer') {
-			emitCollectionElemFrees(loadPtr, t.elem, fn);
+			emitCollectionElemFrees(loadPtr, t.elem, fn, t.storage === 'sparse');
 			return;
 		}
 		if (t.family !== 'data') return;
@@ -3279,7 +3287,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const first = bound[0];
 			const normalized: Node | undefined = bound.length > 1 && first
 				? { ...first, kind: ',', children: bound } : first;
-			if (target.name === 'get' || target.name === 'unset')
+			if (target.name === 'get' || target.name === 'unset' || target.name === 'occupied' || target.name === 'extract')
 				return compileBufferSlot(target.name, normalized, fn, drops);
 			return compileIntrinsic(target.name ?? '', normalized, fn);
 		}, slot => slot === 0 ? drops : undefined);
@@ -4023,7 +4031,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (!args)
 			throw new Error('Buffer<T>(capacity) requires a capacity');
 		const stride = fieldBytes(elem);
-		const fixed = !target.components?.length;
+		const sparse = target.family === 'buffer' && target.storage === 'sparse';
+		const fixed = sparse || !target.components?.length;
+		function bitmapSize() {
+			emitLoadLocal(cap, fn);
+			fn.body.push(OP_I32_CONST, 7, OP_I32_ADD, OP_I32_CONST, 3, OP_I32_SHR_U);
+		}
 		const cap = allocLocal(fn, I32);
 		const buf = allocLocal(fn, I32);
 		compileExpr(args, fn);
@@ -4035,7 +4048,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(cap, fn.body);
 		fn.body.push(OP_I32_CONST);
-		const maximum = Math.floor((0x7fffffff - 8) / stride);
+		const maximum = sparse ? slotCapacityLimit(elem) : Math.floor((0x7fffffff - 8) / stride);
 		sleb128(maximum, fn.body);
 		fn.body.push(OP_I32_GT_S, OP_I32_OR);
 		emitTrapIf(fn);
@@ -4047,10 +4060,22 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		sleb128(stride, fn.body);
 		fn.body.push(OP_I32_MUL);
 		fn.body.push(OP_I32_ADD);
+		if (sparse) {
+			bitmapSize();
+			fn.body.push(OP_I32_ADD);
+		}
 		emitFixedCall(fn, allocBuilderIdx);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(buf, fn.body);
-		if (fixed) {
+		if (sparse) {
+			emitLoadLocal(buf, fn);
+			fn.body.push(OP_I32_EQZ);
+			emitTrapIf(fn);
+			emitSlotAddr(buf, cap, stride, fn);
+			fn.body.push(OP_I32_CONST, 0);
+			bitmapSize();
+			fn.body.push(0xfc, 0x0b, 0);
+		} else if (fixed) {
 			const ptr = allocLocal(fn, I32);
 			const remaining = allocLocal(fn, I32);
 			fn.body.push(OP_LOCAL_GET);
@@ -4441,7 +4466,28 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
-	function compileBufferSlot(op: 'get' | 'unset', args: Node | undefined, fn: FuncBuilder, drops?: ComparisonDrops): Type {
+	function slotBit(base: number, idx: number, stride: number, fn: FuncBuilder) {
+		const address = allocLocal(fn, I32);
+		emitHeaderRead(base, 4, fn);
+		emitStoreLocal(address, fn);
+		emitSlotAddr(base, address, stride, fn);
+		emitLoadLocal(idx, fn);
+		fn.body.push(OP_I32_CONST, 3, OP_I32_SHR_U, OP_I32_ADD);
+		emitStoreLocal(address, fn);
+		function masked(write?: boolean) {
+			if (write !== undefined) emitLoadLocal(address, fn);
+			emitLoadLocal(address, fn);
+			fn.body.push(OP_I32_LOAD8_U, 0, 0, OP_I32_CONST, 1);
+			emitLoadLocal(idx, fn);
+			fn.body.push(OP_I32_CONST, 7, OP_I32_AND, OP_I32_SHL);
+			if (write === false) fn.body.push(OP_I32_CONST, 0x7f, OP_I32_XOR);
+			fn.body.push(write ? OP_I32_OR : OP_I32_AND);
+			if (write !== undefined) fn.body.push(OP_I32_STORE8, 0, 0);
+		}
+		return { read: () => masked(), write: (live: boolean) => masked(live) };
+	}
+
+	function compileBufferSlot(op: 'get' | 'unset' | 'occupied' | 'extract', args: Node | undefined, fn: FuncBuilder, drops?: ComparisonDrops): Type {
 		const [bNode, iNode] = bufArgList(args);
 		if (!bNode || !iNode)
 			throw new Error(`${op}(buffer, i) requires two arguments`);
@@ -4466,8 +4512,46 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitHeaderRead(base, 0, fn);
 		fn.body.push(OP_I32_GE_U);
 		emitTrapIf(fn);
+		const sparse = type.kind === 'type' && type.family === 'buffer' && type.storage === 'sparse';
+		if (sparse) {
+			const bit = slotBit(base, idx, stride, fn);
+			bit.read();
+			if (op === 'occupied') {
+				fn.body.push(OP_I32_EQZ, OP_I32_EQZ);
+				return BaseTypes.Bool;
+			}
+			if (op === 'unset') {
+				fn.body.push(OP_IF, 0x40);
+				freeMemberAt(() => emitSlotAddr(base, idx, stride, fn), undefined, elem, 0, fn);
+				bit.write(false);
+				fn.body.push(OP_END);
+				return BaseTypes.Void;
+			}
+			fn.body.push(OP_I32_EQZ);
+			emitTrapIf(fn);
+			if (op === 'extract') {
+				bit.write(false);
+				if (isInlineData(elem)) {
+					const result = allocLocal(fn, I32);
+					fn.body.push(OP_I32_CONST);
+					sleb128(stride, fn.body);
+					emitFixedCall(fn, allocBuilderIdx);
+					emitStoreLocal(result, fn);
+					emitLoadLocal(result, fn);
+					fn.body.push(OP_I32_EQZ);
+					emitTrapIf(fn);
+					emitLoadLocal(result, fn);
+					emitSlotAddr(base, idx, stride, fn);
+					fn.body.push(OP_I32_CONST);
+					sleb128(stride, fn.body);
+					fn.body.push(0xfc, 0x0a, 0, 0);
+					emitLoadLocal(result, fn);
+					return elem;
+				}
+			}
+		}
 		emitSlotAddr(base, idx, stride, fn);
-		const offset = resourceOffset(elem);
+		const offset = sparse ? undefined : resourceOffset(elem);
 		if (offset !== undefined) {
 			fn.body.push(OP_LOCAL_TEE);
 			uleb128(base, fn.body);
@@ -4527,12 +4611,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		emitSlotAddr(base, idx, stride, fn);
 		fn.body.push(OP_LOCAL_SET);
 		uleb128(addrL, fn.body);
+		const bit = bt.kind === 'type' && bt.family === 'buffer' && bt.storage === 'sparse'
+			? slotBit(base, idx, stride, fn) : undefined;
 		storeMember(xNode, elem, 0, addrL, fn, undefined, () => {
 			if (!typeOwnsHeap(elem)) return;
-			fn.body.push(OP_LOCAL_GET);
-			uleb128(idx, fn.body);
-			emitHeaderRead(base, 0, fn);
-			fn.body.push(OP_I32_LT_U);
+			if (bit) bit.read();
+			else {
+				emitLoadLocal(idx, fn);
+				emitHeaderRead(base, 0, fn);
+				fn.body.push(OP_I32_LT_U);
+			}
 			fn.body.push(OP_IF, 0x40);
 			freeMemberAt(() => emitLoadLocal(addrL, fn), undefined, elem, 0, fn);
 			fn.body.push(OP_END);
@@ -4541,6 +4629,10 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		// so release an owned-ident value arg from this frame — the buffer's
 		// drop-glue frees it. A fresh temp or scalar arg is a no-op here.
 		releaseOwned(fn, xNode);
+		if (bit) {
+			bit.write(true);
+			return BaseTypes.Void;
+		}
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(idx, fn.body);
 		emitHeaderRead(base, 0, fn);
@@ -5417,6 +5509,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			uleb128(off, fn.body);
 			return;
 		}
+		const signed = ft.kind === 'type' && ft.family === 'int';
 		const op = isFloatType(ft)
 			? b === 8
 				? OP_F64_LOAD
@@ -5424,9 +5517,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			: b === 8
 				? OP_I64_LOAD
 				: b === 1
-					? OP_I32_LOAD8_U
+					? signed ? OP_I32_LOAD8_S : OP_I32_LOAD8_U
 					: b === 2
-						? OP_I32_LOAD16_U
+						? signed ? OP_I32_LOAD16_S : OP_I32_LOAD16_U
 						: OP_I32_LOAD;
 		const align = b === 8 ? 3 : b === 4 ? 2 : b === 2 ? 1 : 0;
 		fn.body.push(op);

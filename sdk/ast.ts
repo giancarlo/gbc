@@ -106,9 +106,32 @@ export interface CheckedAstType {
 	readonly members?: readonly CheckedAstType[] | Readonly<Record<string, { readonly type?: CheckedAstType }>>;
 	readonly size?: number;
 	readonly elem?: CheckedAstType;
+	readonly storage?: 'sparse' | 'either';
 	readonly components?: readonly unknown[];
 	readonly rest?: CheckedAstType;
 	readonly elements?: readonly CheckedAstType[];
+}
+
+export function slotCapacityLimit(element: CheckedAstType): number {
+	function layout(type: CheckedAstType): [number, number] {
+		if (isNativeHandle(type)) return [8, 8];
+		if (type.family === 'data') {
+			let size = 0, align = 2;
+			for (const field of Object.values(recordFields(type))) {
+				if (!field.type) continue;
+				const [width, boundary] = layout(field.type);
+				align = Math.max(align, boundary);
+				size = Math.ceil(size / boundary) * boundary + width;
+			}
+			return [Math.ceil(size / align) * align, align];
+		}
+		if (type.family === 'union')
+			return type.members && !isRecordFields(type.members) && type.members.some(member => member.family === 'vector') ? [32, 16] : [16, 8];
+		const size = type.family === 'string' || type.family === 'buffer' ? 8 :
+			type.family === 'bool' || type.family === 'void' || type.family === 'char' ? 4 : Math.max(1, type.size ?? 4);
+		return [size, size];
+	}
+	return Math.floor((2147483647 - 24) * 8 / (8 * Math.max(1, layout(element)[0]) + 1));
 }
 
 type RecordFields = Readonly<Record<string, { readonly type?: CheckedAstType }>>;

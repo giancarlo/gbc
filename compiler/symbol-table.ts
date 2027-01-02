@@ -55,6 +55,7 @@ type TypeShape =
 			name: string;
 			size: number;
 			family: 'buffer';
+			storage?: 'sparse' | 'either';
 			elem: Type;
 	  }
 	| {
@@ -456,6 +457,12 @@ export const BufferSymbol: TypeSymbol = {
 	typeParams: [BufferElementType],
 };
 
+export const SlotsSymbol: TypeSymbol = {
+	...BufferSymbol,
+	name: 'Slots',
+	type: bufferTypeOf(BufferElementType, 'sparse'),
+};
+
 export const VectorSymbol: TypeSymbol = {
 	name: 'Vector',
 	kind: 'type',
@@ -464,11 +471,12 @@ export const VectorSymbol: TypeSymbol = {
 	typeParams: [VectorElementType],
 };
 
-export function bufferTypeOf(elem: Type): ResolvedType {
+export function bufferTypeOf(elem: Type, storage?: 'sparse' | 'either'): ResolvedType {
 	return {
 		kind: 'type',
 		flags: 0,
-		name: 'Buffer',
+		name: storage === 'sparse' ? 'Slots' : 'Buffer',
+		storage,
 		family: 'buffer',
 		size: 4,
 		elem,
@@ -540,6 +548,17 @@ export function ProgramSymbolTable() {
 		family: 'unknown',
 		size: 4,
 	});
+	function sparseAccess(name: 'occupied' | 'extract'): SymbolMap['function'] {
+		const elem = typeParam();
+		const move = name === 'extract';
+		return {
+			kind: 'function', name, flags: Flags.Intrinsic,
+			typeParams: [elem],
+			parameters: [param('b', bufferTypeOf(elem, 'sparse'), move ? 'var' : 'borrow'), param('i', BaseTypes.Int32)],
+			returnType: move ? elem : BaseTypes.Bool,
+			returnOwnership: move ? 'own' : undefined,
+		};
+	}
 	const getType = typeParam();
 	const setType = typeParam();
 	const unsetType = typeParam();
@@ -634,7 +653,7 @@ export function ProgramSymbolTable() {
 					returnBorrowOrigins: [0],
 					typeParams: [getType],
 					parameters: [
-						param('b', bufferTypeOf(getType)),
+						param('b', bufferTypeOf(getType, 'either')),
 						param('i', BaseTypes.Int32),
 					],
 					returnType: getType,
@@ -654,7 +673,7 @@ export function ProgramSymbolTable() {
 			flags: Flags.Intrinsic,
 			typeParams: [setType],
 			parameters: [
-				param('b', bufferTypeOf(setType), 'var'),
+				param('b', bufferTypeOf(setType, 'either'), 'var'),
 				param('i', BaseTypes.Int32),
 				param('x', setType, 'own'),
 			],
@@ -666,7 +685,7 @@ export function ProgramSymbolTable() {
 			flags: Flags.Intrinsic,
 			typeParams: [unsetType],
 			parameters: [
-				param('b', bufferTypeOf(unsetType), 'var'),
+				param('b', bufferTypeOf(unsetType, 'either'), 'var'),
 				param('i', BaseTypes.Int32),
 			],
 			returnType: BaseTypes.Void,
@@ -676,9 +695,11 @@ export function ProgramSymbolTable() {
 			name: 'capacity',
 			flags: Flags.Intrinsic,
 			typeParams: [capacityType],
-			parameters: [param('b', bufferTypeOf(capacityType))],
+			parameters: [param('b', bufferTypeOf(capacityType, 'either'))],
 			returnType: BaseTypes.Int32,
 		},
+		occupied: sparseAccess('occupied'),
+		extract: sparseAccess('extract'),
 		transfer: {
 			kind: 'function',
 			name: 'transfer',
@@ -778,6 +799,7 @@ export function TypesSymbolTable() {
 	for (const [name, type] of Object.entries(BaseTypes))
 		symbols[name] = { kind: 'type', name, flags: 0, type };
 	symbols.Buffer = BufferSymbol;
+	symbols.Slots = SlotsSymbol;
 	symbols.Vector = VectorSymbol;
 	return SymbolTable<TypeSymbol>(symbols);
 }

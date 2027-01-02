@@ -1,4 +1,4 @@
-import { CompilerError, inlinePipeOrder, type Position, text } from '@cxl/gbc.sdk';
+import { CompilerError, slotCapacityLimit, inlinePipeOrder, type Position, text } from '@cxl/gbc.sdk';
 
 import { createCtorLookup } from './ownership.js';
 import { createSpecializationKey } from './specialization.js';
@@ -6,7 +6,7 @@ import { childNodes } from './node.js';
 import type { InfixNode, Node, NodeMap } from './node.js';
 import {
 	BaseTypes as BT,
-	BufferSymbol,
+	BufferSymbol, SlotsSymbol,
 	Flags,
 	classifyEmission,
 	emissionElements,
@@ -159,16 +159,91 @@ export function checker({
 			inferredBindings.add(node);
 	}
 
-	function markStatement(statement: Node, until: number) {
-		markInferredBinding(statement);
-		let input = statement.kind === 'def' ? statement.value : statement;
-		while (input.kind === '>>' || input.kind === 'next') {
-			if (input.kind === '>>') unconditional.set(input, until);
-			const source: Node | undefined = input.children?.[0];
-			if (!source) break;
-			input = source;
+	type TruthMemo = Map<Node, boolean | undefined>;
+
+	function knownTruth(node: Node, memo: TruthMemo = new Map(), assume?: (probe: SlotProbe) => boolean | undefined): boolean | undefined {
+		const value = initializer(node) ?? node;
+		if (memo.has(value)) return memo.get(value);
+		memo.set(value, undefined);
+		const result = evaluateTruth(value, memo, assume);
+		memo.set(value, result);
+		return result;
+	}
+
+	function evaluateTruth(value: Node, memo: TruthMemo, assume?: (probe: SlotProbe) => boolean | undefined): boolean | undefined {
+		const probe = occupancy.get(value.kind === '>>' ? value.children.at(-1) ?? value : value);
+		if (probe) return probeState(probe, assume);
+		if (value.kind === 'ident' && value.symbol.kind === 'literal' && typeof value.symbol.value === 'boolean')
+			return value.symbol.value;
+		if (value.kind === '!') {
+			const operand = knownTruth(value.children[0], memo, assume);
+			return operand === undefined ? undefined : !operand;
 		}
-		if (input.kind === 'call' || input.kind === '->') unconditional.set(input, until);
+		if (value.kind === '&&' || value.kind === '||') {
+			const left = knownTruth(value.children[0], memo, assume);
+			const stop = value.kind === '||';
+			if (left === stop) return stop;
+			const right = knownTruth(value.children[1], memo, assume);
+			return left !== undefined || right === stop ? right : undefined;
+		}
+		if (value.kind === '?') {
+			const test = knownTruth(value.children[0], memo, assume);
+			const branch = test === undefined ? undefined : value.children[test ? 1 : 2];
+			return branch && knownTruth(branch, memo, assume);
+		}
+		return knownComparison(value, memo, assume);
+	}
+
+	function knownComparison(value: Node, memo: TruthMemo, assume?: (probe: SlotProbe) => boolean | undefined): boolean | undefined {
+		if (value.kind !== '==' && value.kind !== '!=' && value.kind !== '<' && value.kind !== '<=' &&
+			value.kind !== '>' && value.kind !== '>=') return;
+		const [left, right] = value.children.map(child =>
+			constantInteger(child, new Set()) ?? knownTruth(child, memo, assume));
+		if (left === undefined || right === undefined) return;
+		switch (value.kind) {
+			case '==': return left === right;
+			case '!=': return left !== right;
+			case '<': return left < right;
+			case '<=': return left <= right;
+			case '>': return left > right;
+			case '>=': return left >= right;
+		}
+	}
+
+	type Guard = { taken?: boolean; condition: Node; expected: boolean; parent?: Guard };
+	const guards = new WeakMap<Node, Guard>();
+
+	function markEager(input: Node, until: number, guard?: Guard) {
+		if (input.kind === 'fn' || input.kind === 'parameter' || input.kind === 'type') return;
+		if (input.kind === 'call' || input.kind === '->' || input.kind === '>>') {
+			unconditional.set(input, until);
+			if (guard) guards.set(input, guard);
+		}
+		if (input.kind === '>>' || input.kind === '??') return markEager(input.children[0], until, guard);
+		if (input.kind === '?' || input.kind === '&&' || input.kind === '||') {
+			const [condition, yes, no] = input.children;
+			markEager(condition, until, guard);
+			markEager(yes, until, { condition, expected: input.kind !== '||', parent: guard });
+			if (no) markEager(no, until, { condition, expected: false, parent: guard });
+			return;
+		}
+		for (const child of childNodes(input)) if (child) markEager(child, until, guard);
+	}
+
+	function propagateEager(source: Node, target: Node, until: number) {
+		unconditional.set(target, until);
+		const guard = guards.get(source);
+		if (guard) guards.set(target, guard);
+	}
+
+	function guardOutcome(guard: Guard): boolean | undefined {
+		const outer = guard.parent ? guardOutcome(guard.parent) : true;
+		if (outer === false) return false;
+		const truth = knownTruth(guard.condition);
+		if (truth !== undefined) {
+			guard.taken = truth === guard.expected;
+			return guard.taken ? outer : false;
+		}
 	}
 
 	function checkEach(node: Node[]) {
@@ -457,17 +532,21 @@ export function checker({
 		return { minimum: Math.min(...values), limit: Math.max(...values) };
 	}
 
+	function constantInteger(index: Node, seen: Set<Node>) {
+		return semantic.knownInt(index, node => {
+			const bounds = measureBounds(node, seen);
+			if (bounds && bounds.limit === bounds.minimum && Number.isFinite(bounds.limit)) return bounds.limit;
+		});
+	}
+
 	function indexBounds(index: Node | undefined, seen = new Set<Node>()): Bounds | undefined {
 		if (!index || seen.has(index)) return;
 		seen.add(index);
 		const source = initializer(index) ?? index;
 		const measured = measureBounds(source, seen);
 		if (measured) return measured;
-		const constant = semantic.knownInt(index, node => {
-			const bounds = measureBounds(node, seen);
-			if (bounds && bounds.limit === bounds.minimum && Number.isFinite(bounds.limit)) return bounds.limit;
-		});
-		if (constant !== undefined) return { minimum: constant, limit: constant };
+		const constant = constantInteger(index, seen);
+		if (constant !== undefined) return { minimum: Number(constant), limit: Number(constant) };
 		if (source.kind === 'negate' || source.kind === '~') return unaryBounds(source, seen);
 		return arithmeticBounds(source, seen);
 	}
@@ -519,6 +598,127 @@ export function checker({
 			error('get index must be less than String byte length' + (size === undefined ? '' : ' ' + size), index);
 	}
 
+	function sparseType(type: Type | undefined): type is ResolvedType & { family: 'buffer'; storage: 'sparse' } {
+		return type?.kind === 'type' && type.family === 'buffer' && type.storage === 'sparse';
+	}
+
+	function sameIndex(written: Node | undefined, other: Bounds | undefined, index: Node, bounds: Bounds | undefined) {
+		return written && samePath(written, index) ||
+			bounds && bounds.minimum === other?.limit && bounds.limit === other.minimum;
+	}
+
+	function sparseWrites(buffer: Node, at: number) {
+		const writes = new Map<Growth, string>();
+		initializer(buffer, (owner, suffix) => {
+			const { root, path } = bufferPath(owner);
+			const field = path ? path + suffix : suffix.slice(1);
+			for (const write of slotGrowth.get(root) ?? []) {
+				if (write.path && write.path !== field && !field.startsWith(write.path + '.')) continue;
+				if (write.skipped || write.start >= at && !repeated.has(buffer)) continue;
+				writes.set(write, field);
+			}
+		});
+		return [...writes].sort(([a], [b]) => a.start - b.start);
+	}
+
+	type SlotProbe = { buffer: Node; index: Node; node: Node };
+	const occupancy = new WeakMap<Node, SlotProbe>();
+
+	const probeStates = new WeakMap<SlotProbe, boolean | undefined>();
+
+	function probeState(probe: SlotProbe, assume?: (probe: SlotProbe) => boolean | undefined) {
+		const assumed = assume?.(probe);
+		if (assumed !== undefined) return assumed;
+		if (probeStates.has(probe)) return probeStates.get(probe);
+		probeStates.set(probe, undefined);
+		const state = slotState(probe.buffer, probe.index, probe.node);
+		probeStates.set(probe, state);
+		return state;
+	}
+
+	function slotSize(buffer: Node) {
+		const ctor = initializer(buffer);
+		return ctor?.kind === 'call' && ctor.children[0].kind === 'typeident' ? ctor.children[1] : undefined;
+	}
+
+	function testedSlot(condition: Node, buffer: Node, index: Node, since: number) {
+		const evaluate = (live: boolean) => knownTruth(condition, new Map(), probe => {
+			if (probe.node.end < since || !samePath(probe.buffer, buffer)) return;
+			if (sameIndex(probe.index, indexBounds(probe.index), index, indexBounds(index))) return live;
+		});
+		const vacant = evaluate(false), occupied = evaluate(true);
+		if (vacant !== undefined && vacant !== occupied) return occupied;
+	}
+
+	function slotState(buffer: Node, index: Node, node: Node): boolean | undefined {
+		const bounds = indexBounds(index);
+		let live: boolean | undefined = slotSize(buffer) ? false : undefined;
+		let last = 0;
+		const branches: { guard: Guard; alternate: boolean | undefined }[] = [];
+		function enter(guard?: Guard) {
+			const path: Guard[] = [];
+			for (let g = guard; g; g = g.parent) if (g.taken === undefined) path.unshift(g);
+			let depth = 0;
+			while (depth < path.length && branches[depth]?.guard === path[depth]) depth++;
+			while (branches.length > depth) {
+				const frame = branches.pop();
+				if (!frame) break;
+				const sibling = path[depth];
+				if (branches.length === depth && sibling?.condition === frame.guard.condition) {
+					branches.push({ guard: sibling, alternate: live });
+					live = frame.alternate;
+					depth++;
+					break;
+				}
+				if (live !== frame.alternate) live = undefined;
+			}
+			for (const branch of path.slice(depth)) {
+				const test = testedSlot(branch.condition, buffer, index, last);
+				const selected = test === undefined ? live : test === branch.expected;
+				branches.push({ guard: branch, alternate: test === undefined ? live : !selected });
+				live = selected;
+			}
+		}
+		for (const [write, path] of sparseWrites(buffer, node.end)) {
+			const other = indexBounds(write.index);
+			if (bounds && other && (other.limit < bounds.minimum || other.minimum > bounds.limit)) continue;
+			enter(write.branch);
+			last = write.start;
+			const next = write.clear ? false : write.index ? true : undefined;
+			if (write.start < node.end && node.end <= write.until && write.path === path &&
+				sameIndex(write.index, other, index, bounds)) live = next;
+			else if (live !== next) live = undefined;
+		}
+		enter(guards.get(node));
+		return live;
+	}
+
+	function sparseLength(fn: SymbolMap['function'], type: Type | undefined) {
+		if (fn.flags & Flags.Intrinsic && fn.name === 'length' && sparseType(type))
+			return 'Slots have no dense length; use capacity or occupied';
+	}
+
+	function maximumSlots(element: Type) {
+		return hasUnresolvedType(element) ? maxInt32 : slotCapacityLimit(element);
+	}
+
+	function checkSparse(element: Type, op: string | undefined, buffer: Node | undefined, index: Node | undefined, node: Node) {
+		if (!buffer || !index || !op) return;
+		if (op === 'occupied') occupancy.set(node, { buffer, index, node });
+		pendingBounds.push(() => {
+			const bounds = indexBounds(index);
+			const size = slotSize(buffer);
+			const cap = Math.min(indexBounds(size)?.limit ?? maxInt32, maximumSlots(element));
+			if (bounds && bounds.limit < 0) return error(op + ' index must be non-negative', index);
+			if (cap === 0 || bounds && bounds.minimum >= cap ||
+				isSlotLimit(buffer, index, node.end) || size && samePath(size, index))
+				return error(op + ' index must be less than slot capacity', index);
+			if (op !== 'get' && op !== 'extract') return;
+			if (slotState(buffer, index, node) === false)
+				error(op + ' requires a live slot; initialize it with set first', index);
+		});
+	}
+
 	function checkUnset(type: Type | undefined, buffer: Node | undefined, index: Node | undefined, node: Node) {
 		if (type?.kind !== 'type' || type.family !== 'buffer' || semantic.someType(type.elem, isTypeParam)) return;
 		if (!hasHandle(type.elem)) {
@@ -535,17 +735,46 @@ export function checker({
 	}
 
 	type Bounds = { limit: number; minimum: number };
-	type Growth = { single: boolean; path: string; start: number; until: number; index?: Node; bounds?: Bounds };
+	type Growth = { branch?: Guard; skipped?: boolean; clear?: boolean; single: boolean; path: string; start: number; until: number; index?: Node; bounds?: Bounds };
 	const pendingBounds: (() => void)[] = [];
+	const guardedWrites: { write: Growth; guard: Guard; until: number }[] = [];
 	const unconditional = new WeakMap<Node, number>();
 	const slotGrowth = new Map<Symbol | Node, Growth[]>();
 
+	function resolveGuards() {
+		guardedWrites.sort((a, b) => a.write.start - b.write.start);
+		for (const { write, guard, until } of guardedWrites) {
+			const taken = guardOutcome(guard);
+			if (taken) write.until = until;
+			else if (taken === false) write.skipped = true;
+			else {
+				write.branch = guard;
+				write.until = until;
+			}
+		}
+	}
+
+	function setWriteInterval(write: Growth, call: Node) {
+		const guard = guards.get(call);
+		const until = unconditional.get(call) ?? 0;
+		if (guard) guardedWrites.push({ write, guard, until });
+		else write.until = until;
+	}
+
 	function recordGrowth(fn: SymbolMap['function'], buffer: Node | undefined, position: number, index?: Node, call?: Node) {
-		if (!buffer || fn.parameters?.[position]?.ownership !== 'var' || isUnset(fn)) return;
+		if (!buffer || fn.parameters?.[position]?.ownership !== 'var') return;
+		const clear = isUnset(fn) || !!(fn.flags & Flags.Intrinsic) && fn.name === 'extract';
+		if (clear && !sparseType(resolver(buffer))) return;
 		const { root, path, start } = bufferPath(semantic.explicitThread(buffer));
 		const writes = slotGrowth.get(root) ?? [];
 		const set = fn.flags & Flags.Intrinsic && fn.name === 'set';
-		writes.push({ single: !!set && !repeated.has(buffer) && !(call && repeated.has(call)), path, start: call?.end ?? start, until: call && unconditional.get(call) || 0, index: set ? index : undefined });
+		const write: Growth = {
+			clear, path, start: call?.end ?? start, until: 0,
+			single: !!set && !repeated.has(buffer) && !(call && repeated.has(call)),
+			index: set || clear ? index : undefined,
+		};
+		if (call) setWriteInterval(write, call);
+		writes.push(write);
 		slotGrowth.set(root, writes);
 	}
 
@@ -568,11 +797,11 @@ export function checker({
 			const end = scope?.end ?? start;
 			const full = path ? path + suffix : suffix.slice(1);
 			for (const write of slotGrowth.get(root) ?? []) {
-				if (write.start < since || write.start > end) continue;
+				if (write.skipped || write.start < since || write.start > end) continue;
 				if (!write.path || write.path === full || full.startsWith(write.path + '.')) {
 					const bounds = growthBounds(write);
 					writes.set(write.start, write);
-					if (write.start <= start && start <= write.until) minimum = Math.max(minimum, bounds.minimum);
+					if (!write.branch && write.start <= start && start <= write.until) minimum = Math.max(minimum, bounds.minimum);
 				}
 			}
 		});
@@ -655,6 +884,15 @@ export function checker({
 			!!semantic.resolveFunctionType(node.children[0])?.overloads && !strictOverloadArguments(chosen);
 	}
 
+	function checkSlotAccess(chosen: SymbolMap['function'], first: Type | undefined, argNodes: readonly (Node | undefined)[], node: Node) {
+		const invalidLength = sparseLength(chosen, first);
+		if (invalidLength) return error(invalidLength, node);
+		if (sparseType(first) && chosen.flags & Flags.Intrinsic)
+			checkSparse(first.elem, chosen.name, argNodes[0], argNodes[1], node);
+		else if (isUnset(chosen))
+			checkUnset(first, argNodes[0], argNodes[1], node);
+	}
+
 	function checkCallArgs(
 		chosen: SymbolMap['function'],
 		argTypes: Type[],
@@ -673,8 +911,7 @@ export function checker({
 			checkVectorRange(argNodes[0], argNodes[1], argTypes[2], node.end, resolve);
 		if (chosen === stringSlice) checkStringSlice(argNodes[0], argNodes[1], argNodes[2]);
 		if (isStringRead(chosen)) checkStringIndex(argNodes[0], argNodes[1]);
-		if (isUnset(chosen))
-			checkUnset(argTypes[0], argNodes[0], argNodes[1], node);
+		checkSlotAccess(chosen, argTypes[0], argNodes, node);
 		const bindings = callTypeBindings(chosen, argTypes);
 		checkTypeArgConstraints(chosen, bindings, node);
 
@@ -839,6 +1076,17 @@ export function checker({
 			error(diagnostic.message, diagnostic.position ?? node);
 	}
 
+	function checkSlotCapacity(type: Type, args: Node) {
+		if (type.kind !== 'type' || type.family !== 'buffer') return;
+		const element = type.elem;
+		pendingBounds.push(() => {
+			const bounds = indexBounds(args);
+			const maximum = maximumSlots(element);
+			if (bounds && (bounds.limit < 0 || bounds.minimum > maximum))
+				error('Slots capacity must be between 0 and ' + maximum, args);
+		});
+	}
+
 	function checkCtorOperands(node: Node, resolve: typeof resolver, threadStage: boolean, template = false) {
 		if (!threadStage) checkTextConversion(node, resolve);
 		if (node.kind !== 'call') return;
@@ -850,10 +1098,12 @@ export function checker({
 			if (args?.kind === ',' || resolveConstructor(node, resolve)) checkCall(node);
 		} else if (type.family === 'buffer') {
 			if (!args || args.kind === ',') {
-				error(`Buffer<T>(capacity) takes a single Int32 capacity`, node);
+				error(`${type.storage === 'sparse' ? 'Slots' : 'Buffer'}<T>(capacity) takes a single Int32 capacity`, node);
 				return;
 			}
-			requireInt32(resolve(args), 'Buffer capacity', node);
+			const sparse = type.storage === 'sparse';
+			requireInt32(resolve(args), sparse ? 'Slots capacity' : 'Buffer capacity', node);
+			if (sparse) checkSlotCapacity(resolve(callee), args);
 		} else if (type.family === 'vector') checkVectorCtorArg(type, node, resolve, template);
 		else if (!threadStage && isNumericType(type)) checkNumericConstructor(type, node, resolve);
 	}
@@ -991,7 +1241,7 @@ export function checker({
 			if (isTypeParam(bufferType) || (template && hasUnresolvedType(bufferType))) return;
 			if (
 				bufferType.kind !== 'type' ||
-				bufferType.family !== 'buffer' ||
+				bufferType.family !== 'buffer' || bufferType.storage === 'sparse' ||
 				(!isTypeParam(bufferType.elem) && !sameType(bufferType.elem, target.elem))
 			)
 				error(
@@ -1127,6 +1377,12 @@ export function checker({
 		return genericFunction(fn) || isUnset(fn) || !!fn.parameters?.some(param => isVectorType(param.type));
 	}
 
+	function skipSpecializedArguments(fn: SymbolMap['function'], chosen: SymbolMap['function']) {
+		const first = chosen.parameters?.[0]?.type;
+		if (first?.kind === 'type' && first.family === 'buffer' && first.storage) return false;
+		return !fn.overloads && chosen.definition?.kind !== 'fn' && chosen.name !== 'length';
+	}
+
 	function skipOrdinaryCall(fn: SymbolMap['function'], intrinsic: boolean, resolve: typeof resolver) {
 		return resolve === resolver || (intrinsic && !fn.parameters?.some(parameter => parameter.ownership === 'var'));
 	}
@@ -1169,7 +1425,7 @@ export function checker({
 		if (!chosen) return;
 		if (resolveThreadArg && rejectZeroArityArguments(chosen, actual)) return 'rejected' as const;
 		const ordinaryCall = !resolveThreadArg && !requiresSpecialization(chosen);
-		const intrinsic = ordinaryCall && !fn.overloads && chosen.definition?.kind !== 'fn';
+		const intrinsic = ordinaryCall && skipSpecializedArguments(fn, chosen);
 		if (ordinaryCall && skipOrdinaryCall(chosen, intrinsic, resolve)) return;
 		let argTypes: Type[];
 		if (resolve !== resolver) {
@@ -1276,9 +1532,9 @@ export function checker({
 					if (fn.family === 'data') return;
 				}
 				checkRedundantCtor(fn, node);
-				if (calleeNode.symbol === BufferSymbol) {
+				if (calleeNode.symbol === BufferSymbol || calleeNode.symbol === SlotsSymbol) {
 					error(
-						`Buffer requires a type argument: Buffer<T>(capacity)`,
+						`${calleeNode.symbol.name} requires a type argument: ${calleeNode.symbol.name}<T>(capacity)`,
 						node,
 					);
 				} else if (fn.family === 'buffer') return;
@@ -1400,7 +1656,7 @@ export function checker({
 			deferredCarriers.add(stage.children[0]);
 		const call = threadCall(stage, carrier, spread);
 		const until = unconditional.get(node);
-		if (until) unconditional.set(call, until);
+		if (until) propagateEager(node, call, until);
 		return call;
 	}
 
@@ -1540,7 +1796,7 @@ export function checker({
 
 	function mutableArgRoot(
 		arg: Node | undefined,
-		node: NodeMap['call'],
+		node: Node,
 		threaded: boolean,
 		resolve: typeof resolver,
 		initializer = threaded ? undefined : deferredInitializer(arg),
@@ -1565,8 +1821,8 @@ export function checker({
 		error(`cannot mutably borrow shared binding "${arg.symbol.name}"`, arg);
 	}
 
-	function mutableArgRoots(arg: Node | undefined, node: NodeMap['call'], threaded: boolean, resolve: typeof resolver, paths: BufferLocation[]): Symbol[] {
-		if (threaded && arg?.kind === 'call') {
+	function mutableArgRoots(arg: Node | undefined, node: Node, threaded: boolean, resolve: typeof resolver, paths: BufferLocation[]): Symbol[] {
+		if (threaded && node.kind === 'call' && arg?.kind === 'call') {
 			if (resolve === resolver && deferredCarriers.has(node.children[0])) return [];
 			const fn = semantic.resolveFunctionType(arg.children[0]);
 			if (!fn) return [];
@@ -1694,6 +1950,10 @@ export function checker({
 			if (source)
 				for (const origin of context.borrowOrigins(source))
 					if (origin.kind === 'variable') stageAccess(origin, fieldPath(source), node, usedLater);
+			const roots = mutableCallRoots.get(node);
+			for (const access of roots?.get(context.resolver) ?? roots?.get(resolver) ?? [])
+				if (access.root === input) stageAccess(input, access.path, node, usedLater);
+				else visit(access, node, usedLater);
 			if (node.kind === 'fn') {
 				if (stages.has(node) && node.statements) {
 					if (visitStage) visitStage(node.statements, usedLater);
@@ -1701,10 +1961,6 @@ export function checker({
 				}
 				return;
 			}
-			const roots = mutableCallRoots.get(node);
-			for (const access of roots?.get(context.resolver) ?? roots?.get(resolver) ?? [])
-				if (access.root === input) stageAccess(input, access.path, node, usedLater);
-				else visit(access, node, usedLater);
 			if (visitStage && node.kind === '?') return collectTernary(node, input, usedLater);
 			const sequence = mutationSequence(node);
 			if (sequence) {
@@ -1757,7 +2013,7 @@ export function checker({
 
 	function checkMutableCallArgs(
 		fn: SymbolMap['function'],
-		node: NodeMap['call'],
+		node: Node,
 		args: readonly (Node | undefined)[],
 		threadArgCount = 0,
 		deferOverlap = false,
@@ -1775,9 +2031,16 @@ export function checker({
 		return root?.kind === 'ident' && !stage.parameters?.some(p => p.symbol === root.symbol);
 	}
 
+	function distinctSlotFields(left: Node | undefined, right: Node | undefined, resolve: typeof resolver) {
+		if (left?.kind !== '.' || right?.kind !== '.' || !sparseType(resolve(left))) return false;
+		const a = bufferPath(left), b = bufferPath(right);
+		return a.root === b.root && a.path !== b.path &&
+			!a.path.startsWith(b.path + '.') && !b.path.startsWith(a.path + '.');
+	}
+
 	function checkMutableRoots(
 		fn: SymbolMap['function'],
-		node: NodeMap['call'],
+		node: Node,
 		args: readonly (Node | undefined)[],
 		threadArgCount: number,
 		deferOverlap: boolean,
@@ -1785,21 +2048,21 @@ export function checker({
 		stage?: NodeMap['fn'],
 	): void {
 		const paths: BufferLocation[] = [];
-		const roots = new Map<Symbol, number>();
+		const roots: [Symbol, number][] = [];
 		for (let i = 0; i < args.length; i++) {
 			if (fn.parameters?.[i]?.ownership !== 'var') continue;
 			const arg = args[i];
 			if (stage && !isStageMutableRoot(arg, stage)) continue;
 			for (const root of mutableArgRoots(arg, node, i < threadArgCount, resolve, paths)) {
-				if (roots.has(root))
+				if (roots.some(([symbol, index]) => symbol === root && !distinctSlotFields(args[index], arg, resolve)))
 					error(
 						`mutable borrow of "${root.name ?? ''}" overlaps another argument`,
 						arg ?? node,
 					);
-				else roots.set(root, i);
+				else roots.push([root, i]);
 			}
 		}
-		recordMutableRoots(threadArgCount ? node.children[0] : node, resolve, paths);
+		recordMutableRoots(threadArgCount && node.kind === 'call' ? node.children[0] : node, resolve, paths);
 		for (const [symbol, mutableIndex] of roots) {
 			const specializedCarrier = resolve !== resolver && mutableIndex < threadArgCount && args[mutableIndex]?.kind === 'call';
 			if (deferOverlap && !specializedCarrier) continue;
@@ -1830,6 +2093,7 @@ export function checker({
 			if (
 				i !== mutableIndex &&
 				arg &&
+				!distinctSlotFields(args[mutableIndex], arg, resolve) &&
 				!isCopyArgument(arg, resolve) &&
 				(referencesSymbol(arg, symbol) || borrowsFrom(arg, symbol, resolve))
 			)
@@ -3586,7 +3850,8 @@ export function checker({
 			const [source, stage] = node.children;
 			if (source && stage) {
 				const input = pipeSourceType(source, resolver(source));
-				if (pipeStageFn(stage)?.overloads?.some(checksByteOffsets)) checkPipeInput(stage, input, source);
+				if (pipeStageFn(stage)?.overloads?.some(checksByteOffsets) || sparsePipe(input, selectedPipeStage(stage, input)))
+					checkPipeInput(stage, input, source);
 				else recordPipeGrowth(stage, input, source);
 			}
 		}
@@ -3596,7 +3861,7 @@ export function checker({
 	function checkStageSlot(node: NodeMap['call']) {
 		const fn = effectiveCallFunction(node);
 		if (!fn?.parameters) return;
-		const checked = isUnset(fn) || checksByteOffsets(fn);
+		const checked = isUnset(fn) || checksByteOffsets(fn) || sparseType(callArgumentTypes(fn, node.children[1])[0]);
 		if (!checked && !fn.parameters.some(param => param.ownership === 'var')) return;
 		const args = node.children[1];
 		const bound = bindCallArguments(fn.parameters, argumentNodes(args));
@@ -3777,7 +4042,7 @@ export function checker({
 		}
 		if (params.length === 1) return {};
 		let args: Node[];
-		if (source?.kind === 'data') args = [source];
+		if (source && (source.kind === 'data' || sparsePipe(input, fn))) args = [source];
 		else {
 			const keys = input.family === 'data' ? Object.keys(input.members) : undefined;
 			const count = keys?.length ?? 1;
@@ -3785,7 +4050,7 @@ export function checker({
 			args = carriedPipeArguments(stage, input, fn);
 			if (count === params.length && args.every(arg => arg === stage)) return {};
 		}
-		const bound = bindCallArguments(params, args);
+		const bound = bindCallArguments(params, args, args[0] === source && input.family === 'data' ? input : undefined);
 		return { bound, message: bound.errors[0]?.message };
 	}
 
@@ -3820,13 +4085,15 @@ export function checker({
 			return pipeOverloadError(overloads, stage, input, source) ??
 				(overloads.some(genericRecordParameter) ? 'No matching overload for this pipeline stage' : undefined);
 		}
-		if (strictOverloadArguments(match))
+		if (strictOverloadArguments(match) || sparsePipe(input, match))
 			return checkPipeArguments(match, stage, input, source, resolve);
 		if (usesTupleDefaults(input, match.parameters))
 			return checkPipeArguments(match, stage, input, source, resolve, true);
 	}
 
 	function checkPipeArguments(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver, defaultsOnly = false) {
+		const invalidLength = sparseLength(fn, input);
+		if (invalidLength) return invalidLength;
 		const { bound, message } = bindPipeArguments(fn, stage, input, source);
 		if (message || !fn.parameters || fn.parameters.length <= 1) return message;
 		if (bound) {
@@ -3842,6 +4109,7 @@ export function checker({
 		if (types.some(isTypeParam)) return;
 		const args = bound?.arguments ?? (source && checksByteOffsets(fn)
 			? semantic.stageArguments(source, input, fn.parameters).args : []);
+		if (source && types.some(sparseType)) checkMutableCallArgs(fn, stage, args, 0, false, resolve);
 		checkCallArgs(fn, types, stage, args, resolve, defaultsOnly ? bound?.defaulted : undefined);
 	}
 
@@ -3854,10 +4122,22 @@ export function checker({
 		return target?.overloads ? semantic.selectPipeOverload(target.overloads, input) : target;
 	}
 
+	function sparsePipe(input: Type, arm: SymbolMap['function'] | undefined) {
+		return arm && input.kind === 'type' && input.family === 'data' && semantic.pipeArgumentTypes(input, arm).some(sparseType);
+	}
+
 	function recordPipeGrowth(stage: Node, emit: Type, source: Node) {
 		if (emit.kind !== 'type' || (emit.family !== 'buffer' && emit.family !== 'data')) return;
 		const arm = selectedPipeStage(stage, emit);
-		if (arm) recordGrowth(arm, source, 0);
+		if (!arm) return;
+		if (sparsePipe(emit, arm)) {
+			if (stage.kind === 'fn' && arm.parameters) {
+				const { args } = semantic.stageArguments(source, emit, arm.parameters);
+				checkMutableCallArgs(arm, stage, args);
+			}
+			return;
+		}
+		recordGrowth(arm, source, 0);
 	}
 
 	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node, resolve = resolver) {
@@ -4560,7 +4840,8 @@ export function checker({
 	function walkStatements(block: NodeMap['fn' | 'main' | 'test'], repeating?: readonly Node[]) {
 		let until = unconditional.get(block) ?? block.end;
 		for (const statement of block.statements ?? []) {
-			markStatement(statement, until);
+			markInferredBinding(statement);
+			markEager(statement.kind === 'def' ? statement.value : statement, until, guards.get(block));
 			walkPipes(statement, repeating);
 			if (until !== block.end && exitsStage(statement)) until = block.end;
 		}
@@ -4594,7 +4875,7 @@ export function checker({
 		for (let i = 0; i < children.length; i++) {
 			const child = children[i];
 			if (!child) continue;
-			if (node.kind === '>>' && i && until && child.kind === 'fn') unconditional.set(child, until);
+			if (node.kind === '>>' && i && until) propagateEager(node, child, until);
 			walkPipes(child, repeating);
 			if (node.kind !== '>>' || i + 1 === children.length) continue;
 			const flow = stageFlow(child, i === 0);
@@ -4712,6 +4993,7 @@ export function checker({
 			}
 			checkBlockLoans();
 			if (handles) checkHandleOwnership();
+			resolveGuards();
 			for (const validate of pendingBounds) validate();
 		},
 		resolver,

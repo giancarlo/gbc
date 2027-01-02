@@ -100,8 +100,26 @@ function isVoidLiteralNode(node: Node | undefined): boolean {
 		node.symbol.type?.kind === 'type' && node.symbol.type.family === 'void';
 }
 
+function hasSparseField(record: RecordShape) {
+	return Object.values(record.members).some(({ type }) =>
+		type?.kind === 'type' && type.family === 'buffer' && type.storage === 'sparse');
+}
+
 function storedBlock(node: Node | undefined) {
-	const type = node?.kind === 'ident' ? node.symbol.type : undefined;
+	const type = storedRecord(node);
+	if (node?.kind !== '.' || type && hasSparseField(type)) return type;
+}
+
+function storedRecord(node: Node | undefined): RecordShape | undefined {
+	let type = node?.kind === 'ident' ? node.symbol.type : undefined;
+	if (node?.kind === '.') {
+		const [receiver, field] = node.children;
+		const owner = storedRecord(receiver);
+		if (!owner) return;
+		const key = field.kind === 'number' ? dataMemberKeys(owner.members)[Number(field.value)] :
+			field.kind === 'ident' ? field.symbol.name : undefined;
+		if (key !== undefined && !isOpaqueSlot(key)) type = owner.members[key]?.type;
+	}
 	return type?.kind === 'type' && type.family === 'data' ? type : undefined;
 }
 
@@ -113,25 +131,28 @@ function acceptsStoredRecord(first: Type | undefined, block: RecordShape) {
 	return bindings.size > 0 && canAssign(reduceType(first, bindings), block);
 }
 
-function storedArguments(node: Node, params: readonly Symbol[]) {
-	const block = storedBlock(node);
-	if (!block) return;
-	if (params.slice(1).every(p => p.definition?.kind === 'parameter' && p.definition.value) &&
-		acceptsStoredRecord(params[0]?.type, block)) return;
-	const keys = dataMemberKeys(block.members);
-	if (keys.some(isOpaqueSlot)) return;
-	const fields = keys.map((key, index): Node => {
+function storedFields(node: Node, block: RecordShape, keys: string[]) {
+	return keys.map((key, index): Node => {
 		const field: NodeMap['ident' | 'number'] = Number.isNaN(Number(key))
 			? { ...node, kind: 'ident', symbol: { kind: 'variable', name: key, flags: 0 } }
 			: { ...node, kind: 'number', value: index };
 		return pipeSlot({ ...node, kind: '.', children: [node, field] }, block.members[key]?.type);
 	});
+}
+
+function storedArguments(node: Node, params: readonly Symbol[], block = storedBlock(node)) {
+	if (!block) return;
+	if (params.slice(1).every(p => p.definition?.kind === 'parameter' && p.definition.value) &&
+		acceptsStoredRecord(params[0]?.type, block)) return;
+	const keys = dataMemberKeys(block.members);
+	if (keys.some(isOpaqueSlot)) return;
+	const fields = storedFields(node, block, keys);
 	const names = keys.length === params.length && params.every(p => p.name && keys.includes(p.name))
 		? keys : namedPipeFields(keys, params);
 	return pipeArgumentNodes(fields, names);
 }
 
-export function bindCallArguments(params: readonly Symbol[], args: readonly Node[]) {
+export function bindCallArguments(params: readonly Symbol[], args: readonly Node[], block?: RecordShape) {
 	if (args.length === params.length && args.every(arg =>
 		arg.kind !== 'propdef' && !isVoidLiteralNode(arg) && (arg.kind !== 'data' || params.length === 1)))
 		return { arguments: [...args], evaluationOrder: args.map((_, index) => index), defaulted: [], errors: [] };
@@ -139,7 +160,7 @@ export function bindCallArguments(params: readonly Symbol[], args: readonly Node
 	const first = args[0];
 	const list = args.length === 1 && first?.kind === 'data' && params.length !== 1
 		? dataItems(first)
-		: args.length === 1 && first && params.length > 1 ? storedArguments(first, params) ?? args : args;
+		: args.length === 1 && first && params.length > 1 ? storedArguments(first, params, block) ?? args : args;
 	const named = list.some(arg => arg.kind === 'propdef' && !!arg.label);
 	const errors: { message: string; position?: Node }[] = [];
 	const supplied = new Map<number, Node>();
@@ -954,12 +975,19 @@ function sameElementStorage(to: Type, from: Type): boolean {
 		return to.members.length === from.members.length &&
 			to.members.every(a => from.members.some(b => a.name === b.name && sameElementStorage(a, b)));
 	if (to.family === 'buffer' && from.family === 'buffer')
-		return to.name === from.name && sameElementStorage(to.elem, from.elem);
+		return to.storage === from.storage && to.name === from.name && sameElementStorage(to.elem, from.elem);
 	return sameScalarType(to, from) || sameType(to, from);
 }
 
 function compatibleElements(to: Type, from: Type) {
 	return canAssign(to, from) && (to === from || !hasHandle(to) && !hasHandle(from) || sameElementStorage(to, from));
+}
+
+function compatibleStorage(to: ResolvedType & { family: 'buffer' }, from: ResolvedType & { family: 'buffer' }) {
+	return (to.storage === 'either' || to.storage === from.storage) &&
+		(!to.components || to.name === from.name) &&
+		(from.storage !== 'sparse' || sameElementStorage(to.elem, from.elem)) &&
+		compatibleElements(to.elem, from.elem);
 }
 
 export function canAssign(to: Type, a: Type): boolean {
@@ -977,10 +1005,7 @@ export function canAssign(to: Type, a: Type): boolean {
 	if (to.family === 'union') return to.members.some(m => canAssign(m, a));
 	if (canAssignCoercion(to, a)) return true;
 	if (to.family === 'buffer' && a.family === 'buffer')
-		return (
-			(!to.components || to.name === a.name) &&
-			compatibleElements(to.elem, a.elem)
-		);
+		return compatibleStorage(to, a);
 	if (to.family === 'vector' && a.family === 'vector')
 		return sameType(to.elem, a.elem);
 	return canAssignData(to, a);
@@ -996,6 +1021,7 @@ export function sameType(a: Type, b: Type): boolean {
 		(a.family === 'buffer' || a.family === 'vector') &&
 		b.family === a.family &&
 		a.name === b.name &&
+		(a.family !== 'buffer' || b.family !== 'buffer' || a.storage === b.storage) &&
 		sameType(a.elem, b.elem)
 	);
 }
@@ -1330,7 +1356,9 @@ export function createSemanticContext(
 		const labels = values.map((item, i) => item.kind === 'propdef' ? item.symbol.name : String(i));
 		const keys = type.kind === 'type' && type.family === 'data' ? dataMemberKeys(type.members) : labels;
 		const layout = inlinePipeOrder(labels, keys);
-		const items = layout?.flatMap(index => values[index] ?? []) ?? values;
+		const items = input.kind !== 'data' && type.kind === 'type' && type.family === 'data' && hasSparseField(type)
+			? storedFields(input, type, dataMemberKeys(type.members))
+			: layout?.flatMap(index => values[index] ?? []) ?? values;
 		const order = inlinePipeOrder(keys, parameters.map(parameter => parameter.name));
 		const args = parameters.map((_, i) => {
 			const item = items[order?.[i] ?? i];
@@ -1477,7 +1505,8 @@ export function createSemanticContext(
 			const call: NodeMap['call'] = stage.kind === 'call'
 				? threadCall(stage, carrier, index === 1)
 				: { ...stage, kind: 'call', children: [stage, carrier] };
-			const emission = callEmissionType(call);
+			const target = stage.kind === 'ident' && (carrier.kind === 'data' || storedBlock(carrier)) ? resolveCall(call) : undefined;
+			const emission = target?.parameters ? specializedCallEmission(target, callArgumentTypes(target, carrier)) : callEmissionType(call);
 			if (emission && classifyEmission(emission).cardinality === 'zero') continue;
 			const callee = call.children[0];
 			if (stage.kind === 'call' && callee.kind === 'typeident' &&
@@ -1783,7 +1812,7 @@ export function createSemanticContext(
 		const type = resolver(owner);
 		const key = field.kind === 'number' && type.kind === 'type' && type.family === 'data'
 			? dataMemberKeys(type.members)[Number(field.value)] : undefined;
-		return key ?? text(field);
+		return key ?? (field.kind === 'ident' ? field.symbol.name : undefined) ?? text(field);
 	}
 
 	function recordInitializer(source: Node | undefined, visit?: (owner: Node, suffix: string) => void, seen = new Set<Node>(), suffix = ''): Node | undefined {
@@ -1810,7 +1839,7 @@ export function createSemanticContext(
 		if (member) return initializer(member, visit, seen, suffix);
 	}
 
-	function knownInt(node: Node | undefined, measureSize: (node: Node) => Node | number | undefined): number | undefined {
+	function knownInt(node: Node | undefined, measureSize: (node: Node) => Node | number | undefined): bigint | undefined {
 		if (!node) return;
 		const values = new Map<Symbol, bigint | undefined>();
 
@@ -1887,8 +1916,7 @@ export function createSemanticContext(
 			}
 		}
 
-		const result = integer(node);
-		if (result !== undefined) return Number(result);
+		return integer(node);
 	}
 
 	function fold(op: ArithmeticNode['kind'] | '|' | '&' | '^' | '<:' | ':>', left: bigint, right: bigint, mask: bigint) {

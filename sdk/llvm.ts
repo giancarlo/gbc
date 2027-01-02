@@ -1,7 +1,7 @@
 import { darwinAction, darwinGuard, darwinPipe, darwinQueue, darwinReadSignal, darwinSignals } from './llvm-darwin.js';
 import { childRuntime, launchRuntime } from './llvm-process.js';
-import { allocator, debugTrace, dropBuffer, printString, references as referenceRuntime, testOutput } from './llvm-heap.js';
-import { CompilerError, Flags } from './frontend.js';
+import { allocator, debugTrace, dropBuffer, printString, references, testOutput } from './llvm-heap.js';
+import { CompilerError, Flags, slotCapacityLimit, isNativeHandle } from './frontend.js';
 import {
 	astDispatchArms,
 	hasHandle,
@@ -302,6 +302,9 @@ export function compileLlvm<Context extends LlvmAstContext>(
 	type Nodes = AstNodeMap<Context>;
 	const functions = new Map<CheckedSymbol, Function<Context>>();
 	const runtime = new Set<string>();
+	const inline = !!root.checked && [root.checked.main, ...root.checked.instances.map(item => item.body)]
+		.some(body => body.types.values().some(type => type.storage === 'sparse' && type.elem?.family === 'data'));
+	const referenceRuntime = references(inline);
 	const entry = root.checked?.entry;
 	if (target === 'wasm32' && (entry?.testMode || entry?.exports))
 		throw new CompilerError('LLVM Wasm requires a runnable main program', root);
@@ -1085,13 +1088,13 @@ ${members.join('\n')}
 			if (input.tag !== undefined) return unsupported(node);
 			const { fields, layout } = recordLayout(source, node);
 			const [converted, live, , empty] = branches<Value | undefined>(register(`icmp ne ptr ${input.operand}, null`), () => {
-				const source = payload(input.operand);
+				const data = inline ? undefined : payload(input.operand);
 				const destination = allocateRecord(target, node);
 				for (const [index, [key, type]] of destination.fields.entries()) {
 					const from = fields.findIndex(field => field[0] === key);
 					const actual = fields[from]?.[1];
 					if (!actual) return unsupported(node);
-					const value = loadMember(actual, fieldAddress(layout, source, from));
+					const value = data ? loadMember(actual, fieldAddress(layout, data, from)) : recordMember(input, key, node);
 					storeMember(value, type, fieldAddress(destination.layout, destination.data, index), node);
 				}
 				return destination.result;
@@ -1111,8 +1114,16 @@ ${members.join('\n')}
 			if (!target) return unsupported(node);
 			const pointer = operand(input, 'ptr', node);
 			const abi = abiType(target);
-			const [loaded, from, , zero] = branches<string | void>(register(`icmp ne ptr ${pointer}, null`), () =>
-				pack(loadMember(target, fieldAddress(layout, payload(pointer), index)), target, node), () => {});
+			const [loaded, from, , zero] = branches<string | void>(register(`icmp ne ptr ${pointer}, null`), () => {
+				const read = () => pack(loadMember(target, fieldAddress(layout, payload(pointer), index)), target, node);
+				if (!inline || !inlineFields(input, node)) return read();
+				const [borrow, live, owned, normal] = branches(register(`ptrtoint ptr ${pointer} to i1`), () => {
+					const data = register(`getelementptr i8, ptr ${pointer}, i32 -1`);
+					const address = fieldAddress(slotType(input, node), data, index);
+					return pack(slotValue(target, address, node, false), target, node);
+				}, read);
+				return register(`phi ${abi} [ ${borrow}, %${live} ], [ ${owned}, %${normal} ]`);
+			}, () => {});
 			return unpack(target, register(`phi ${abi} [ ${loaded}, %${from} ], [ zeroinitializer, %${zero} ]`));
 		}
 
@@ -1138,24 +1149,95 @@ ${members.join('\n')}
 			return register(`mul i64 ${register(`zext i32 ${count} to i64`)}, ${sizeOf(type)}`);
 		}
 
+		function inlineFields(elem: Shape, node: Node) {
+			if (elem.heap?.family === 'data' && !isNativeHandle(elem.heap))
+				return recordLayout(elem.heap, node).fields;
+		}
+
+		function slotType(elem: Shape, node: Node): string {
+			const fields = inlineFields(elem, node);
+			if (!fields) return memoryType(elem);
+			const members = fields.map(([, type]) => slotType(type, node));
+			members.push('[0 x i16]');
+			return `{ ${members.join(', ')} }`;
+		}
+
+		function slotValue(elem: Shape, slot: string, node: Node, move: boolean): Value {
+			const fields = inlineFields(elem, node);
+			if (!fields) return loadMember(elem, slot);
+			if (!move) return { ...elem, operand: register(`getelementptr i8, ptr ${slot}, i32 1`) };
+			const record = allocateRecord(elem.heap, node);
+			const ir = slotType(elem, node);
+			fields.forEach(([, type], index) => {
+				const input = slotValue(type, fieldAddress(ir, slot, index), node, true);
+				const address = fieldAddress(record.layout, record.data, index);
+				if (input.slots?.[0]) instruction(`store ptr null, ptr ${input.slots[0]}`);
+				if (hasHeap(type)) instruction(`store ${memoryType(type)} ${packNormalized(input, type, node)}, ptr ${address}${memberAlignment(type)}`);
+				else storeMember(input, type, address, node);
+			});
+			return record.result;
+		}
+
+		function storeSlot(input: Value, elem: Shape, slot: string, node: Node) {
+			const fields = inlineFields(elem, node);
+			if (!fields) return storeMember(input, elem, slot, node);
+			const ir = slotType(elem, node);
+			fields.forEach(([key, type], index) =>
+				storeSlot(recordMember(input, key, node), type, fieldAddress(ir, slot, index), node));
+		}
+
+		function slotDrop(elem: Shape, node: Node): string {
+			const ir = slotType(elem, node);
+			function drop(type: Shape, address: string, path: string): string {
+				if (!hasHeap(type)) return '';
+				const fields = inlineFields(type, node);
+				if (!fields) return dropMember(type, address, node,
+					`  ${address} = getelementptr ${ir}, ptr %slot, i32 0${path}`);
+				return fields.map(([, member], i) => drop(member, `${address}.${i}`, `${path}, i32 ${i}`)).join('\n');
+			}
+			const body = drop(elem, '%field', '');
+			if (!body.trim()) return 'null';
+			const destructors = drops ??= new Map<string, string>();
+			let name = destructors.get(body);
+			if (!name) {
+				name = `@gb.drop.slot.${destructors.size}`;
+				destructors.set(body, name);
+				runtime.add(`define internal void ${name}(ptr %slot) {
+entry:
+${body}
+  ret void
+}`);
+			}
+			return name;
+		}
+
 		function buffer(type: CheckedAstType, capacity: Value, node: Node): Value {
 			const cap = scalarArgument(capacity, 'i32', node);
 			const element = shape(type.elem, node);
-			const ir = memoryType(element);
-			const bytes = bufferBytes(ir, cap);
+			const sparse = type.storage === 'sparse';
+			const ir = sparse ? slotType(element, node) : memoryType(element);
+			let bytes = bufferBytes(ir, cap);
+			if (sparse && type.elem) {
+				trapIf(register(`icmp ugt i32 ${cap}, ${slotCapacityLimit(type.elem)}`));
+				const map = register(`lshr i32 ${register(`add i32 ${cap}, 7`)}, 3`);
+				bytes = register(`add i64 ${bytes}, ${register(`zext i32 ${map} to i64`)}`);
+			}
 			trapIf(register(`icmp ugt i64 ${bytes}, 2147483639`));
 			let drop = 'null';
-			if (hasHeap(element)) {
-				const key = `buffer:${storageKey(element, node)}`;
+			const release = sparse ? slotDrop(element, node) : undefined;
+			if (hasHeap(element) && release !== 'null') {
+				const key = release ?? `buffer:${storageKey(element, node)}`;
 				const destructors = drops ??= new Map<string, string>();
 				drop = destructors.get(key) ?? `@gb.drop.buffer.${destructors.size}`;
 				if (!destructors.has(key)) {
 					destructors.set(key, drop);
-					runtime.add(dropBuffer(drop, dropMember(element, '%slot', node,
-						`  %slot = getelementptr ${ir}, ptr %data, i32 %index`)));
+					const address = `  %slot = getelementptr ${ir}, ptr %data, i32 %index`;
+					const body = release ? `${address}
+  call void ${release}(ptr %slot)` : dropMember(element, '%slot', node, address);
+					runtime.add(dropBuffer(drop, body, sparse ? ir : undefined));
 				}
 			}
-			return allocate(type, bytes, type.components?.length ? 0 : cap, cap, drop);
+			return allocate(type, bytes, !sparse && type.components?.length ? 0 : cap, cap, drop);
 		}
 
 		function vectorLayout(elem: CheckedAstType | undefined, node: Node): { type: Vector; lane: string; lanes: number; align: number } {
@@ -1240,6 +1322,32 @@ ${members.join('\n')}
 			}
 		}
 
+		function sparseOperation(node: Node, op: string | undefined, elem: Shape, data: string, len: string, index: string, input?: Value): Value | undefined {
+			const ir = slotType(elem, node);
+			const map = register(`getelementptr ${ir}, ptr ${data}, i32 ${len}`);
+			const address = register(`getelementptr i8, ptr ${map}, i32 ${register(`lshr i32 ${index}, 3`)}`);
+			const shift = register(`trunc i32 ${register(`and i32 ${index}, 7`)} to i8`);
+			const mask = register(`shl i8 1, ${shift}`);
+			const bits = register(`load i8, ptr ${address}`);
+			const bit = register(`and i8 ${bits}, ${mask}`);
+			if (op === 'occupied') return value('i1', `icmp ne i8 ${bit}, 0`);
+			const slot = register(`getelementptr ${ir}, ptr ${data}, i32 ${index}`);
+			if (op === 'get' || op === 'extract') {
+				trapIf(register(`icmp eq i8 ${bit}, 0`));
+				if (op === 'get') return slotValue(elem, slot, node, false);
+				instruction(`store i8 ${register(`xor i8 ${bits}, ${bit}`)}, ptr ${address}`);
+				const result = slotValue(elem, slot, node, true);
+				return result.slots ? result : track(result);
+			}
+			const drop = slotDrop(elem, node);
+			if (drop !== 'null') branches(register(`icmp ne i8 ${bit}, 0`),
+				() => instruction(`call void ${drop}(ptr ${slot})`), () => {});
+			if (op === 'set' && input) storeSlot(input, elem, slot, node);
+			else if (op !== 'unset') return unsupported(node);
+			const update = op === 'set' ? `or i8 ${bits}, ${mask}` : `xor i8 ${bits}, ${bit}`;
+			instruction(`store i8 ${register(update)}, ptr ${address}`);
+		}
+
 		function bufferOperation(node: Node, bound: CheckedCall<Node>, args: readonly Value[], assigned?: Node): Value | undefined {
 			const [first, second, third] = args;
 			if (!first) return unsupported(node);
@@ -1270,9 +1378,11 @@ ${members.join('\n')}
 			}
 			const index = scalarArgument(second, 'i32', node);
 			checkBufferIndex(first, index, len, op);
+			const input = assigned ? storedElement(assigned, elem) : third;
+			if (type?.storage === 'sparse')
+				return sparseOperation(node, op, elem, payload(pointer), len, index, input);
 			const slot = register(`getelementptr ${ir}, ptr ${payload(pointer)}, i32 ${index}`);
 			if (op === 'get') return readElement(elem, slot);
-			const input = assigned ? storedElement(assigned, elem) : third;
 			const previous = hasHeap(elem) ? heapPointer(loadMember(elem, slot)) : undefined;
 			if (op === 'unset') instruction(`store ${ir} zeroinitializer, ptr ${slot}${memberAlignment(elem)}`);
 			else if (op === 'set' && input) storeMember(input, elem, slot, node);
@@ -2070,7 +2180,7 @@ ${members.join('\n')}
 					return args[0] ? vectorSum(args[0], node) : unsupported(node);
 				case 'simd.store':
 					return vectorStore(args, node, delayed);
-				case 'length': case 'capacity': case 'get': case 'set': case 'unset': case 'transfer':
+				case 'length': case 'capacity': case 'get': case 'set': case 'unset': case 'extract': case 'occupied': case 'transfer':
 					return bufferOperation(node, bound, args, delayed);
 				default:
 					return intrinsic(node, args, bound.intrinsic) ?? unsupported(node);
@@ -2947,10 +3057,10 @@ ${members.join('\n')}
 	const layout = target === 'wasm32'
 		? ['target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"']
 		: [];
-	return [...layout, ...runtimeDefinitions(runtime), ...bodies, ''].join('\n');
+	return [...layout, ...runtimeDefinitions(runtime, referenceRuntime), ...bodies, ''].join('\n');
 }
 
-function runtimeDefinitions(runtime: Set<string>): string[] {
+function runtimeDefinitions(runtime: Set<string>, referenceRuntime: string): string[] {
 	if (runtime.has(nativeOutput)) runtime.delete(emptyFlush);
 	else if (runtime.has(allocator)) runtime.add(emptyFlush);
 	if (runtime.has(nativeHandle)) runtime.add(handleRuntime(runtime.has(nativeUnixCleanup), runtime.has(nativeSignals) || runtime.has(darwinSignals)));

@@ -4,7 +4,7 @@ import { binaryBenchmark, binaryCases, binaryIterations, binaryLabels } from '..
 import { integerBenchmark, integerCases, iterations, literals } from '../compiler/test-integer.js';
 import { throws } from 'node:assert/strict';
 import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from '../compiler/test-utf8.js';
-import { recordPipeCases } from '../compiler/test-record-pipe.js';
+import { recordPipeCases, slotOwners } from '../compiler/test-record-pipe.js';
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -3377,6 +3377,91 @@ main {
 		slotCase(`byte vector load traps at dynamic index ${i}`, `
 			read = (b: Buffer<Uint8>, i: Int32): Uint32 { equalMask(Vector<Uint8>(b,i), Vector<Uint8>(0)) };
 			main { b = Buffer<Uint8>(17); read(b,${i}) >> out }`);
+
+	slotCase('sparse slots compare exact wide integers before extraction', `
+		main {
+			b=Slots<Int32>(1); set(b,0,7); n=Int64(1) <: 53;
+			x=(n==n+1) && extract(b,0)==7; x >> out;
+			y=(n<n+1) || extract(b,0)==7; y >> out;
+			a=Array<Int32>(1); set(a,0,1);
+			z=(length(a)==0) && extract(b,0)==7; z >> out; get(b,0) >> out
+		}`, 'falsetruefalse7');
+	slotCase('sparse slots preserve skipped extractions', `
+		read=(skip:Bool) {
+			b=Slots<Int32>(1); set(b,0,7);
+			x=skip || extract(b,0)==0; x >> out;
+			y=skip ? 1 : extract(b,0); y >> out;
+			get(b,0) >> out
+		};
+		main { read(true) }`, 'true17');
+	slotCase('sparse slots relocate through distinct projected fields', `move=(a:var Slots<Int32>,b:var Slots<Int32>) { set(b,0,extract(a,0)) }; main { p=[a=Slots<Int32>(1),b=Slots<Int32>(1)]; set(p.a,0,7); move(p.a,p.b); get(p.b,0) >> out }`, '7');
+	slotCase('sparse slots bind partial inline labels positionally', `main { p=[i=1,items=Slots<Int32>(2),b=Slots<Int32>(2)]; set(p.items,1,7); p >> (i:Int32,b:Slots<Int32>,c:Slots<Int32>) { get(b,i) >> out } }`, '7');
+	slotCase('sparse slots preserve writes in inline tuple stages', `main { p=[1,Slots<Int32>(2)]; set(p.1,1,7); p >> (i:Int32,b:Slots<Int32>) { get(b,i) >> out } }`, '7');
+	slotCase('sparse slots track non-leading mutable fields', `put=(i:Int32,b:var Slots<Int32>):Void { set(b,i,7) }; main { p=[1,Slots<Int32>(2)]; p >> put; get(p.1,1) >> out }`, '7');
+	slotCase('sparse slots track stored writes with a defaulted argument', `put=(b:var Slots<Int32>,i:Int32,v:Int32=7):Void { set(b,i,v) }; main { p=[Slots<Int32>(2),1]; p >> put; get(p.0,1) >> out }`, '7');
+	slotCase('sparse slots track writes by the selected overloaded stage', `put = (b:var Slots<Int32>,i:Int32):Void { set(b,i,7) } | (i:Int32):Void { i >> out };
+main { p=[items=Slots<Int32>(2),offset=1]; p >> put; get(p.items,1) >> out }`, '7');
+	slotCase('sparse slots retain writes through stored field projections', `
+		main {
+			p=[items=Slots<Int32>(1),offset=0]; set(p.items,0,7);
+			p >> get >> out; get(p) >> out; p >> extract >> out;
+			p >> occupied >> out; set(p.items,0,9); p >> get >> out;
+			r=[pair=[items=Slots<Int32>(1),offset=0]];
+			set(r.pair.items,0,6); r.pair >> get >> out; get(r.pair) >> out
+		}`, '777false966');
+	slotCase('sparse slots preserve signed narrow fields and prior writes through records', `
+		type Row=[x:Int8,y:Int16];
+		main {
+			b=Slots<Row>(1); set(b,0,[x=Int8(0-1),y=Int16(0-2)]);
+			r=[b=b]; get(r.b,0).x >> out; get(r.b,0).y >> out;
+			c=[b=Slots<Row>(1)]; set(c.b,0,[x=Int8(0-3),y=Int16(0-4)]);
+			get(c.b,0).x >> out; get(c.b,0).y >> out
+		}`, '-1-2-3-4');
+	slotCase('sparse slots track zero and signed values across adjacent bitmap bytes', `
+		main {
+			b=Slots<Int8>(9); capacity(b) >> out;
+			set(b,7,Int8(0-1)); set(b,8,Int8(0));
+			get(b,7) >> out; occupied(b,8) >> out;
+			unset(b,7); occupied(b,7) >> out; extract(b,8) >> out;
+			occupied(b,8) >> out
+		}`, '9-1truefalse0false');
+	for (const wasm of hasLinker ? [false, true] : [false])
+		s.test('sparse slots balance nested allocations on ' + (wasm ? 'LLVM Wasm' : 'native'), (a: TestApi) =>
+			allocationTest(a, wasm, [{
+				debug: false, expected: 'key3falsekey3key4',
+				sys: { readFile: () => slotOwners, readBytes: () => new Uint8Array() },
+			}]));
+	slotCase('sparse slots transfer nested record owners', slotOwners, 'key3falsekey3key4');
+	slotCase('sparse slots move strings between allocations', `put = <T>(b: var Slots<T>, i: Int32, v: own T) { set(b,i,v) };
+move = <T>(a: var Slots<T>, i: Int32): own T { extract(a,i) };
+make = (n: Int32): own String { 'abc\${n}' };
+main {
+ a = Slots<String>(19);
+ b = Slots<String>(13);
+ put(a,17,make(5));
+ put(a,16,make(6));
+ set(a,17,make(7));
+ set(b,11,move(a,17));
+ get(a,16) >> out;
+ occupied(a,17) >> out;
+ get(b,11) >> out;
+ unset(b,11);
+ unset(b,11);
+ set(b,11,extract(a,16));
+ get(b,11) >> out
+}
+`, 'abc6falseabc7abc6');
+	for (const index of [-1, 0, 1, 2])
+		slotCase(`sparse slots reject invalid dynamic read ${index}`, `
+			read = (b:Slots<Int32>,i:Int32):Int32 { get(b,i) };
+			main { b=Slots<Int32>(2); set(b,1,7); extract(b,1) >> out; read(b,${index}) >> out }`);
+	slotCase('sparse slots trap on dynamic extraction from a vacancy', `
+		remove = (b:var Slots<String>,i:Int32):own String { extract(b,i) };
+		main { b=Slots<String>(1); remove(b,0) >> out }`);
+	for (const size of [-1, 2147483647])
+		slotCase(`sparse slots reject invalid dynamic capacity ${size}`, `
+			make = (n:Int32):own Slots<Int64> { Slots<Int64>(n) };
+			main { make(${size}) >> capacity >> out }`);
 
 	slotCase('String get preserves positional binding for carried records', `
 		main {

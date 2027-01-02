@@ -2,7 +2,7 @@ import { floatAllocations, floatBenchmark, floatCases, floatIterations, floatTok
 import { binaryBenchmark, binaryCases, binaryIterations, binaryLabels } from './test-binary.js';
 import { integerBenchmark, integerCases, iterations, literals } from './test-integer.js';
 import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from './test-utf8.js';
-import { recordPipeCases } from './test-record-pipe.js';
+import { recordPipeCases, slotOwners } from './test-record-pipe.js';
 import { conversionCases } from './test-conversions.js';
 import { highlight as createHighlight } from './highlight.js';
 import { spec } from './test-api.js';
@@ -6927,6 +6927,34 @@ main { show([i=[x=1,y=2],z=0]) >> out }`);
 				a.equal(output, '100000');
 			}
 		}
+	});
+
+	s.test('sparse slots and dense buffers evaluate shared guard aliases once per assumption', (a: TestApi) => {
+		const chain = Array.from({ length: 30 }, (_, i) =>
+			`x${i+1}=x${i} && x${i}; x${i+1} >> out;`).join(' ');
+		for (const type of ['Slots', 'Buffer']) {
+			const result = Program().compile(`run=(flag:Bool) {
+				b=${type}<Int32>(1); x0=flag; x0 >> out; ${chain}
+				x30 ? set(b,0,1) : set(b,0,2); get(b,0) >> out
+			}; main { run(true) }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+		}
+	});
+
+	s.test('sparse slots transfer nested owners and release only live elements', (a: TestApi) => {
+		const { bytes, errors } = Program().compile(slotOwners);
+		a.equalValues(errors, []);
+		a.assert(bytes);
+		let output = '';
+		const { exports: { memory, main, __alloc } } = instantiateWasm(withAllocationProbe(bytes, false, true), chunk => { output += chunk; });
+		a.assert(typeof main === 'function' && typeof __alloc === 'function');
+		const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+		counters[3] = Number(__alloc(16));
+		counters[1] = 0;
+		main();
+		a.equal(output, 'key3falsekey3key4');
+		a.equal(counters[2], counters[1]);
 	});
 
 	s.test('record pipe stages move array owners once and drop the remaining fields', (a: TestApi) => {
@@ -14363,6 +14391,158 @@ export target = (): Int32 { 0 }`,
 			src: `main { sqrt(4) }`,
 			expected: 'No matching overload',
 		});
+	});
+
+	h('Sparse slots', ({ testBlock, compileError, runtimeTrap, memoryLimit, modules }) => {
+		modules({
+			p: 'Borrow origins survive recursive generic slot reads across modules.',
+			files: {
+				'/read.gb': 'export read=<T>(b:Slots<T>,i:Int32):T { i==0 ? get(b,0) : read(b,i-1) };',
+				'/main.gb': `(read) = @.read;
+main { b=Slots<String>(3); set(b,0,'a'); v=read(b,2); unset(b,0); v >> out }`,
+			},
+			entry: '/main.gb',
+			errors: 'overlaps live element borrow',
+		});
+		compileError({
+			src: "main { b=Slots<String>(1); set(b,0,'a'); a=Slots<String>(1); set(a,0,get(b,0)) }",
+			expected: 'cannot move borrowed result',
+		});
+		memoryLimit('main { b=Slots<Int64>(32768); capacity(b) >> out }', 2);
+		for (const [element, actual] of [['V', 'Int32'], ['Slots<V> ', 'Slots<Int32> ']]) compileError({
+			src: `type V=Int32 | String; f=(b:Slots<${element}>) { capacity(b) >> out };
+main { b=Slots<${actual}>(1); f(b) }`,
+			expected: 'not assignable',
+		});
+		compileError({
+			src: 'main { r=[b=Slots<Int32>(1)]; get(r.b,0) >> out }',
+			expected: 'requires a live slot',
+		});
+		testBlock({
+			p: 'Slots start vacant. Occupancy is independent of the value, and extraction leaves a reusable vacancy.',
+			src: `#test {
+	b = Slots<Int32>(17);
+	equal(capacity(b),17);
+	equal(occupied(b,8),false);
+	set(b,8,0);
+	set(b,9,7);
+	equal(occupied(b,8),true);
+	equal(extract(b,8),0);
+	equal(occupied(b,8),false);
+	unset(b,8);
+	set(b,8,42);
+	equal(get(b,8),42);
+	equal(get(b,9),7)
+}
+export target = (): Int32 { 0 }`,
+			out: [],
+		});
+		for (const [body, expected] of [
+			['get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,7); x=false || extract(b,0)==7; x >> out; get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,7); x=true && extract(b,0)==7; x >> out; get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,7); x=false ? 0 : extract(b,0); x >> out; get(b,0) >> out', 'requires a live slot'],
+			['occupied(b,0) ? set(b,0,7) : set(b,1,7); get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,7); occupied(b,0) ? unset(b,0) : unset(b,1); get(b,0) >> out', 'requires a live slot'],
+			['x=[b,0] >> occupied; x ? set(b,0,7) : set(b,1,7); get(b,0) >> out', 'requires a live slot'],
+			['capacity(b)==0 ? set(b,0,7) : set(b,1,7); get(b,0) >> out', 'requires a live slot'],
+			['capacity(b)>0 ? set(b,1,7) : set(b,0,7); get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,7); x=extract(b,0)+1; x >> out; get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,7); x=[n=1+extract(b,0)]; x.n >> out; get(b,0) >> out', 'requires a live slot'],
+			['set(b,1,1); get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,1); extract(b,0) >> out; get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,1); unset(b,0); extract(b,0) >> out', 'requires a live slot'],
+			['set(b,0,1); [b,0] >> extract >> out; get(b,0) >> out', 'requires a live slot'],
+			['set(b,0,1); a=Slots<Int32>(1); set(a,0,extract(b,0)); get(b,0) >> out', 'requires a live slot'],
+			['set(b,capacity(b),0)', 'less than slot capacity'],
+			['[b,3] >> get >> out', 'less than slot capacity'],
+			['r=[pair=[items=Slots<Int32>(1),offset=3]]; r.pair >> occupied >> out', 'less than slot capacity'],
+			['r=[pair=[items=Slots<Int32>(1),offset=0]]; r.pair >> get >> out', 'requires a live slot'],
+			['p=[items=Slots<Int32>(2),offset=1,value=7]; p >> set; get(p.items,0) >> out', 'requires a live slot'],
+			['pair=[b,3]; pair >> occupied >> out', 'less than slot capacity'],
+			['pair=[b,0]; pair >> get >> out', 'requires a live slot'],
+			['pair=[b,3]; pair >> extract >> out', 'less than slot capacity'],
+			['occupied(b,0-1) >> out', 'non-negative'],
+			["set(b,1,'bad')", 'not assignable'],
+			['dense(b)', 'not assignable'],
+			['length(b) >> out', 'no dense length'],
+			['b >> length >> out', 'no dense length'],
+		] as const) compileError({
+			src: `dense = (a:Buffer<Int32>) { length(a) >> out }; main { b=Slots<Int32>(3); ${body} }`, expected,
+		});
+		for (const mutation of ["set(b,0,'b')", 'unset(b,0)', 'extract(b,0) >> out', '[b,0] >> extract >> out'])
+			compileError({
+				src: `main { b=Slots<String>(3); set(b,0,'a'); v=get(b,0); ${mutation}; v >> out }`,
+				expected: 'overlaps live element borrow',
+			});
+		compileError({
+			src: "main { b=Slots<String>(2); set(b,0,'x'); v=[b,0] >> get; unset(b,0); v >> out }",
+			expected: 'overlaps live element borrow',
+		});
+		compileError({
+			src: "f=(b:Slots<String>) { [b,0] >> extract >> out }; main { b=Slots<String>(1); set(b,0,'x'); f(b) }",
+			expected: 'cannot mutably borrow shared binding',
+		});
+		compileError({
+			src: 'make=<T>(x:T):own Slots<T> { Slots<T>(300000000) }; main { make(Int64(1)) >> capacity >> out }',
+			expected: 'Slots capacity',
+		});
+		compileError({
+			src: "main { b=Slots<String>(1); set(b,0,'hi'); pair=[b,0]; v=pair >> get; pair >> extract >> out; v >> out }",
+			expected: 'overlaps live element borrow',
+		});
+		compileError({
+			src: 'main { b=Slots<Int64>(1); pair=[b,300000000]; pair >> occupied >> out }',
+			expected: 'less than slot capacity',
+		});
+		compileError({
+			src: `clear=(i:Int32,b:var Slots<String>):Void { unset(b,i) }; main { p=[1,Slots<String>(2)]; set(p.1,1,'a'); v=get(p.1,1); p >> clear; v >> out }`,
+			expected: 'overlaps live element borrow',
+		});
+		compileError({
+			src: `main { p=[1,Slots<String>(2)]; set(p.1,1,'a'); v=get(p.1,1); p >> (i:Int32,b:var Slots<String>) { unset(b,i) }; v >> out }`,
+			expected: 'overlaps live element borrow',
+		});
+		compileError({
+			src: `main { p=[i=1,items=Slots<String>(2),b=Slots<String>(2)]; set(p.items,1,'a'); v=get(p.items,1); p >> (i:Int32,b:var Slots<String>,c:Slots<String>) { unset(b,i) }; v >> out }`,
+			expected: 'overlaps live element borrow',
+		});
+		compileError({
+			src: `move=(a:var Slots<Int32>,b:var Slots<Int32>) { set(b,0,extract(a,0)) }; main { p=[a=Slots<Int32>(1),b=Slots<Int32>(1)]; set(p.a,0,7); move(p.a,p.a) }`,
+			expected: 'overlaps another argument',
+		});
+		for (const condition of ['1<2', '2<=2', '2>1', '2>=2', '1==1', '1!=2', 'true==true', 'capacity(b)==1', '(b >> capacity)+1==2'])
+			compileError({
+				src: `main { b=Slots<Int32>(1); set(b,0,7); x=(${condition}) && extract(b,0)==7; x >> out; get(b,0) >> out }`,
+				expected: 'requires a live slot',
+			});
+		compileError({
+			src: 'main { b=Slots<Int32>(1); set(b,0,7); a=Array<Int32>(1); set(a,0,1); x=(length(a)==1) && extract(b,0)==7; x >> out; get(b,0) >> out }',
+			expected: 'requires a live slot',
+		});
+		for (const choice of [
+			'occupied(b,0) ? extract(b,0) : 0',
+			'!occupied(b,0) ? 0 : extract(b,0)',
+			'(occupied(b,0)==true) ? extract(b,0) : 0',
+			'(false!=occupied(b,0)) ? extract(b,0) : 0',
+			'(occupied(b,0) && true) ? extract(b,0) : 0',
+			'(occupied(b,0) ? false : true) ? 0 : extract(b,0)',
+		])
+			compileError({
+				src: `read=(b:var Slots<Int32>):Int32 { x=${choice}; next x+get(b,0) }; main { b=Slots<Int32>(1); read(b) >> out }`,
+				expected: 'requires a live slot',
+			});
+		compileError({
+			src: `read=(b:var Slots<Int32>):Int32 { unset(b,1); x=(occupied(b,0) && !occupied(b,1)) ? extract(b,0) : 0; next x+get(b,0) }; main { b=Slots<Int32>(2); read(b) >> out }`,
+			expected: 'requires a live slot',
+		});
+		for (const signature of ['(b:Slots<Int64>)', '<T>(b:Slots<T>)'])
+			compileError({
+				src: `f=${signature}:Bool { occupied(b,264305676) }; main { f(Slots<Int64>(1)) >> out }`,
+				expected: 'less than slot capacity',
+			});
+		compileError({ src: 'main { Slots<Int64>(2147483647) >> capacity >> out }', expected: 'Slots capacity' });
+		runtimeTrap({ src: 'read = (b:Slots<Int32>,i:Int32):Int32 { get(b,i) }; main { read(Slots<Int32>(1),0) >> out }' });
 	});
 
 	h(

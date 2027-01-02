@@ -153,7 +153,7 @@ utf8 = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool { utf8PrefixEnd(b,i,end) =
 copy = (b: var Buffer<Uint8>, dest: Int32, src: Int32, n: Int32) {
 	loop >> (j: Int32) { j >= n ? break; set(b,dest + j,get(b,src + j)) }
 };
-extract = (b: Buffer<Uint8>, src: Int32, n: Int32): own Buffer<Uint8> {
+copyPayload = (b: Buffer<Uint8>, src: Int32, n: Int32): own Buffer<Uint8> {
 	dst = Buffer<Uint8>(n);
 	loop >> (j: Int32) { j >= n ? break; set(dst,j,get(b,src + j)) };
 	next dst
@@ -206,7 +206,7 @@ deliver = (s: var Sessions, i: Int32, kind: Int32, start: Int32, n: Int32, now: 
 	save(s,i,kindIndex,0);
 	next read(s,i,phaseIndex) == closingPhase ? ready(i) : (now >> Float64: own Result {
 		set(s.deadlines,i,$ + Float64(s.timeout));
-		next Message([binary=kind == 2,data=extract(s.data,start,n)])
+		next Message([binary=kind == 2,data=copyPayload(s.data,start,n)])
 	})
 };
 validate = (s: var Sessions, q: var Loop, i: Int32, kind: Int32, start: Int32, n: Int32, fin: Bool, now: Float64): own Result {

@@ -1,3 +1,21 @@
+export const slotOwners = `type Item = [name:String, id:Int32];
+type Row = [n:Int32, item:Item];
+make = (i:Int32): own Row { [n=i, item=[name='key\${i}',id=i]] };
+move = <T>(b:var Slots<T>,i:Int32):own T { extract(b,i) };
+exercise = ():Void {
+ a=Slots<Row>(17); b=Slots<Row>(11);
+ set(a,16,make(1)); set(a,8,make(2)); set(a,16,make(3));
+ get(a,16).item.name >> out;
+ x=move(a,16); set(a,9,x);
+ occupied(a,16) >> out;
+ set(b,10,extract(a,9)); set(a,9,make(4));
+ unset(a,8); unset(a,8);
+ get(b,10).item.name >> out;
+ get(a,9).item.name >> out
+};
+main { exercise() }
+`;
+
 export function recordPipeCases(direct = false) {
 	const pair = `
 type Pair<T> = [x:Array<Array<T> >,y:Array<Int32>];`;
@@ -60,15 +78,15 @@ takePair = (m:own Pair<String>):Void { get(get(m.x,0),0) >> out; get(m.y,0) >> o
 main { a=Pair<String>([x=${x},y=push(Array<Int32>(1),7)]); a >> growPair >> takePair }`, expected: 'abc17' })),
 		{ source: grow + `main { b=growPair(${x},Array<Int32>(1)); ${reuse} }`, expected: 'def2abc1' },
 		{ source: pair + `
-extract = (x:own Array<Array<String> >,y:own Array<Int32>):own Array<Int32> { get(get(x,0),0) >> out; next y };
-main { a=Pair<String>([x=${x},y=push(Array<Int32>(1),7)]); a >> extract >> length >> out }`, expected: 'abc11' },
+selectRight = (x:own Array<Array<String> >,y:own Array<Int32>):own Array<Int32> { get(get(x,0),0) >> out; next y };
+main { a=Pair<String>([x=${x},y=push(Array<Int32>(1),7)]); a >> selectRight >> length >> out }`, expected: 'abc11' },
 		{ source: pair + `
-extract = (x:own Array<Array<String> >,y:own Array<Int32>):own Array<Int32> { get(get(x,0),0) >> out; next y };
-main { xs=${x}; ys=push(Array<Int32>(1),7); [x=xs,y=ys] >> extract >> length >> out }`, expected: 'abc11' },
+selectRight = (x:own Array<Array<String> >,y:own Array<Int32>):own Array<Int32> { get(get(x,0),0) >> out; next y };
+main { xs=${x}; ys=push(Array<Int32>(1),7); [x=xs,y=ys] >> selectRight >> length >> out }`, expected: 'abc11' },
 		{ source: pair + `
-extract = (x:own Array<Array<String> >,y:own Array<Int32>):own Array<Int32> { get(get(x,0),0) >> out; next y };
+selectRight = (x:own Array<Array<String> >,y:own Array<Int32>):own Array<Int32> { get(get(x,0),0) >> out; next y };
 finish = (x:own Array<Int32>,n:Int32=1):Void { get(x,0) >> out; n >> out };
-main { a=Pair<String>([x=${x},y=push(Array<Int32>(1),7)]); a >> extract >> finish }`, expected: 'abc171' },
+main { a=Pair<String>([x=${x},y=push(Array<Int32>(1),7)]); a >> selectRight >> finish }`, expected: 'abc171' },
 		{ source: pair + `
 mixed = (y:Array<Int32>,x:own Array<Array<String> >):Void {
 	z=transfer(x,Array<Array<String> >(16)); get(y,0) >> out; get(get(z,0),0) >> out
