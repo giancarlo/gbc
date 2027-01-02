@@ -1,5 +1,6 @@
 import { integerBenchmark, integerCases, iterations, literals } from '../compiler/test-integer.js';
 import { throws } from 'node:assert/strict';
+import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from '../compiler/test-utf8.js';
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -819,6 +820,61 @@ main { lib.value() >> out }`);
 			a.equal(execFileSync(join(cwd, 'safe/source'), { encoding: 'utf8' }), '42');
 		} finally {
 			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	s.test('UTF-8 validation, construction, slicing and recovery across targets', a => {
+		checkTargets(a, utf8Cases, utf8Expected);
+	});
+
+	s.test('UTF-8 compatible conversion preserves exact Array constructor calls and interpolation', a => {
+		checkTargets(a, `extend String (a: Array<Uint8>): own String { 'array' };
+main {
+	a = push(Array<Uint8>(4),Uint8(65));
+	String(a) >> out; '\${a}' >> out;
+	b = Buffer<Uint8>(1); set(b,0,Uint8(66));
+	String(b) >> String { $ >> out } | InvalidUtf8 { 'bad' >> out }
+}`, 'arrayarrayB');
+	});
+
+	s.test('UTF-8 benchmark: native', (a: TestApi) => {
+		const directory = mkdtempSync(join(process.cwd(), '.gbc-utf8-'));
+		try {
+			const { errors, ir } = Program().compile(utf8Benchmark, { target: 'llvm' });
+			a.equalValues(errors, []);
+			a.assert(ir);
+			const native = nativeToolchain(process.platform, process.arch);
+			const object = join(directory, 'program.o'), artifact = join(directory, 'program');
+			const wrapper = join(directory, 'benchmark.c');
+			compileObject(ir.replace(/@(calloc|free|write|isatty)\b/g, '@test$1'), '-mtriple=' + native.target, object);
+			writeFileSync(wrapper, `#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+static int allocations, live;
+static struct timespec start;
+void *testcalloc(size_t n, size_t size) { allocations++; live++; return calloc(n,size); }
+void testfree(void *p) { live--; free(p); }
+int testisatty(int fd) { return 1; }
+long testwrite(int fd, const char *bytes, size_t size) {
+	struct timespec end;
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	if (size != 1 || *bytes == '!') abort();
+	if (*bytes != 'v') {
+		if (*bytes == 'e' && live) abort();
+		printf("%.6f %d\\n", (end.tv_sec-start.tv_sec)*1000.0 + (end.tv_nsec-start.tv_nsec)/1e6, allocations);
+	}
+	allocations = 0;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	return 1;
+}`);
+			execFileSync(native.command, [...native.args, object, wrapper, '-o', artifact]);
+			const rows = execFileSync(artifact, { encoding: 'utf8' }).trim().split('\n');
+			reportUtf8('native', rows.map(row => row.split(' ').map(Number)), (ok, message) => {
+				a.log(message);
+				a.ok(ok, message);
+			});
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
 		}
 	});
 

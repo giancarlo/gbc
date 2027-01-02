@@ -917,7 +917,7 @@ function compatibleElements(to: Type, from: Type) {
 	return canAssign(to, from) && (to === from || !hasHandle(to) && !hasHandle(from) || sameElementStorage(to, from));
 }
 
-function canAssign(to: Type, a: Type): boolean {
+export function canAssign(to: Type, a: Type): boolean {
 	if (to === a) return true;
 	if (a.components?.some(c => !hasHandle(a) && canAssign(to, c))) return true;
 	if (to.kind === 'function' && a.kind === 'function')
@@ -941,7 +941,7 @@ function canAssign(to: Type, a: Type): boolean {
 	return canAssignData(to, a);
 }
 
-function sameType(a: Type, b: Type): boolean {
+export function sameType(a: Type, b: Type): boolean {
 	if (a === b) return true;
 	if (a.kind === 'type' && a.family === 'data' && b.kind === 'type' && b.family === 'data')
 		return sameRecordApplication(a, b);
@@ -1486,6 +1486,10 @@ export function createSemanticContext(
 	function callReturnType(node: NodeMap['call']): Type | undefined {
 		const constructor = bufferCtorType(node) ?? scalarCtorType(node);
 		if (constructor) return constructor;
+		if (node.children[0].kind === 'typeident') {
+			const result = resolveConstructor?.(node, resolver)?.returnType;
+			if (result?.kind === 'type' && result.family === 'union') return result;
+		}
 		const fn = resolveFunctionType(node.children[0]);
 		const target = fn ? selectCallFunction(fn, node.children[1]) ?? fn : undefined;
 		return target ? resolveCallReturn(target, callArgumentTypes(target, node.children[1])) : resolveReturnType(node.children[0]);

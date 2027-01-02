@@ -77,24 +77,28 @@ export function interpolationErrors(root: Node, { conflicts }: LinkedBorrows): C
  */
 export function checker({
 	linkedBorrows,
+	checkedConstructor,
+	sliceSymbol,
 	outputSymbol,
 	root,
 	linkedRoot = root,
 	errors,
 }: {
 	linkedBorrows?: LinkedBorrows;
+	checkedConstructor?: (target: Symbol) => { input: Type; success: Type; failure: Type } | undefined;
+	sliceSymbol?: Symbol;
 	outputSymbol?: Symbol;
 	root: Node;
 	linkedRoot?: Node;
 	errors: CompilerError[];
 }) {
-	const { findRecordArm } = createCtorLookup(linkedRoot);
+	const { findCallArm, findCtorArm } = createCtorLookup(linkedRoot);
 	const borrows = linkedBorrows ?? new LinkedBorrows();
 	const { conflicts, stages, stageSources, stageInputs } = borrows;
 	const nestedStageInputs = new Map<NodeMap['fn'], NodeMap['$']>();
 	function resolveConstructor(call: NodeMap['call'], resolve: (node: Node) => Type): SymbolMap['function'] | undefined {
 		const [callee, args] = call.children;
-		if (callee.kind === 'typeident') return findRecordArm(resolve(callee), args, semantic, resolve)?.symbol;
+		if (callee.kind === 'typeident') return findCallArm(resolve(callee), args, semantic, resolve)?.symbol;
 	}
 	const semantic = createSemanticContext(false, undefined, stageInputs, resolveConstructor);
 	const {
@@ -379,11 +383,17 @@ export function checker({
 		return a.root === b.root && a.path === b.path;
 	}
 
-	function constantLength(value: Node, source: Node | undefined) {
+	function literalBytes(value: Node, source: Node | undefined) {
 		const type = resolver(value);
 		const raw = source?.kind === 'string' ? (source.value ?? text(source)).slice(1, -1)
 			: type.kind === 'type' && type.family === 'literal' && typeof type.value === 'string' ? type.value : undefined;
-		if (raw !== undefined) return new TextEncoder().encode(decodeEscapes(raw, source ?? value)).length;
+		if (raw !== undefined) return new TextEncoder().encode(decodeEscapes(raw, source ?? value));
+	}
+
+	function constantLength(value: Node, source: Node | undefined) {
+		const bytes = literalBytes(value, source);
+		if (bytes) return bytes.length;
+		const type = resolver(value);
 		if (!isTypeParam(type) && !hasUnresolvedType(type)) return staticLength(type);
 	}
 
@@ -458,6 +468,32 @@ export function checker({
 		if (!samePath(buffer, measured)) return false;
 		if (measure.op === 'capacity') return true;
 		return measure.op === 'length' && (source === index || arrayBounds(buffer, at, source.end).limit <= arrayBounds(measured, source.end).minimum);
+	}
+
+	const sliceType = sliceSymbol?.kind === 'function' ? sliceSymbol : sliceSymbol?.type;
+	const stringSlice = sliceType?.kind === 'function' ?
+		sliceType.overloads?.find(arm => arm.parameters?.[0]?.type === BT.String) : undefined;
+
+	function checksByteOffsets(fn: SymbolMap['function']) {
+		return fn === stringSlice || isStringRead(fn);
+	}
+
+	function checkStringSlice(value?: Node, start?: Node, end?: Node) {
+		if (!value || !start || !end) return;
+		const bytes = literalBytes(value, initializer(value));
+		const left = indexBounds(start), right = indexBounds(end);
+		for (const [label, node, bounds] of [['start', start, left], ['end', end, right]] as const) {
+			if (!bounds) continue;
+			if (bounds.limit < 0) return error(`slice ${label} must be non-negative`, node);
+			if (!bytes) continue;
+			if (bounds.minimum > bytes.length)
+				return error(`slice ${label} exceeds String byte length ${bytes.length}`, node);
+			const byte = bytes[bounds.minimum];
+			if (bounds.minimum === bounds.limit && byte !== undefined && (byte & 192) === 128)
+				return error(`slice ${label} must be a UTF-8 scalar boundary`, node);
+		}
+		if (left && right && left.minimum > right.limit)
+			error('slice start must not exceed end', start);
 	}
 
 	function checkStringIndex(value?: Node, index?: Node) {
@@ -589,6 +625,7 @@ export function checker({
 			return;
 		}
 		argTypes.forEach((_, i) => recordGrowth(chosen, argNodes[i], i, argNodes[1], node));
+		if (chosen === stringSlice) checkStringSlice(argNodes[0], argNodes[1], argNodes[2]);
 		if (isStringRead(chosen)) checkStringIndex(argNodes[0], argNodes[1]);
 		if (isUnset(chosen))
 			checkUnset(argTypes[0], argNodes[0], argNodes[1], node);
@@ -733,7 +770,30 @@ export function checker({
 			);
 	}
 
+	function checkTextConversion(node: Node, resolve: typeof resolver) {
+		if (node.kind === 'interp') {
+			for (const hole of node.children) {
+				const input = resolve(hole);
+				if (input.kind !== 'type' || input.family !== 'buffer') continue;
+				const result = findCtorArm(BT.String.name, input, symbol => symbol.type ?? BT.Unknown)?.symbol.returnType;
+				if (result?.kind === 'type' && result.family === 'union')
+					error('Use String(bytes) and handle InvalidUtf8 before interpolation', hole);
+			}
+		}
+		if (node.kind !== 'call') return;
+		const [callee, args] = node.children;
+		if (callee.kind !== 'typeident' || callee.symbol.type !== BT.String || !args) return;
+		const first = argumentNodes(args)[0];
+		const input = first && resolve(itemValue(first));
+		if (input?.kind !== 'type' || input.family !== 'buffer' || isTypeParam(input.elem)) return;
+		const arm = resolveConstructor(node, resolve);
+		if (!arm) return error('String requires a single Buffer<Uint8> for UTF-8 decoding', args);
+		for (const diagnostic of bindCallArguments(arm.parameters ?? [], [args]).errors)
+			error(diagnostic.message, diagnostic.position ?? node);
+	}
+
 	function checkCtorOperands(node: Node, resolve: typeof resolver, threadStage: boolean, template = false) {
+		if (!threadStage) checkTextConversion(node, resolve);
 		if (node.kind !== 'call') return;
 		const [callee, args] = node.children;
 		if (callee.kind !== 'typeident' || callee.symbol === BufferSymbol) return;
@@ -1105,9 +1165,11 @@ export function checker({
 		return checkFunctionCall(node, fn, threadArgCount);
 	}
 
-	function stringIndexMismatch(types: Type[], bindingError?: string) {
+	function stringIndexMismatch(fn: SymbolMap['function'], types: Type[], bindingError?: string) {
 		if (!types[0] || !canAssign(BT.String, types[0])) return;
 		if (bindingError) return bindingError;
+		if (fn === stringSlice && types.slice(1).some(type => !canAssign(BT.Int32, type)))
+			return 'String slice requires Int32 start and end byte offsets';
 		if (types[1] && !canAssign(BT.Int32, types[1]))
 			return 'String get requires an Int32 byte index';
 	}
@@ -1116,14 +1178,14 @@ export function checker({
 		const args = node.children[1];
 		const chosen = selectCallFunction(fn, args, resolve);
 		if (chosen && chosen !== fn) return chosen;
-		const read = fn.overloads?.find(isStringRead);
+		const read = fn.overloads?.find(checksByteOffsets);
 		if (chosen && !read) return chosen;
 		const raw = argumentNodes(args);
 		if (fn.overloads?.some(arm => arm.typeParams?.length || arm.returnOwnership !== fn.returnOwnership) && fn.overloads.some(arm => {
 			const bound = bindCallArguments(arm.parameters ?? [], raw);
 			return !bound.errors.length && bound.arguments.some(arg => arg && hasUnresolvedType(resolve(arg)));
 		})) return;
-		const mismatch = read && stringIndexMismatch(callArgumentTypes(read, args, resolve),
+		const mismatch = read && stringIndexMismatch(read, callArgumentTypes(read, args, resolve),
 			bindCallArguments(read.parameters ?? [], raw).errors[0]?.message);
 		error(mismatch ?? `No matching overload for ${fn.name ?? '?'}(${raw.map(arg => typeToStr(resolve(itemValue(arg)))).join(', ')})`, node);
 	}
@@ -1217,6 +1279,7 @@ export function checker({
 			if (!stage || stage.kind !== 'call') continue;
 			const spreadCarrier = i === 1;
 			const call = checkedThreadCall(stage, carrier, spreadCarrier, resolve, deferredOwnership);
+			checkTextConversion(call, resolveType);
 			const until = unconditional.get(node);
 			if (until) unconditional.set(call, until);
 			const threadArgCount = spreadCarrier ? input.modes.length : 1;
@@ -1291,7 +1354,7 @@ export function checker({
 			moveSpecializations.add(resolve);
 			return checkMutableCallArgs(fn, node, args, threadArgCount, false, resolve);
 		}
-		if (fn.parameters?.some(param => param.ownership === 'own') && deferredCallResult(node))
+		if ((fn.returnOwnership === 'own' || fn.parameters?.some(param => param.ownership === 'own')) && deferredCallResult(node))
 			moveSpecializations.add(resolve);
 		const stage = deferredStageCalls.get(node);
 		const checkOverlap = stage || (!threadArgCount && !inlineCalls.has(node) && fn.parameters?.some(param => param.ownership === 'var') &&
@@ -3285,7 +3348,7 @@ export function checker({
 			const [source, stage] = node.children;
 			if (source && stage) {
 				const input = pipeSourceType(source, resolver(source));
-				if (pipeStageFn(stage)?.overloads?.some(isStringRead)) checkPipeInput(stage, input, source);
+				if (pipeStageFn(stage)?.overloads?.some(checksByteOffsets)) checkPipeInput(stage, input, source);
 				else recordPipeGrowth(stage, input, source);
 			}
 		}
@@ -3295,7 +3358,7 @@ export function checker({
 	function checkStageSlot(node: NodeMap['call']) {
 		const fn = effectiveCallFunction(node);
 		if (!fn?.parameters) return;
-		const checked = isUnset(fn) || isStringRead(fn);
+		const checked = isUnset(fn) || checksByteOffsets(fn);
 		if (!checked && !fn.parameters.some(param => param.ownership === 'var')) return;
 		const args = node.children[1];
 		const bound = bindCallArguments(fn.parameters, argumentNodes(args));
@@ -3489,8 +3552,8 @@ export function checker({
 	}
 
 	function pipeOverloadError(arms: SymbolMap['function'][], stage: Node, input: ResolvedType, source?: Node) {
-		const read = arms.find(isStringRead);
-		const indexError = read && stringIndexMismatch(semantic.pipeArgumentTypes(input, read),
+		const read = arms.find(checksByteOffsets);
+		const indexError = read && stringIndexMismatch(read, semantic.pipeArgumentTypes(input, read),
 			bindPipeArguments(read, stage, input, source).message);
 		if (indexError) return indexError;
 		let mismatch: string | undefined;
@@ -3519,7 +3582,7 @@ export function checker({
 			return pipeOverloadError(overloads, stage, input, source) ??
 				(overloads.some(genericRecordParameter) ? 'No matching overload for this pipeline stage' : undefined);
 		}
-		if (match.flags & Flags.Intrinsic && match.name === 'get')
+		if (match === stringSlice || (match.flags & Flags.Intrinsic && match.name === 'get'))
 			return checkPipeArguments(match, stage, input, source, resolve);
 		if (usesTupleDefaults(input, match.parameters))
 			return checkPipeArguments(match, stage, input, source, resolve, true);
@@ -3539,7 +3602,7 @@ export function checker({
 			? bound.arguments.map((arg, i) => arg && (bound.defaulted.includes(i) || !supplied[i]) ? resolve(arg) : supplied[i] ?? BT.Unknown)
 			: supplied;
 		if (types.some(isTypeParam)) return;
-		const args = bound?.arguments ?? (source && isStringRead(fn)
+		const args = bound?.arguments ?? (source && checksByteOffsets(fn)
 			? semantic.stageArguments(source, input, fn.parameters).args : []);
 		checkCallArgs(fn, types, stage, args, resolve, defaultsOnly ? bound?.defaulted : undefined);
 	}
@@ -3905,6 +3968,30 @@ export function checker({
 		checkEach(node.children);
 	}
 
+	function checkExtension(node: NodeMap['extend']) {
+		check(node.children[1]);
+		const target = node.children[0].symbol;
+		if (target.kind === 'function') {
+			checkDispatch(target, node);
+			return;
+		}
+		const armSym = resolver(node.children[1]);
+		const targetName = text(node.children[0]);
+		if (armSym.kind !== 'function') return;
+		const rt = armSym.returnType;
+		const input = armSym.parameters?.[0];
+		const contract = checkedConstructor?.(target);
+		const checked = contract && input?.type && sameType(input.type, contract.input) &&
+			armSym.parameters?.length === 1 && input.ownership === 'borrow' &&
+			armSym.returnOwnership === 'own' && rt?.kind === 'type' && rt.family === 'union' &&
+			rt.members.length === 2 && rt.members.includes(contract.success) && rt.members.includes(contract.failure);
+		if (rt?.kind === 'type' && rt.name !== targetName && !checked)
+			error(
+				`constructor arm must return ${targetName}`,
+				node,
+			);
+	}
+
 	function check(node: Node): void {
 		switch (node.kind) {
 			case 'root':
@@ -3937,24 +4024,8 @@ export function checker({
 				}
 				return;
 			}
-			case 'extend': {
-				check(node.children[1]);
-				const target = node.children[0].symbol;
-				if (target.kind === 'function') {
-					checkDispatch(target, node);
-					return;
-				}
-				const armSym = resolver(node.children[1]);
-				const targetName = text(node.children[0]);
-				const rt =
-					armSym.kind === 'function' ? armSym.returnType : undefined;
-				if (rt?.kind === 'type' && rt.name !== targetName)
-					error(
-						`constructor arm must return ${targetName}`,
-						node,
-					);
-				return;
-			}
+			case 'extend':
+				return checkExtension(node);
 			case 'next':
 				return checkNext(node);
 			case 'call':

@@ -1,4 +1,5 @@
 import { integerBenchmark, integerCases, iterations, literals } from './test-integer.js';
+import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from './test-utf8.js';
 import { conversionCases } from './test-conversions.js';
 import { highlight as createHighlight } from './highlight.js';
 import { spec } from './test-api.js';
@@ -9289,6 +9290,52 @@ main {
 		expr({ src: 'false', ast: ':false' });
 	});
 
+	h('UTF-8 strings', ({ compileError }) => {
+		compileError({
+			src: "extend String (b:Buffer<Uint8>): own String | InvalidRange { InvalidRange() }; main {}",
+			expected: 'constructor arm must return String',
+		});
+		for (const [expression, expected] of [
+			["slice('abc',-1,0)", 'non-negative'],
+			["slice('abc',2,1)", 'start must not exceed end'],
+			["slice('',0,1)", 'byte length 0'],
+			["slice('x',false,1)", 'Int32 start and end'],
+			["'é' -> slice(0,1)", 'scalar boundary'],
+			["['🙂',1,4] >> slice", 'scalar boundary'],
+			["slice('\\u{1f642}',0,3)", 'scalar boundary'],
+			["String(Array<Int32>(1))", 'Buffer<Uint8>'],
+			["String(Buffer<Int32>(1))", 'Buffer<Uint8>'],
+			["Buffer<Int32>(1) -> String()", 'Buffer<Uint8>'],
+			["'${Buffer<Uint8>(1)}'", 'handle InvalidUtf8'],
+		] as const)
+			compileError({ src: `main { ${expression} >> out }`, expected });
+	});
+
+	s.test('UTF-8 strings preserve bytes independently and reject malformed input and invalid spans', (a: TestApi) => {
+		a.equal(runBorrowedCall(a, utf8Cases).join(''), utf8Expected);
+	});
+
+	s.test('UTF-8 benchmark: direct Wasm', (a: TestApi) => {
+		const { bytes, errors } = Program().compile(utf8Benchmark);
+		a.equalValues(errors, []);
+		a.assert(bytes);
+		const rows: number[][] = [];
+		let start = 0;
+		const instance = instantiateWasm(withAllocationProbe(bytes), marker => {
+			const end = performance.now();
+			const counters = new Uint32Array(instance.exports.memory.buffer, probeOffset, 4);
+			if (marker !== 'v') {
+				a.equal(counters[1], counters[2]);
+				rows.push([end - start, counters[1] ?? -1]);
+			}
+			counters.fill(0);
+			start = performance.now();
+		});
+		a.assert(instance.exports.main);
+		instance.exports.main();
+		reportUtf8('direct Wasm', rows, a.ok);
+	});
+
 	h('String byte reads', ({ expr, compileError }) => {
 		expr({
 			p: 'get(String, Int32) returns a Uint8 at a zero-based UTF-8 byte offset.',
@@ -9660,7 +9707,7 @@ b = Buffer<Int32>(1)`,
 			out: ['123'],
 		});
 		expr({
-			p: 'A type used as a call is its constructor — an overload keyed by the type whose arms all return that type. `String(x)` converts a value to its textual form by dispatching on the input type (the former `toString`, now retired).',
+			p: 'A type used as a call is its constructor — an overload keyed by the type whose success type is the constructed type. `String(x)` converts a value to its textual form by dispatching on the input type (the former `toString`, now retired).',
 			src: 'String(true)',
 			ast: '(call typeident :true)',
 			out: ['true'],
@@ -9705,7 +9752,7 @@ b = Buffer<Int32>(1)`,
 			out: ['cold'],
 		});
 		compileError({
-			p: 'Every arm of a type constructor must return that type — `String(x)` always yields a `String` whatever the input — so an arm declaring any other return type is rejected. This is the uniform-return rule, pinned to the type by the constructor’s name.',
+			p: 'A constructor must return its target on success. UTF-8 decoding also reports InvalidUtf8; unrelated result types are rejected.',
 			src: 'type Celsius = Int32; extend String (c: Celsius): Int32 { 0 }; main { String(Celsius(5)) >> out }',
 			expected: 'must return String',
 		});
@@ -14837,6 +14884,25 @@ main { a.ten(4) >> out; b.eleven(4) >> out }`,
 			},
 			entry: '/main.gb',
 			out: ['40', '44'],
+		});
+		modules({
+			p: 'UTF-8 construction and checked String slices retain recoverable errors across bundle boundaries.',
+			bundles: {
+				'/text.gbm': {
+					entry: '/text.gb',
+					files: { '/text.gb': `export decode = (b:Buffer<Uint8>): own String | InvalidUtf8 { String(b) };
+export part = (s:String,i:Int32): own String | InvalidRange { slice(s,i,length(s)) };` },
+				},
+			},
+			files: { '/main.gb': `#importmap { @text = './text.gbm'; }
+(decode,part) = @text;
+main {
+	b=Buffer<Uint8>(1); set(b,0,Uint8(65));
+	decode(b) >> String { $ >> out } | InvalidUtf8 { 'bad' >> out };
+	part('é',1) >> String { $ >> out } | InvalidRange { 'range' >> out }
+}` },
+			entry: '/main.gb',
+			out: ['A','range'],
 		});
 		modules({
 			p: 'Bundled functions can read String bytes through the built-in get overload.',

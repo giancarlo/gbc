@@ -63,7 +63,7 @@ export fill = <T>(a: var Buffer<T>, make: (Int32): own T): var Buffer<T> {
 	next a
 };
 
-export slice = <T>(a: Buffer<T>, start: Int32, end: Int32) {
+export slice = <T>(a: Buffer<T>, start: Int32, end: Int32): { ...T } {
 	loop >> (offset: Int32) {
 		(start < 0 ? 0 : start) + offset >= end ||
 		(start < 0 ? 0 : start) + offset >= length(a)
@@ -335,4 +335,42 @@ external pollHost: (entries: var Buffer<PollEntry>, timeoutMs: Int32): Int32;
 export poll = (entries: var Buffer<PollEntry>, timeoutMs: Int32): own Int32 | Unsupported | Closed | InvalidRange | Interrupted | OutOfMemory | IoError {
 	n = pollHost(entries, timeoutMs);
 	next n >= 0 ? n : n == -4 ? InvalidRange() : n == -6 ? Interrupted() : n == -7 ? OutOfMemory() : handleStatus(n)
+};
+
+type InvalidUtf8 = Error;
+utf8Byte = (b: Buffer<Uint8>, i: Int32): Int32 { Int32(get(b,i)) };
+utf8Width = (c: Int32): Int32 { c < 128 ? 1 : c < 194 ? 0 : c <= 223 ? 2 : c <= 239 ? 3 : c <= 244 ? 4 : 0 };
+utf8Trail = (c: Int32): Bool { c >= 128 && c < 192 };
+utf8Second = (c: Int32, d: Int32): Bool {
+	utf8Trail(d) && (c != 224 || d >= 160) && (c != 237 || d < 160) &&
+	(c != 240 || d >= 144) && (c != 244 || d < 144)
+};
+export utf8PrefixEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
+	c = i == end ? 0 : utf8Byte(b,i);
+	n = utf8Width(c);
+	next i == end ? end : n == 0 || (n > 1 && end - i > 1 && !utf8Second(c,utf8Byte(b,i + 1))) ||
+		(n > 2 && end - i > 2 && !utf8Trail(utf8Byte(b,i + 2))) ||
+		(n == 4 && end - i > 3 && !utf8Trail(utf8Byte(b,i + 3))) ? -1 :
+		end - i < n ? i : utf8PrefixEnd(b,i + n,end)
+};
+
+export validUtf8 = (b: Buffer<Uint8>): Bool { utf8PrefixEnd(b,0,length(b)) == length(b) };
+
+copyText = <T>(source: T, start: Int32, end: Int32): own String {
+	bytes = Buffer<Uint8>(end - start);
+	loop >> (i: Int32) { i >= length(bytes) ? break; set(bytes,i,get(source,start + i)) };
+	next processString(bytes)
+};
+
+extend String (b: Buffer<Uint8>): own String | InvalidUtf8 {
+	validUtf8(b) ? copyText(b,0,length(b)) : InvalidUtf8()
+};
+
+textBoundary = (s: String, i: Int32): Bool {
+	i == length(s) || !utf8Trail(Int32(get(s,i)))
+};
+
+extend slice (s: String, start: Int32, end: Int32): own String | InvalidRange {
+	start < 0 || start > end || end > length(s) || !textBoundary(s,start) || !textBoundary(s,end)
+		? InvalidRange() : copyText(s,start,end)
 };

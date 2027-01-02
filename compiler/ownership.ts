@@ -3,7 +3,7 @@ import { childNodes } from './node.js';
 import type { Node, NodeMap } from './node.js';
 import type { ExpressionContext, ThreadResolution } from './preparation.js';
 import { specializeType, type SpecializationEnvironment } from './specialization.js';
-import { argumentNodes as argListFromCall, bindCallArguments, type createSemanticContext, composes, dataItems, dispatchArms, itemValue, numericConversion, resolveArgNodes } from './semantic.js';
+import { argumentNodes as argListFromCall, bindCallArguments, canAssign, sameType, type createSemanticContext, composes, dataItems, dispatchArms, itemValue, numericConversion, resolveArgNodes } from './semantic.js';
 import { BaseTypes, BufferSymbol, Flags, unifyTypeParam, StackIntrinsic, hasHandle, isCollection, isHeapType, isIntType } from './symbol-table.js';
 import type { OwnershipMode, ResolvedType, Symbol, SymbolMap, Type } from './symbol-table.js';
 
@@ -312,7 +312,8 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			t.family !== 'uint' &&
 			t.family !== 'float' &&
 			t.family !== 'bool' &&
-			t.family !== 'char'
+			t.family !== 'char' &&
+			t.family !== 'buffer'
 		)
 			return false;
 		const arm = findCtorArm('String', t, context);
@@ -345,7 +346,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			return true;
 		const type = typeOf(callee.symbol, context.environment);
 		if (type.kind === 'type' && type.family === 'data') {
-			const arm = findRecordArm(type, args, resolution.semantic, arg => expressionType(arg, context));
+			const arm = findCallArm(type, args, resolution.semantic, arg => expressionType(arg, context));
 			return arm ? fnReturnsOwned(arm.node, context) : hasHandle(type);
 		}
 		if (args && type.kind === 'type' && isIntType(type))
@@ -597,7 +598,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 		return ownableExpr(node, context);
 	}
 
-	const { findCtorArm: lookupCtor, findRecordArm } = resolution.constructors;
+	const { findCtorArm: lookupCtor, findCallArm } = resolution.constructors;
 	function findCtorArm(typeName: string, at: Type, context: ExpressionContext): NodeMap['fn'] | undefined {
 		return lookupCtor(typeName, at, symbol => typeOf(symbol, context.environment));
 	}
@@ -613,7 +614,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			if (flags) return flags;
 		}
 	}
-	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, movedRecordSource, returnedBorrowArguments, ctorAllocsFresh, findCtorArm, findRecordArm };
+	return { initialize: (context: ExpressionContext) => computeDeclaredOwnedInParams(root, context), ownedParameters, ownableExpr, fnReturnsOwned, movedRecordSource, returnedBorrowArguments, ctorAllocsFresh, findCtorArm, findCallArm };
 }
 
 export function createCtorLookup(root: Node) {
@@ -633,12 +634,18 @@ export function createCtorLookup(root: Node) {
 				typeCtorArms.set(nm, arms);
 			}
 
-	function findRecordArm(
+	function findCallArm(
 		target: Type,
 		args: Node | undefined,
 		semantic: ConstructorResolution,
 		resolve: (node: Node) => Type,
 	): { node: NodeMap['fn']; symbol: SymbolMap['function'] } | undefined {
+		if (target === BaseTypes.String && args && args.kind !== ',') {
+			const input = resolve(itemValue(args));
+			if (input.kind !== 'type' || input.family !== 'buffer') return;
+			const node = findCtorArm(target.name, input, symbol => symbol.type ?? BaseTypes.Unknown);
+			return node && { node, symbol: node.symbol };
+		}
 		if (target.kind !== 'type' || target.family !== 'data') return;
 		const arms = typeCtorArms.get(target.name)?.flatMap(node => {
 			const { symbol } = node;
@@ -681,12 +688,13 @@ export function createCtorLookup(root: Node) {
 			if (
 				pt.kind === 'type' &&
 				pt.family === at.family &&
-				pt.name === at.name
+				(pt.family === 'buffer' ? sameType(pt, at) : pt.name === at.name)
 			)
 				return arm;
 		}
 		for (const arm of arms) {
 			const pt = paramType(arm);
+			if (pt.kind === 'type' && pt.family === 'buffer' && canAssign(pt, at)) return arm;
 			if (isIntType(pt) && isIntType(at) && pt.kind === 'type' && pt.size >= at.size)
 				return arm;
 		}
@@ -697,5 +705,5 @@ export function createCtorLookup(root: Node) {
 		}
 		return undefined;
 	}
-	return { findCtorArm, findRecordArm };
+	return { findCtorArm, findCallArm };
 }

@@ -7,6 +7,7 @@ import {
 } from '@cxl/gbc.sdk';
 import {
 	BaseTypes,
+	bufferTypeOf,
 	Flags,
 	FrameAtIntrinsic,
 	FramesIntrinsic,
@@ -213,8 +214,20 @@ function loadModule(
 	const root = parse(api, symbolTable, typesTable, parseOptions);
 	const module = { root, scope, errors: api.errors };
 	rejectGlobalRedefinitions(symbolTable, scope, api.errors);
-	if (!api.errors.length)
-		checker({ root, linkedRoot: prepareProgram(root, definitions).linkedRoot, linkedBorrows, errors: api.errors, outputSymbol: extraSymbols?.out }).run();
+	if (!api.errors.length) {
+		const standard = extraSymbols !== stdlibEntrySymbols;
+		const linked = standard ? definitions : [...stdlibDefs, ...(definitions ?? [])];
+		const failure = standard && typeScope.get('InvalidUtf8')?.type;
+		checker({
+			root, linkedRoot: prepareProgram(root, linked).linkedRoot, linkedBorrows, errors: api.errors,
+			sliceSymbol: extraSymbols?.slice, outputSymbol: extraSymbols?.out,
+			checkedConstructor: target => {
+				const success = target.name && typesTable.get(target.name)?.type;
+				if (failure && success === BaseTypes.String)
+					return { input: bufferTypeOf(BaseTypes.Uint8), success, failure };
+			},
+		}).run();
+	}
 	normalizeErrors(api.errors);
 	typesTable.pop(typeScope);
 	symbolTable.pop(scope);
@@ -824,6 +837,13 @@ const privateStdlibNames = new Set([
 	'skipIntegerDigits',
 	'integerDigits',
 	'integerMagnitude',
+	'utf8Byte',
+	'utf8Width',
+	'utf8Trail',
+	'utf8Second',
+	'utf8PrefixEnd',
+	'copyText',
+	'textBoundary',
 	'argumentSnapshot',
 	'internalArgumentMissing',
 	'internalArgumentFailure',
@@ -931,7 +951,6 @@ function initializeStdlib(bytes: Uint8Array): void {
 	);
 	stdlibEntrySymbols = {
 		...symbols,
-		...indexExports.symbols,
 		...namespaces,
 	};
 	stdlibEntryTypes = {
@@ -1063,7 +1082,7 @@ export function Program(options?: ProgramOptions) {
 	}
 
 	function checkProgram(parsed: ReturnType<typeof parser>, linkedRoot: Node, linkedBorrows = new LinkedBorrows()) {
-		const checked = checker({ ...parsed, linkedRoot, linkedBorrows, outputSymbol: stdlibEntrySymbols.out });
+		const checked = checker({ ...parsed, linkedRoot, linkedBorrows, sliceSymbol: stdlibEntrySymbols.slice, outputSymbol: stdlibEntrySymbols.out });
 		checked.run();
 		return { semantic: checked.semantic, linkedBorrows };
 	}

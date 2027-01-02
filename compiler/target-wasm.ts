@@ -1598,7 +1598,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): boolean {
 		const callee = callNode.children[0];
 		if (callee.kind !== 'ident') return false;
-		const template = fnTemplates.get(callee.symbol);
+		const dispatch = functionTypeOf(callee.symbol);
+		const arm = dispatch?.overloads && preparation.semantic.selectCallFunction(dispatch, callNode.children[1], node => inferType(node, fn));
+		const template = fnTemplates.get(arm ?? callee.symbol);
 		if (!template || !templateHasNonScalarEmission(template)) return false;
 		const tStmts = template.statements ?? [];
 		const tbody = tStmts[0];
@@ -3706,7 +3708,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 	): Type | undefined {
 		if (!args) return undefined;
-		const arm = ownership.findCtorArm(typeName, inferType(args, fn), expressionContext());
+		const arm = ownership.findCtorArm(typeName, inferType(itemValue(args), fn), expressionContext());
 		return arm ? compileTemplateCall(arm, args, fn) : undefined;
 	}
 
@@ -3976,7 +3978,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		fn: FuncBuilder,
 		node: NodeMap['call'],
 	): Type {
-		const arm = ownership.findRecordArm(target, args, preparation.semantic, arg => inferType(arg, fn));
+		const arm = ownership.findCallArm(target, args, preparation.semantic, arg => inferType(arg, fn));
 		if (arm) return compileTemplateCall(arm.node, args, fn, arm.symbol);
 		const visible = Object.keys(target.members).filter(
 			k => k !== '__trace',

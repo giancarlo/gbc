@@ -130,7 +130,7 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 			return { output, classification: classifyEmission(fixedEmissionType([output])) };
 		}
 		const declared = callee.kind === 'typeident'
-			? constructors.findRecordArm(typeOf(callee.symbol, environment), call.children[1], semantic, resolveType)?.symbol
+			? constructors.findCallArm(typeOf(callee.symbol, environment), call.children[1], semantic, resolveType)?.symbol
 			: resolveFunction(callee);
 		if (!declared) return;
 		const target = semantic.selectCallFunction(declared, call.children[1], resolveType, select) ?? declared;
@@ -260,7 +260,10 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 	function inferTypeConstructorCall(node: NodeMap['call'], context: ExpressionContext): Type {
 		const callee = node.children[0];
 		if (callee.kind !== 'typeident') return BaseTypes.Unknown;
-		return semantic.bufferCtorType(node) ?? semantic.scalarCtorType(node, child => expressionType(child, context)) ?? typeOf(callee.symbol, context.environment);
+		const arm = callee.symbol.type === BaseTypes.String
+			? constructors.findCallArm(callee.symbol.type, node.children[1], semantic, child => expressionType(child, context))
+			: undefined;
+		return arm?.symbol.returnType ?? semantic.bufferCtorType(node) ?? semantic.scalarCtorType(node, child => expressionType(child, context)) ?? typeOf(callee.symbol, context.environment);
 	}
 
 	function inferCallType(node: NodeMap['call'], context: ExpressionContext): Type {
@@ -847,8 +850,8 @@ export function prepareCheckedProgram(
 
 		function constructorType(node: NodeMap['call'], callee: NodeMap['typeident'], args: Node | undefined): Type {
 			const target = preparation.typeOf(callee.symbol, environment);
-			if (target.kind === 'type' && target.family === 'data') {
-				const arm = ownership().findRecordArm(target, args, semantic, resolve);
+			if (target.kind === 'type') {
+				const arm = ownership().findCallArm(target, args, semantic, resolve);
 				if (arm) {
 					const { call, result } = bind(arm.symbol, argumentNodes(args), node);
 					calls.set(node, call);

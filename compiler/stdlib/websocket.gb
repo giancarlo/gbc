@@ -1,7 +1,7 @@
 (Server, Request, header, headerCount, upgrade) = @.http;
 (Loop, slot, flags, rearm, release) = @.event;
 (monotonicMilliseconds) = @.time;
-(readInto, writeFrom, PollRead, PollWrite) = @.index;
+(utf8PrefixEnd, readInto, writeFrom, PollRead, PollWrite) = @.index;
 
 alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 code = (s: String, i: Int32): Int32 { Int32(get(s,i)) };
@@ -144,21 +144,7 @@ discard = (q: var Loop): own InvalidRange { release(q); next InvalidRange() };
 
 byte = (b: Buffer<Uint8>, i: Int32): Int32 { Int32(get(b,i)) };
 pair = (b: Buffer<Uint8>, i: Int32): Int32 { byte(b,i) * 256 + byte(b,i + 1) };
-width = (c: Int32): Int32 { c < 128 ? 1 : c < 194 ? 0 : c <= 223 ? 2 : c <= 239 ? 3 : c <= 244 ? 4 : 0 };
-trail = (c: Int32): Bool { c >= 128 && c < 192 };
-second = (c: Int32, d: Int32): Bool {
-	trail(d) && (c != 224 || d >= 160) && (c != 237 || d < 160) &&
-	(c != 240 || d >= 144) && (c != 244 || d < 144)
-};
-prefixEnd = (b: Buffer<Uint8>, i: Int32, end: Int32): Int32 {
-	i == end ? end : (width(byte(b,i)) >> (n: Int32) {
-		n == 0 || (n > 1 && end - i > 1 && !second(byte(b,i),byte(b,i + 1))) ||
-		(n > 2 && end - i > 2 && !trail(byte(b,i + 2))) ||
-		(n == 4 && end - i > 3 && !trail(byte(b,i + 3))) ? -1 :
-		end - i < n ? i : prefixEnd(b,i + n,end)
-	})
-};
-utf8 = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool { prefixEnd(b,i,end) == end };
+utf8 = (b: Buffer<Uint8>, i: Int32, end: Int32): Bool { utf8PrefixEnd(b,i,end) == end };
 copy = (b: var Buffer<Uint8>, dest: Int32, src: Int32, n: Int32) {
 	loop >> (j: Int32) { j >= n ? break; set(b,dest + j,get(b,src + j)) }
 };
@@ -219,7 +205,7 @@ deliver = (s: var Sessions, i: Int32, kind: Int32, start: Int32, n: Int32, now: 
 	})
 };
 validate = (s: var Sessions, q: var Loop, i: Int32, kind: Int32, start: Int32, n: Int32, fin: Bool, now: Float64): own Result {
-	(kind == 1 ? prefixEnd(s.data,start + read(s,i,Validated),start + n) : start + n) >> (stop: Int32): own Result {
+	(kind == 1 ? utf8PrefixEnd(s.data,start + read(s,i,Validated),start + n) : start + n) >> (stop: Int32): own Result {
 		stop < 0 || (fin && stop != start + n) ? reject(s,q,InvalidRange())
 			: fin ? deliver(s,i,kind,start,n,now)
 			: (stop >> Int32: own Result { save(s,i,Validated,$ - start); next ready(i) })
