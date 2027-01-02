@@ -15437,6 +15437,21 @@ main { triple(3) >> out }`,
 			},
 		);
 		modules({
+			p: 'An imported String result can mix interpolation and a literal in union dispatch.',
+			files: {
+				'/other.gb': `number = (s: String, i:Int32, end:Int32): own Int64 | Uint64 | InvalidRange | NumericOverflow {
+	i < end ? Int64(42) : Uint64(0)
+};
+export roundTrip = (s: String): own String {
+	s -> number(0, length(s)) >> Int64 { 'i\${$}' } | Uint64 { 'u\${$}' } | Error { 'failed' }
+};`,
+				'/main.gb': `m = @.other;
+main { m.roundTrip('42') >> out; m.roundTrip('') >> out }`,
+			},
+			entry: '/main.gb',
+			out: ['i42', 'u0'],
+		});
+		modules({
 			p: 'Local modules, by-name destructuring, and namespace binds.',
 			files: {
 				'/util.gb': `export double = (n: Int32): Int32 { n * 2 };
