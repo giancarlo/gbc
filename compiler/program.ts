@@ -1099,7 +1099,7 @@ export function Program(options?: ProgramOptions) {
 	function checkProgram(parsed: ReturnType<typeof parser>, linkedRoot: Node, linkedBorrows = new LinkedBorrows()) {
 		const checked = checker({ ...parsed, linkedRoot, linkedBorrows, sliceSymbol: stdlibEntrySymbols.slice, outputSymbol: stdlibEntrySymbols.out });
 		checked.run();
-		return { semantic: checked.semantic, linkedBorrows };
+		return { semantic: checked.semantic, checkHostWindows: checked.checkHostWindows, linkedBorrows };
 	}
 
 	function compileMode(
@@ -1135,6 +1135,7 @@ export function Program(options?: ProgramOptions) {
 					(c): c is NodeMap['def'] =>
 						c.kind === 'def' && !!(c.symbol.flags & Flags.Export),
 				);
+		checked.checkHostWindows(hostExports);
 		let bytes: Uint8Array | undefined;
 		let ir: string | undefined;
 		if (parsed.errors.length === 0) {

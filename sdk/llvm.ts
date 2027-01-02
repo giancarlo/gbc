@@ -68,8 +68,8 @@ function vectorType(elem: CheckedAstType | undefined) {
 }
 
 type Variant = { type: Representation; character?: true; heap?: CheckedAstType };
-type Shape = Variant & { variants?: readonly Variant[] };
-type Value = Shape & { operand: string; tag?: string; slots?: string[] };
+type Shape = Variant & { view?: boolean; variants?: readonly Variant[] };
+type Value = Shape & { data?: string; extent?: string; operand: string; tag?: string; slots?: string[] };
 type Function<Context extends LlvmAstContext> = {
 	name: string;
 	frame?: { name: string; line: number };
@@ -199,13 +199,16 @@ function variantBits(type: Exclude<ReturnType<typeof irType>, 'ptr'>) {
 	return type === 'float' ? 'i32' : type === 'double' ? 'i64' : isVector(type) ? 'i128' : type;
 }
 
+const viewType = '{ ptr, ptr, i32 }';
+
 function abiType(shape: Shape): string {
+	if (shape.view) return shape.variants ? `{ ${irType(shape.type)}, i8, ptr, i32 }` : viewType;
 	const type = irType(shape.type);
 	return shape.variants ? `{ ${type}, i8 }` : type;
 }
 
 function memoryType(shape: Shape): string {
-	if (shape.variants) return abiType(shape);
+	if (shape.view || shape.variants) return abiType(shape);
 	const { type } = shape;
 	if (type === 'i8' || type === 'u8') return 'i8';
 	if (type === 'i16' || type === 'u16') return 'i16';
@@ -308,9 +311,25 @@ export function compileLlvm<Context extends LlvmAstContext>(
 	const entry = root.checked?.entry;
 	if (target === 'wasm32' && (entry?.testMode || entry?.exports))
 		throw new CompilerError('LLVM Wasm requires a runnable main program', root);
+	function usesWindows(body: CheckedBody<Node>) {
+		for (const call of body.calls.values()) if (call.intrinsic?.name === 'window') return true;
+		for (const stages of body.stages.values()) if (stages.some(stage => stage.intrinsic?.name === 'window')) return true;
+		return false;
+	}
+
+	function usesWindowCarriers(program?: CheckedProgram<Context>) {
+		return program && (usesWindows(program.main) || program.instances.some(instance => usesWindows(instance.body)));
+	}
+
+	const windows = usesWindowCarriers(root.checked);
+	function carrier(type: Shape): Shape {
+		return windows && (type.heap?.family === 'buffer' || type.variants?.some(v => v.heap?.family === 'buffer'))
+			? { ...type, view: true } : type;
+	}
+
 	const globals = new Map<CheckedSymbol, { name: string; type: Shape }>();
 	for (const { definition } of entry?.globals ?? []) {
-		const type = shape(root.checked?.main.types.get(definition.symbol) ?? definition.symbol.type, definition);
+		const type = carrier(shape(root.checked?.main.types.get(definition.symbol) ?? definition.symbol.type, definition));
 		const name = `@gb.global.${globals.size}`;
 		globals.set(definition.symbol, { name, type });
 		runtime.add(`${name} = internal global ${memoryType(type)} zeroinitializer`);
@@ -336,8 +355,15 @@ export function compileLlvm<Context extends LlvmAstContext>(
 	}
 	const standardOutput = root.checked?.output ?? output;
 
-	const prepared = root.checked?.instances.map((instance, index) =>
-		checkedFunction<Context>(instance.signature.node, `gb.fn.${index}`, instance));
+	const prepared = root.checked?.instances.map((instance, index) => {
+		const fn = checkedFunction<Context>(instance.signature.node, `gb.fn.${index}`, instance);
+		if (windows) {
+			if (fn.result !== 'void' && instance.signature.resultOwnership !== 'own') fn.result = carrier(fn.result);
+			fn.parameters = fn.parameters.map(([symbol, type], i) => [symbol,
+				type && !fn.ownedParameters?.[i] && symbol?.ownership !== 'var' ? carrier(type) : type]);
+		}
+		return fn;
+	});
 
 	function legacyDefinitions() {
 		const definitions: Function<Context>[] = [];
@@ -530,7 +556,12 @@ export function compileLlvm<Context extends LlvmAstContext>(
 		function decodeVariant(input: Value, variant: Variant): Value {
 			const ir = irType(variant.type);
 			const from = irType(input.type);
-			if (ir === 'ptr') return { ...variant, slots: input.slots, operand: register(`inttoptr ${from} ${input.operand} to ptr`) };
+			if (ir === 'ptr') {
+				const operand = register(`inttoptr ${from} ${input.operand} to ptr`);
+				const decoded = { ...variant, slots: input.slots, operand };
+				return input.view && variant.heap?.family === 'buffer'
+					? { ...decoded, view: true, data: input.data, extent: input.extent } : decoded;
+			}
 			const width = variantBits(ir);
 			const bits = resizePayload(input.operand, from, width);
 			return { ...variant, operand: width === ir ? bits : register(`bitcast ${width} ${bits} to ${ir}`) };
@@ -579,10 +610,14 @@ export function compileLlvm<Context extends LlvmAstContext>(
 				const scalarTag = variantTag(chosen, node);
 				tag = String(scalarTag);
 			} else payload = resizePayload(payload, irType(input.type), irType(target.type));
-			if (!target.variants) return payload;
+			if (!target.view && !target.variants) return payload;
 			const type = abiType(target);
-			const packed = register(`insertvalue ${type} poison, ${irType(target.type)} ${payload}, 0`);
-			return register(`insertvalue ${type} ${packed}, i8 ${tag}, 1`);
+			let packed = register(`insertvalue ${type} poison, ${irType(target.type)} ${payload}, 0`);
+			if (target.variants) packed = register(`insertvalue ${type} ${packed}, i8 ${tag}, 1`);
+			if (!target.view) return packed;
+			const field = target.variants ? 2 : 1;
+			const data = register(`insertvalue ${type} ${packed}, ptr ${input.data ?? 'null'}, ${field}`);
+			return register(`insertvalue ${type} ${data}, i32 ${input.extent ?? 0}, ${field + 1}`);
 		}
 
 		function movedValue(input: Value, target: Shape, node: Node): Value {
@@ -591,9 +626,13 @@ export function compileLlvm<Context extends LlvmAstContext>(
 
 		function unpack(target: Shape, input: string, owner?: string): Value {
 			const slots = owner ? [owner] : undefined;
-			if (!target.variants) return { ...target, slots, operand: input };
+			if (!target.view && !target.variants) return { ...target, slots, operand: input };
 			const abi = abiType(target);
-			return { ...target, slots, operand: register(`extractvalue ${abi} ${input}, 0`), tag: register(`extractvalue ${abi} ${input}, 1`) };
+			const field = (i: number) => register(`extractvalue ${abi} ${input}, ${i}`);
+			const result = { ...target, slots, operand: field(0), tag: target.variants ? field(1) : undefined };
+			if (!target.view) return result;
+			const offset = target.variants ? 2 : 1;
+			return { ...result, data: field(offset), extent: field(offset + 1) };
 		}
 
 		function integer(input: Value, node: Node): Integer {
@@ -694,11 +733,25 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			return register(`getelementptr %gb.heap, ptr ${pointer}, i32 0, i32 ${capacity ? 3 : 2}`);
 		}
 
+		function bufferData(input: Value) {
+			const base = payload(input.operand);
+			return input.data ? register(`select i1 ${register(`icmp ne ptr ${input.data}, null`)}, ptr ${input.data}, ptr ${base}`) : base;
+		}
+
+		function bufferHeader(input: Value) {
+			if (!input.view) return header(input.operand);
+			const slot = storage('[2 x i32]');
+			instruction(`store i32 ${length(input)}, ptr ${slot}`);
+			instruction(`store i32 ${length(input, true)}, ptr ${register(`getelementptr i32, ptr ${slot}, i32 1`)}`);
+			return slot;
+		}
+
 		function length(input: Value, capacity = false): string {
 			const pointer = input.operand;
 			const [read, nonnull, , empty] = branches<string | void>(register(`icmp ne ptr ${pointer}, null`),
 				() => register(`load i32, ptr ${header(pointer, capacity)}`), () => {});
-			return register(`phi i32 [ ${read}, %${nonnull} ], [ 0, %${empty} ]`);
+			const size = register(`phi i32 [ ${read}, %${nonnull} ], [ 0, %${empty} ]`);
+			return input.data ? register(`select i1 ${register(`icmp ne ptr ${input.data}, null`)}, i32 ${input.extent}, i32 ${size}`) : size;
 		}
 
 		function allocate(type: CheckedAstType | undefined, bytes: string | number, len: string | number, cap: string | number, drop = 'null', fallible = false): Value {
@@ -1247,14 +1300,14 @@ ${body}
 
 		function vectorAddress(buffer: Value, offset: Value, node: Node) {
 			const layout = vectorLayout(buffer.heap?.elem, node);
-			const pointer = operand(buffer, 'ptr', node);
+			const pointer = bufferData(buffer);
 			const index = scalarArgument(offset, 'i32', node);
 			const len = length(buffer);
 			const past = register(`icmp ugt i32 ${index}, ${len}`);
 			const remaining = register(`sub i32 ${len}, ${index}`);
 			const short = register(`icmp ult i32 ${remaining}, ${layout.lanes}`);
 			trapIf(register(`or i1 ${past}, ${short}`));
-			const address = register(`getelementptr ${layout.lane}, ptr ${payload(pointer)}, i32 ${index}`);
+			const address = register(`getelementptr ${layout.lane}, ptr ${pointer}, i32 ${index}`);
 			return { ...layout, address };
 		}
 
@@ -1298,10 +1351,33 @@ ${body}
 			return value('float', `fadd float ${left}, ${right}`);
 		}
 
-		function readElement(elem: Shape, slot: string): Value {
+		function checkedElement(elem: Shape, slot: string): Value {
 			const input = loadMember(elem, slot);
 			if (hasResource(elem)) trapIf(register(input.tag === undefined
 				? `icmp eq ptr ${input.operand}, null` : `icmp eq i8 ${input.tag}, 0`));
+			return input;
+		}
+
+		function checkLiveRange(elem: Shape, data: string, extent: string) {
+			if (!hasResource(elem)) return;
+			const id = nextBlock++;
+			const test = `slots.test${id}`, read = `slots.read${id}`, done = `slots.done${id}`, step = `slots.step${id}`;
+			const entry = block;
+			instruction(`br label %${test}`);
+			label(test);
+			const index = register(`phi i32 [ 0, %${entry} ], [ %next${id}, %${step} ]`);
+			instruction(`br i1 ${register(`icmp eq i32 ${index}, ${extent}`)}, label %${done}, label %${read}`);
+			label(read);
+			checkedElement(elem, register(`getelementptr ${memoryType(elem)}, ptr ${data}, i32 ${index}`));
+			instruction(`br label %${step}`);
+			label(step);
+			instruction(`%next${id} = add i32 ${index}, 1`);
+			instruction(`br label %${test}`);
+			label(done);
+		}
+
+		function readElement(elem: Shape, slot: string): Value {
+			const input = checkedElement(elem, slot);
 			retain(input);
 			return track(input);
 		}
@@ -1348,16 +1424,18 @@ ${body}
 			instruction(`store i8 ${register(update)}, ptr ${address}`);
 		}
 
+		function bufferLength(first: Value, type?: CheckedAstType): Value {
+			if (first.type !== 'ptr') return { type: 'i32', operand: '1' };
+			return { type: 'i32', operand: type?.family === 'data'
+				? String(Object.keys(recordFields(type)).length) : length(first) };
+		}
+
 		function bufferOperation(node: Node, bound: CheckedCall<Node>, args: readonly Value[], assigned?: Node): Value | undefined {
 			const [first, second, third] = args;
 			if (!first) return unsupported(node);
 			const op = bound.intrinsic?.name;
 			const type = first.heap ?? bound.inputs?.[0];
-			if (op === 'length') {
-				if (first.type !== 'ptr') return { type: 'i32', operand: '1' };
-				return { type: 'i32', operand: type?.family === 'data'
-					? String(Object.keys(recordFields(type)).length) : length(first) };
-			}
+			if (op === 'length') return bufferLength(first, type);
 			if (op === 'capacity') return { type: 'i32', operand: length(first, true) };
 			if (!second) return unsupported(node);
 			const elem = slotShape(type, bound, node);
@@ -1377,11 +1455,22 @@ ${body}
 				return second;
 			}
 			const index = scalarArgument(second, 'i32', node);
+			if (op === 'window') {
+				if (!third) return unsupported(node);
+				const end = scalarArgument(third, 'i32', node);
+				const reversed = register(`icmp ugt i32 ${index}, ${end}`);
+				const past = register(`icmp ugt i32 ${end}, ${len}`);
+				trapIf(register(`or i1 ${reversed}, ${past}`));
+				const extent = register(`sub i32 ${end}, ${index}`);
+				const data = register(`getelementptr ${ir}, ptr ${bufferData(first)}, i32 ${index}`);
+				checkLiveRange(elem, data, extent);
+				return { ...first, view: true, data, extent };
+			}
 			checkBufferIndex(first, index, len, op);
 			const input = assigned ? storedElement(assigned, elem) : third;
 			if (type?.storage === 'sparse')
 				return sparseOperation(node, op, elem, payload(pointer), len, index, input);
-			const slot = register(`getelementptr ${ir}, ptr ${payload(pointer)}, i32 ${index}`);
+			const slot = register(`getelementptr ${ir}, ptr ${bufferData(first)}, i32 ${index}`);
 			if (op === 'get') return readElement(elem, slot);
 			const previous = hasHeap(elem) ? heapPointer(loadMember(elem, slot)) : undefined;
 			if (op === 'unset') instruction(`store ${ir} zeroinitializer, ptr ${slot}${memberAlignment(elem)}`);
@@ -1526,6 +1615,7 @@ ${body}
 		}
 
 		function branch(test: string, yes: () => Value, no: () => Value, node: Node, checked = abiShape(facts?.types.get(node))): Value {
+			if (checked) checked = carrier(checked);
 			if (checked && (checked.variants || hasHeap(checked))) {
 				const arm = (input: Value) => {
 					const normalized = normalizeShape(input, checked, node);
@@ -1846,7 +1936,7 @@ ${body}
 					const slot = payload(child.operand);
 					const streams = register(`getelementptr i32, ptr ${slot}, i32 4`);
 					instruction(`store [3 x i32] [i32 -1, i32 -1, i32 -1], ptr ${streams}`);
-					const pid = register(`call i32 @gb.spawn(ptr ${path.operand}, ptr ${payload(argv.operand)}, i32 ${length(argv)}, ptr ${cwd.operand}, i32 ${length(cwd)}, ptr ${payload(env.operand)}, i32 ${length(env)}, i32 ${inherit.operand}, i32 ${managed.operand}, ptr ${slot}, ptr ${routes}, ptr ${streams})`);
+					const pid = register(`call i32 @gb.spawn(ptr ${path.operand}, ptr ${bufferData(argv)}, i32 ${length(argv)}, ptr ${cwd.operand}, i32 ${length(cwd)}, ptr ${bufferData(env)}, i32 ${length(env)}, i32 ${inherit.operand}, i32 ${managed.operand}, ptr ${slot}, ptr ${routes}, ptr ${streams})`);
 					instruction(`store i32 ${pid}, ptr ${slot}`);
 					return branch(register(`icmp sgt i32 ${pid}, 0`), () => track(child), () => {
 						instruction(`call void @gb.release(ptr ${child.operand})`);
@@ -2074,7 +2164,7 @@ ${body}
 			if (bytes?.heap?.family !== 'buffer' || bytes.heap.elem?.name !== 'Uint8' || !offset || !count)
 				return unsupported(node);
 			useTransfer(op);
-			return value('i32', `call i32 @gb.${op}.once(i32 ${fd}, ptr ${payload(bytes.operand)}, i32 ${length(bytes)}, i32 ${offset.operand}, i32 ${count.operand})`);
+			return value('i32', `call i32 @gb.${op}.once(i32 ${fd}, ptr ${bufferData(bytes)}, i32 ${length(bytes)}, i32 ${offset.operand}, i32 ${count.operand})`);
 		}
 
 		function useSocket(operation: 'bind' | 'connect') {
@@ -2098,8 +2188,8 @@ ${body}
 				const valid = register(`icmp eq ptr ${nul}, null`);
 				return value('i32', `select i1 ${valid}, i32 -1, i32 -2`);
 			}
-			const data = payload(bytes.operand);
-			const pointer = header(bytes.operand);
+			const data = bufferData(bytes);
+			const pointer = bufferHeader(bytes);
 			if (target === 'wasm32') {
 				runtime.add(`declare i32 @${name}(ptr, ptr, ptr, ptr) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
 				return value('i32', `call i32 @${name}(ptr ${header(path.operand)}, ptr ${pointer}, ptr ${source}, ptr ${data})`);
@@ -2120,11 +2210,11 @@ ${body}
 				const empty = register(`icmp eq i32 ${length(buffer)}, 0`);
 				return value('i32', `select i1 ${empty}, i32 0, i32 -1`);
 			}
-			const data = payload(buffer.operand);
+			const data = bufferData(buffer);
 			if (target === 'wasm32') {
 				const name = stream;
 				runtime.add(`declare i32 @${name}(ptr, ptr) "wasm-import-module"="env" "wasm-import-name"="${name}"`);
-				return value('i32', `call i32 @${name}(ptr ${header(buffer.operand)}, ptr ${data})`);
+				return value('i32', `call i32 @${name}(ptr ${bufferHeader(buffer)}, ptr ${data})`);
 			}
 			if (stream === 'randomHost') {
 				runtime.add(nativeRandom);
@@ -2180,7 +2270,7 @@ ${body}
 					return args[0] ? vectorSum(args[0], node) : unsupported(node);
 				case 'simd.store':
 					return vectorStore(args, node, delayed);
-				case 'length': case 'capacity': case 'get': case 'set': case 'unset': case 'extract': case 'occupied': case 'transfer':
+				case 'length': case 'capacity': case 'window': case 'get': case 'set': case 'unset': case 'extract': case 'occupied': case 'transfer':
 					return bufferOperation(node, bound, args, delayed);
 				default:
 					return intrinsic(node, args, bound.intrinsic) ?? unsupported(node);
@@ -2308,7 +2398,7 @@ ${body}
 			const exact = target.variants.some(member => variantKey(member) === variantKey(variant));
 			const accepted = !exact && target.variants.find(member => matchesVariant(member.heap, variant));
 			const tag = accepted ? String(variantTag(accepted, root)) : input.tag;
-			return { ...target, operand, tag, slots: input.slots };
+			return { ...target, operand, tag, slots: input.slots, view: input.view, data: input.data, extent: input.extent };
 		}
 
 		function stringMatch(type: CheckedAstType | undefined, value: Value): string | undefined {
@@ -2544,7 +2634,7 @@ ${body}
 			else {
 				const value = expr(input);
 				if (!value.variants) return drive(stages, value);
-				const type = shape(facts?.types.get(node), node);
+				const type = carrier(shape(facts?.types.get(node), node));
 				const abi = abiType(type);
 				const slot = storage(abi);
 				const owned = hasHeap(type) ? referenceSlot() : undefined;
@@ -2862,7 +2952,9 @@ ${body}
 					const target = shape(facts?.types.get(node.symbol) ?? node.symbol.type, node);
 					const owner = scope;
 					statementScope(node, () => {
-						const input = unpack(target, pack(expr(node.value), target, node, 'retain'));
+						const result = expr(node.value);
+						const binding = result.view ? carrier(target) : target;
+						const input = unpack(binding, pack(result, binding, node, 'retain'));
 						locals.set(node.symbol, track(input, owner, node.symbol));
 					});
 					return;

@@ -6766,6 +6766,49 @@ main { direct(1) >> out; direct(2) >> out; direct(3) >> out }`, ['1', '2', '3'])
 		a.equal(header.getUint8(8), 255);
 	});
 
+	s.test('recursive pipe forwarding preserves ordinary host Buffer exports', (a: TestApi) => {
+		const source = 'pixels = Buffer<Uint8>(4); recur = (b:Buffer<Uint8>,n:Int32):Buffer<Uint8> { n == 0 ? b : (b -> recur(n-1)) }; export frame = (): Buffer<Uint8> { recur(pixels,1) };';
+		const result = Program({ sys: { readFile: () => source, readBytes: () => new Uint8Array() } }).compileFile('frame.gb');
+		a.assert(result.bytes);
+		const instance = instantiateWasm(result.bytes);
+		const frame = instance.exports.frame;
+		a.assert(typeof frame === 'function');
+		a.equal(bufferView(instance, Number(frame()), Uint8Array).length, 4);
+	});
+
+	s.test('host exports return ordinary Buffer elements read through windows', (a: TestApi) => {
+		for (const source of [
+			'rows = Buffer<Buffer<Uint8> >(1); export init = () { set(rows,0,Buffer<Uint8>(4)) }; export frame = ():Buffer<Uint8> { get(window(rows,0,1),0) };',
+			'rows = Buffer<Buffer<Uint8> >(1); export init = () { set(rows,0,Buffer<Uint8>(4)) }; first = (b:Buffer<Buffer<Uint8> >):Buffer<Uint8> { get(b,0) }; export frame = ():Buffer<Uint8> { first(window(rows,0,1)) };',
+			'rows = Buffer<Buffer<Uint8> >(1); export init = () { set(rows,0,Buffer<Uint8>(4)) }; first = (b:Buffer<Buffer<Uint8> >, x:Buffer<Uint8> = get(b,0)):Buffer<Uint8> { x }; export frame = ():Buffer<Uint8> { first(window(rows,0,1)) };',
+		]) {
+			const result = Program({ sys: { readFile: () => source, readBytes: () => new Uint8Array() } }).compileFile('frame.gb');
+			a.assert(result.bytes);
+			const instance = instantiateWasm(result.bytes);
+			const { frame, init } = instance.exports;
+			a.assert(typeof frame === 'function' && typeof init === 'function');
+			init();
+			a.equal(bufferView(instance, Number(frame()), Uint8Array).length, 4);
+		}
+	});
+
+	s.test('complementary conditional writes fill a resource window', (a: TestApi) => {
+		const source = 'export valid = (i:Int32,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(3); set(b,i,h); next length(window(b,i,i+1)) }; export size = (flag:Bool,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); flag ? set(b,0,h) : set(b,1,h); flag ? set(b,1,k) : set(b,0,k); next length(window(b,0,2)) }';
+		const result = Program({ sys: { readFile: () => source, readBytes: () => new Uint8Array() } }).compileFile('slots.gb');
+		a.assert(result.bytes, result.errors.map(e => e.message).join('; '));
+	});
+
+	s.test('host exports cannot return internal Buffer window descriptors', (a: TestApi) => {
+		for (const target of ['wasm', 'llvm'] as const)
+			for (const value of ['window(pixels,1,3)', 'tail(pixels)', 'pixels -> window(1,3)']) {
+				const source = `pixels = Buffer<Uint8>(4);
+${value === 'tail(pixels)' ? 'tail = (b:Buffer<Uint8>):Buffer<Uint8> { window(b,1,3) };' : ''}
+export frame = ():Buffer<Uint8> { ${value} };`;
+				const result = Program({ sys: { readFile: () => source, readBytes: () => new Uint8Array() } }).compileFile('frame.gb', { target, requireMain: false });
+				a.assert(result.errors.some(e => e.message.includes('borrowed Buffer window through the host ABI')));
+			}
+	});
+
 	s.test(
 		'should expose a borrowed Uint8 buffer to the host',
 		(a: TestApi) => {
@@ -12655,6 +12698,145 @@ main { b = Buffer<String>(1); set(b,0,'original\${1}'); alias = get(b,0); ${body
 			checkBorrowedCall(a, source('(read(alias) + replace(b)) >> out'), output);
 			checkBorrowedCall(a, source('r = [s = read(alias), n = replace(b)]; (r.s + r.n) >> out'), output);
 			checkBorrowedCall(a, source('c = Buffer<String>(1); (replace(c) + read(alias)) >> out'), output);
+		});
+		p('Buffer windows borrow half-open ranges and use relative indices without allocating.', (a: TestApi) => {
+			const src = `sub = <T>(b: Buffer<T>, i: Int32): Buffer<T> { window(b,i,length(b)) };
+check = (): Bool {
+	b = Buffer<Int32>(4); set(b,1,7); set(b,2,8);
+	w = sub(b,1); e = window(w,3,3); one = window(w,1,2);
+	valid = length(e) == 0 && length(w) == 3 && length(one) == 1 &&
+		get(one,0) == 8 && get(w,0) == 7 && get(w,1) == 8;
+	set(b,2,9); next valid && get(b,2) == 9
+};
+main { (check() ? 'ok' : 'bad') >> out }`;
+			for (const debug of [false, true]) {
+				const result = Program({ debug }).compile(src);
+				a.equalValues(result.errors, []);
+				a.assert(result.bytes);
+				const output: string[] = [];
+				const { exports: { main, memory } } = instantiateWasm(withAllocationProbe(result.bytes), value => output.push(value));
+				a.assert(typeof main === 'function');
+				main();
+				a.equalValues(output, ['ok']);
+				const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+				a.equal(counters[1], 1);
+				a.equal(counters[2], 1);
+			}
+		});
+		p('Buffer windows retain each active range across recursive calls.', a => {
+			checkBorrowedCall(a, `sum = (b:Buffer<Int32>, n:Int32): Int32 {
+	w = window(b,n,n+1);
+	next n == 0 ? get(w,0) : sum(b,n-1) + get(w,0)
+};
+main { b = Buffer<Int32>(501); set(b,0,1); set(b,500,20); sum(b,500) >> out }`, ['21']);
+		});
+		p('Buffer windows reject known range, initialization and relative index violations.', a => {
+			for (const [body, expected] of [
+				['length(window(b,-1,0))', 'start must be non-negative'],
+				['length(window(b,2,1))', 'start must not exceed end'],
+				['length(window(b,0,2147483647))', 'exceeds buffer length'],
+				['length(window(window(b,1,2),0,2))', 'exceeds buffer length'],
+				['get(window(b,2,2),0)', 'less than window length'],
+				['get(window(b,1,2),-1)', 'index must be non-negative'],
+				['w = b -> window(0,1); get(w,length(w))', 'less than window length'],
+				['w = [b,1,2] >> window; [w,1] >> get', 'less than window length'],
+			] as const) a.compileError({ src: `main { b = Buffer<Int32>(2); ${body} >> out }`, expected });
+			a.compileError({ src: 'export read = (i:Int32):Int32 { b=Buffer<Int32>(2); next get(window(b,0,i),i) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (i:Int32,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); set(b,i,h); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'sub = (b:Buffer<Int32>,n:Int32):Buffer<Int32> { window(b,0,n) }; export read = (i:Int32):Int32 { b=Buffer<Int32>(2); next get(sub(b,i),i) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (i:Int32,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(1); set(b,i,h); unset(b,0); next length(window(b,0,1)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'sub = (b:Buffer<Int32>,n:Int32):Buffer<Int32> { window(b,0,n) }; export read = (i:Int32):Int32 { b=Buffer<Int32>(2); w=[b,i] >> sub; next get(w,i) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (i:Int32,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); set(b,0,h); set(b,1,k); unset(b,i); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (flag:Bool,i:Int32):Int32 { b=Buffer<Int32>(2); w=flag ? window(b,0,i) : window(b,1,i); next get(w,i) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (i:Int32,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); set(b,i,h); unset(b,i); set(b,0,k); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'id = (b:Buffer<Int32>):Buffer<Int32> { b }; export read = ():Int32 { b=Buffer<Int32>(2); next get(id(window(b,0,1)),1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (i:Int32,j:Int32,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); set(b,i,h); unset(b,0); unset(b,1); set(b,j,k); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'id = (b:Buffer<Int32>):Buffer<Int32> { b }; export read = ():Int32 { b=Buffer<Int32>(2); next length(window(id(b),0,3)) }', expected: 'exceeds buffer length' });
+			a.compileError({ src: 'export size = (i:Int32,j:Int32,h:own NativeHandle,k:own NativeHandle,l:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); set(b,i,h); unset(b,0); unset(b,1); set(b,j,k); set(b,j,l); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'pick = (a:Buffer<Int32>,b:Buffer<Int32>,f:Bool):Buffer<Int32> { f ? a : b }; export read = (f:Bool):Int32 { x=Buffer<Int32>(2); y=Buffer<Int32>(2); next length(window(pick(x,y,f),0,3)) }', expected: 'exceeds buffer length' });
+			a.compileError({ src: 'export size = (i:Int32,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); set(b,i+1,h); set(b,i+1,k); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'sub = (b:Buffer<Int32>,n:Int32):Buffer<Int32> { window(b,0,n+1) }; export read = ():Int32 { b=Buffer<Int32>(4); next get(sub(b,1),2) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(1); set(b,0,h); [b,0] >> unset; next length(window(b,0,1)) }', expected: 'vacant slot' });
+			checkBorrowedCall(a, 'sub = (b:Buffer<Int32>):Buffer<Int32> { window(b,0,length(b)) }; main { a=Array<Int32>(1); set(a,0,7); get(sub(a),0) >> out }', ['7']);
+			a.compileError({ src: 'export size = (flag:Bool,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); set(b,0,h); set(b,1,k); flag ? unset(b,0) : unset(b,1); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'sub = (b:Buffer<Int32>):Buffer<Int32> { w=window(b,1,length(b)); next window(w,0,length(w)) }; export read = ():Int32 { b=Buffer<Int32>(2); next get(sub(b),1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (flag:Bool,i:Int32,h:own NativeHandle,k:own NativeHandle,l:own NativeHandle,m:own NativeHandle):Int32 { b=Buffer<NativeHandle>(3); set(b,0,h); set(b,1,k); set(b,2,l); flag ? unset(b,0) : unset(b,1); unset(b,2); set(b,i,m); next length(window(b,0,3)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'sub = (b:Buffer<Int32>):Buffer<Int32> { window(b,1,length(b)) }; export read = ():Int32 { b=Buffer<Int32>(3); next get(sub(sub(b)),1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (flag:Bool,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(3); flag ? set(b,0,h) : set(b,2,h); next length(window(b,1,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'sub = (b:Buffer<Int32>,n:Int32):Buffer<Int32> { window(b,0,n) }; export read = ():Int32 { b=Buffer<Int32>(3); next get(sub(b,length(sub(b,1))),1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (flag:Bool,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(3); set(b,flag ? 0 : 2,h); next length(window(b,1,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'sub = (b:Buffer<Int32>,n:Int32):Buffer<Int32> { window(b,0,n+1) }; export read = (flag:Bool,i:Int32):Int32 { a=Buffer<Int32>(3); b=Buffer<Int32>(4); w=flag ? sub(a,i) : sub(b,i); next get(w,i+1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (flag:Bool,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(4); j=flag ? 0 : 2; set(b,j+1,h); next length(window(b,2,3)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (flag:Bool):Int32 { b=Buffer<Int32>(3); j=flag ? 0 : 2; next get(window(b,0,1),j-1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (flag:Bool,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(3); j=flag ? 0 : 1; set(b,j+j,h); next length(window(b,1,2)) }', expected: 'vacant slot' });
+			checkBorrowedCall(a, 'read = (flag:Bool):Int32 { b=Buffer<Int32>(4096); x0=flag ? 0 : 1; x1=x0+x0; x2=x1+x1; x3=x2+x2; x4=x3+x3; x5=x4+x4; next length(window(b,0,x5))+x0+x1+x2+x3+x4 }; main { read(true) >> out; read(false) >> out }', ['0','63']);
+			a.compileError({ src: 'export read = (flag:Bool):Int32 { b=Buffer<Int32>(2); j=flag ? 0 : 4; next length(window(b,0,j-1)) }', expected: 'window range must satisfy' });
+			a.compileError({ src: 'export size = (flag:Bool,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); j=flag ? 0 : 1; set(b,j+(1-j),h); next length(window(b,0,1)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (flag:Bool):Int32 { b=Buffer<Int32>(4); j=flag ? 1 : 2; next length(window(window(b,0,j),0,j+1)) }', expected: 'window range must satisfy' });
+			a.compileError({ src: 'export size = (flag:Bool):Int32 { b=Buffer<NativeHandle>(2); j=flag ? 0 : 1; next length(window(b,j,j+1)) }', expected: 'vacant slot' });
+			checkBorrowedCall(a, 'sub = (b:Buffer<Int32>,n:Int32):Buffer<Int32> { window(b,0,n == 0 ? 2 : 1) }; main { b=Buffer<Int32>(2); set(b,1,7); get(sub(b,0),length(sub(b,1))) >> out }', ['7']);
+			a.compileError({ src: 'export size = (flag:Bool,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); j=flag ? 0 : 1; set(b,j,h); set(b,j+0,k); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'sub = (b:Buffer<Int32>,f:Bool):Buffer<Int32> { window(b,0,f ? 1 : 2) }; main { b=Buffer<Int32>(2); get(sub(b,true),1) >> out }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (i:Int32,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); set(b,i,h); set(b,i+0,k); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (flag:Bool):Int32 { b=Buffer<Int32>(1); w=flag ? window(b,0,1) : b; next get(w,1) }', expected: 'less than window length' });
+			a.compileError({ src: 'main { b=Buffer<Int32>(2); w=window(b,0,1); length(window(w,0,capacity(w)+1)) >> out }', expected: 'exceeds buffer length' });
+			a.compileError({ src: 'export size = (flag:Bool,i:Int32,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); flag ? set(b,i,h) : set(b,i,h); set(b,i,k); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (b:Buffer<Int32>,n:Int32):Int32 { w=window(b,0,n); next get(w,length(w)+0) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (flag:Bool,i:Int32,j:Int32,h:own NativeHandle,k:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); flag ? set(b,i,h) : set(b,j,h); flag ? set(b,i,k) : set(b,j,k); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (n:Int32):Int32 { b=Buffer<Int32>(2); w=window(b,0,n); next get(w,length(w)+1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (flag:Bool,i:Int32,k:Int32,h:own NativeHandle,l:own NativeHandle):Int32 { b=Buffer<NativeHandle>(2); j=flag ? i : k; set(b,j,h); set(b,j+0,l); next length(window(b,0,2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (b:Buffer<Int32>,n:Int32):Int32 { w=window(b,0,n); next length(window(w,0,1+capacity(w))) }', expected: 'exceeds buffer length' });
+			a.compileError({ src: 'export read = (n:Int32):Int32 { b=Buffer<Int32>(2); w=window(b,0,n); next length(window(w,0,n+1)) }', expected: 'exceeds buffer length' });
+			a.compileError({ src: 'export size = (i:Int32):Int32 { b=Buffer<NativeHandle>(2); next length(window(b,i,i+1)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (b:Buffer<Int32>,i:Int32):Int32 { next get(window(b,i,i+1),1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export read = (n:Int32):Int32 { b=Buffer<Int32>(2); w=window(b,n+1,n+2); next get(w,1) }', expected: 'less than window length' });
+			a.compileError({ src: 'export size = (i:Int32):Int32 { b=Buffer<NativeHandle>(3); next length(window(b,i+1,i+2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export read = (b:Buffer<Int32>,i:Int32,n:Int32):Int32 { next get(window(b,i,n),n-i) }', expected: 'less than window length' });
+			a.compileError({ src: 'export read = (n:Int32):Int32 { b=Buffer<Int32>(n); next length(window(b,0,n+1)) }', expected: 'exceeds buffer length' });
+			a.compileError({ src: 'export size = (i:Int32,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(3); set(b,i,h); next length(window(b,i+1,i+2)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'export size = (i:Int32,h:own NativeHandle):Int32 { b=Buffer<NativeHandle>(3); set(b,i+1,h); next length(window(b,i,i+1)) }', expected: 'vacant slot' });
+			a.compileError({ src: 'main { b=Buffer<Int32>(2); b >> { get(window($,0,1),1) } >> out }', expected: 'less than window length' });
+			a.compileError({ src: 'main { b=Buffer<Int32>(2); b >> { length(window($,0,3)) } >> out }', expected: 'exceeds buffer length' });
+			a.compileError({ src: 'main { b=Buffer<Int32>(2); w=window(b,0,1); w >> { get($,1) } >> out }', expected: 'less than window length' });
+			checkBorrowedCall(a, 'main { b=Buffer<Int32>(2); set(b,1,7); b >> { get(window($,1,2),0) } >> out }', ['7']);
+			a.compileError({ src: 'main { b=Buffer<Int32>(2); b >> { window($,0,1) } >> { get($,1) } >> out }', expected: 'less than window length' });
+			a.compileError({ src: 'main { b=Buffer<Int32>(2); b >> { window($,0,1) } >> { $ } >> { get($,1) } >> out }', expected: 'less than window length' });
+			a.compileError({ src: 'main { b=Buffer<Int32>(2); b >> { window($,0,1) } >> { length(window($,0,2)) } >> out }', expected: 'exceeds buffer length' });
+			checkBorrowedCall(a, 'main { b=Buffer<Int32>(2); set(b,1,7); b >> { window($,1,2) } >> { get($,0) } >> out }', ['7']);
+			a.compileError({ src: 'sub=(b:Buffer<Int32>):Buffer<Int32> { window(b,0,1) }; main { b=Buffer<Int32>(2); b >> sub >> { get($,1) } >> out }', expected: 'less than window length' });
+			a.compileError({ src: 'main { b=Buffer<Int32>(2); w=b >> { window($,0,1) } >> { $ }; get(w,1) >> out }', expected: 'less than window length' });
+			const shared = Array.from({ length: 30 }, (_, i) => `x${i+1}=x${i}+(x${i}-0);`);
+			checkBorrowedCall(a, `read = (flag:Bool):Int32 { b=Buffer<Int32>(1); x0=flag ? 0 : 1;
+				${shared.join(' ')} next length(window(b,x30,x30))+${shared.map((_, i) => 'x'+i).join('+')} };
+				main { read(true) >> out }`, ['0']);
+			const chain = Array.from({ length: 30 }, (_, i) => `x${i+1}=x${i}+x${i}; y${i+1}=y${i}+y${i};`);
+			checkBorrowedCall(a, `read = (seed:Int32):Int32 { b=Buffer<Int32>(1); x0=seed; y0=seed;
+				${chain.join(' ')} next length(window(window(b,x30,y30),0,0))+${chain.map((_, i) => `x${i}+y${i}`).join('+')} };
+				main { read(0) >> out }`, ['0']);
+			a.compileError({ src: 'export read = (flag:Bool):Int32 { b=Buffer<Int32>(4); a=flag ? 1 : 2; e=flag ? 2 : 3; next length(window(window(b,0,a),0,e)) }', expected: 'window range must satisfy' });
+			a.compileError({ src: 'export size = (flag:Bool):Int32 { b=Buffer<NativeHandle>(flag ? 1 : 2); next length(window(b,0,1)) }', expected: 'vacant slot' });
+			const aliases = Array.from({ length: 12 }, (_, i) => `x${i+1}=flag ? x${i} : x${i};`);
+			checkBorrowedCall(a, `read = (flag:Bool):Int32 { b=Buffer<Int32>(1); x0=flag ? 0 : 1; ${aliases.join(' ')} next length(window(b,0,x12))+${aliases.map((_, i) => 'x'+i).join('+')} }; main { read(true) >> out; read(false) >> out }`, ['0','13']);
+			a.compileError({ src: 'read = (i:Int32):Int32 { b=Buffer<Int32>(2); next get(window(b,0,i),2) }; main { read(1) >> out }', expected: 'less than window length' });
+			checkBorrowedCall(a, 'type Row = [items: Buffer<NativeHandle>,key: Int32]; main { b = Buffer<Row>(2); set(b,1,[items=Buffer<NativeHandle>(1),key=99]); state = [values=b]; w = window(state.values,1,2); get(w,0).key >> out }', ['99']);
+			a.compileError({ src: 'main { b = Buffer<Uint8>(17); v = window(b,1,16); equalMask(Vector<Uint8>(v,0),Vector<Uint8>(0)) >> out }', expected: 'requires 16 bytes' });
+			a.compileError({ src: 'main { b = Array<Int32>(2); length(window(b,0,1)) >> out }', expected: 'exceeds buffer length' });
+			a.compileError({ src: 'main { b = Buffer<NativeHandle>(2); length(window(b,1,2)) >> out }', expected: 'vacant slot' });
+		});
+		p('Buffer windows and their elements cannot escape, move or outlive exclusive access.', a => {
+			const source = (body: string) => `main { b = Buffer<String>(2); set(b,1,'old'); w = window(b,1,2); ${body} }`;
+			for (const body of [
+				"set(b,1,'new'); length(w) >> out",
+				"x = get(w,0); set(b,1,'new'); x >> out",
+				"v = window(w,0,1); [b,1,'new'] >> set; get(v,0) >> out",
+			]) a.compileError({ src: source(body), expected: 'overlaps live element borrow' });
+			a.compileError({ src: source("set(w,0,'new')"), expected: 'cannot mutably borrow' });
+			a.compileError({ src: source('set(b,0,get(w,0))'), expected: 'cannot move borrowed' });
+			a.compileError({ src: source('transfer(w,Array<String>(2)) >> length >> out'), expected: 'cannot move borrowed' });
+			a.compileError({ src: 'export leak = (): Buffer<Int32> { b = Buffer<Int32>(1); next window(b,0,1) }', expected: 'dies with this block' });
+			a.compileError({ src: `sub = <T>(b: Buffer<T>): Buffer<T> { window(b,0,1) };
+main { b = Buffer<Int32>(2); w = sub(b); set(b,0,2); get(w,0) >> out }`, expected: 'overlaps live element borrow' });
+			checkBorrowedCall(a, source("x = get(w,0); x >> out; set(b,1,'new'); get(b,1) >> out"), ['old','new']);
 		});
 		p('Element loans track the buffer field and concrete specialization.', a => {
 			const fields = (field: string, read = 'state') => `type State = [buffer: Buffer<String>, other: Buffer<String>];

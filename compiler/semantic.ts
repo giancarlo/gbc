@@ -1437,7 +1437,7 @@ export function createSemanticContext(
 		return indices;
 	}
 
-	function returnedArguments(target: SymbolMap['function'], args: Node | undefined, resolve: (node: Node) => Type = resolver): Node[] | undefined {
+	function returnedArguments(target: SymbolMap['function'], args: Node | undefined, resolve: (node: Node) => Type = resolver, resolveCall: BorrowCallResolver = effectiveCallFunction): Node[] | undefined {
 		const params = target.parameters ?? [];
 		const facts = bindCallArguments(params, argumentNodes(args));
 		const bound = params.length ? facts.arguments : argumentNodes(args);
@@ -1451,7 +1451,7 @@ export function createSemanticContext(
 			if (!value || seen.has(index)) return [];
 			if (!facts.defaulted.includes(index)) return [value];
 			seen.add(index);
-			return borrowOrigins(value).flatMap(origin => {
+			return borrowOrigins(value, resolveCall).flatMap(origin => {
 				const parameter = params.findIndex(parameter => parameter === origin);
 				return parameter < 0 ? [value] : expand(parameter, new Set(seen));
 			});
@@ -1483,7 +1483,7 @@ export function createSemanticContext(
 		if (freshCall(node, target)) return [node];
 		const type = resolver(node);
 		if (target?.returnOwnership !== 'var' && type.kind === 'type' && type.family !== 'unknown' && !isHeapType(type)) return [staticBorrowOrigin];
-		const values = target ? returnedArguments(target, node.children[1]) ?? [] : argumentNodes(node.children[1]);
+		const values = target ? returnedArguments(target, node.children[1], resolver, resolveCall) ?? [] : argumentNodes(node.children[1]);
 		const origins = [...new Set(values.flatMap(value => borrowOrigins(value, resolveCall, visit, new Set(seen), scope)))];
 		if (target?.returnOwnership !== 'var') origins.push(target ?? staticBorrowOrigin);
 		return origins.length ? origins : [staticBorrowOrigin];
@@ -1838,7 +1838,7 @@ export function createSemanticContext(
 		if (member) return initializer(member, visit, seen, suffix);
 	}
 
-	function knownInt(node: Node | undefined, measureSize: (node: Node) => Node | number | undefined): bigint | undefined {
+	function knownInt(node: Node | undefined, measureSize: (node: Node) => Node | number | undefined, bindings?: ReadonlyMap<Symbol, Node>): bigint | undefined {
 		if (!node) return;
 		const values = new Map<Symbol, bigint | undefined>();
 
@@ -1856,11 +1856,13 @@ export function createSemanticContext(
 		function integer(input: Node): bigint | undefined {
 			const expr = constantSource(input);
 			if (!expr) return;
-			if (expr.kind === 'ident' && expr.symbol.definition?.kind === 'def') {
+			if (expr.kind === 'ident') {
 				const symbol = expr.symbol;
+				const source = symbol.definition?.kind === 'def' ? symbol.definition.value : bindings?.get(symbol);
+				if (!source) return;
 				if (values.has(symbol)) return values.get(symbol);
 				values.set(symbol, undefined);
-				const value = integer(expr.symbol.definition.value);
+				const value = integer(source);
 				values.set(symbol, value);
 				return value;
 			}

@@ -299,6 +299,7 @@ export interface CheckedProgram<Context extends AstContext> {
 			readonly name?: string;
 			readonly parameters: readonly CheckedAstType[];
 			readonly ownedParameters?: readonly boolean[];
+			readonly resultOwnership?: OwnershipMode;
 			readonly result: CheckedAstType;
 			readonly input?: CheckedAstType;
 			readonly cardinality: 'zero' | 'one' | 'many';

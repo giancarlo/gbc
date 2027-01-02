@@ -161,44 +161,45 @@ export function checker({
 
 	type TruthMemo = Map<Node, boolean | undefined>;
 
-	function knownTruth(node: Node, memo: TruthMemo = new Map(), assume?: (probe: SlotProbe) => boolean | undefined): boolean | undefined {
-		const value = initializer(node) ?? node;
+	function knownTruth(node: Node, memo: TruthMemo = new Map(), assume?: (probe: SlotProbe) => boolean | undefined, bindings?: WindowBindings): boolean | undefined {
+		const input = boundWindowInput(node, bindings);
+		const value = initializer(input) ?? input;
 		if (memo.has(value)) return memo.get(value);
 		memo.set(value, undefined);
-		const result = evaluateTruth(value, memo, assume);
+		const result = evaluateTruth(value, memo, assume, bindings);
 		memo.set(value, result);
 		return result;
 	}
 
-	function evaluateTruth(value: Node, memo: TruthMemo, assume?: (probe: SlotProbe) => boolean | undefined): boolean | undefined {
+	function evaluateTruth(value: Node, memo: TruthMemo, assume?: (probe: SlotProbe) => boolean | undefined, bindings?: WindowBindings): boolean | undefined {
 		const probe = occupancy.get(value.kind === '>>' ? value.children.at(-1) ?? value : value);
 		if (probe) return probeState(probe, assume);
 		if (value.kind === 'ident' && value.symbol.kind === 'literal' && typeof value.symbol.value === 'boolean')
 			return value.symbol.value;
 		if (value.kind === '!') {
-			const operand = knownTruth(value.children[0], memo, assume);
+			const operand = knownTruth(value.children[0], memo, assume, bindings);
 			return operand === undefined ? undefined : !operand;
 		}
 		if (value.kind === '&&' || value.kind === '||') {
-			const left = knownTruth(value.children[0], memo, assume);
+			const left = knownTruth(value.children[0], memo, assume, bindings);
 			const stop = value.kind === '||';
 			if (left === stop) return stop;
-			const right = knownTruth(value.children[1], memo, assume);
+			const right = knownTruth(value.children[1], memo, assume, bindings);
 			return left !== undefined || right === stop ? right : undefined;
 		}
 		if (value.kind === '?') {
-			const test = knownTruth(value.children[0], memo, assume);
+			const test = knownTruth(value.children[0], memo, assume, bindings);
 			const branch = test === undefined ? undefined : value.children[test ? 1 : 2];
-			return branch && knownTruth(branch, memo, assume);
+			return branch && knownTruth(branch, memo, assume, bindings);
 		}
-		return knownComparison(value, memo, assume);
+		return knownComparison(value, memo, assume, bindings);
 	}
 
-	function knownComparison(value: Node, memo: TruthMemo, assume?: (probe: SlotProbe) => boolean | undefined): boolean | undefined {
+	function knownComparison(value: Node, memo: TruthMemo, assume?: (probe: SlotProbe) => boolean | undefined, bindings?: WindowBindings): boolean | undefined {
 		if (value.kind !== '==' && value.kind !== '!=' && value.kind !== '<' && value.kind !== '<=' &&
 			value.kind !== '>' && value.kind !== '>=') return;
 		const [left, right] = value.children.map(child =>
-			constantInteger(child, new Set()) ?? knownTruth(child, memo, assume));
+			constantInteger(child, new Set(), bindings) ?? knownTruth(child, memo, assume, bindings));
 		if (left === undefined || right === undefined) return;
 		switch (value.kind) {
 			case '==': return left === right;
@@ -482,16 +483,19 @@ export function checker({
 
 	const maxInt32 = 2147483647;
 
-	function measureBounds(node: Node, seen: Set<Node>): Bounds | undefined {
+	function measureBounds(node: Node, seen: Set<Node>, bindings?: WindowBindings): Bounds | undefined {
 		const measure = slotMeasure(node);
 		if (!measure?.buffer || (measure.op !== 'length' && measure.op !== 'capacity')) return;
-		const buffer = semantic.explicitThread(itemValue(measure.buffer));
+		const original = semantic.explicitThread(itemValue(measure.buffer));
+		const buffer = boundWindowInput(original, bindings);
 		const ctor = initializer(buffer);
+		const window = windowBounds(buffer, new Set(seen), bindings);
+		if (window) return window;
 		if (measure.op === 'length') {
 			const size = constantLength(buffer, ctor);
 			if (size !== undefined) return { minimum: size, limit: size };
 		}
-		return bufferBounds(buffer, ctor, node.end, measure.op === 'capacity', seen);
+		return bufferBounds(buffer, ctor, buffer === original ? node.end : buffer.end, measure.op === 'capacity', seen);
 	}
 
 	function bufferBounds(buffer: Node, ctor: Node | undefined, at: number, capacity: boolean, seen = new Set<Node>()) {
@@ -499,56 +503,139 @@ export function checker({
 		if (ctor?.kind !== 'call' || ctor.children[0].kind !== 'typeident') return dynamic;
 		const target = resolveType(ctor.children[0]);
 		if (target?.kind !== 'type' || target.family !== 'buffer') return dynamic;
-		const size = indexBounds(ctor.children[1], new Set(seen)) ?? dynamic;
+		const size: Bounds = indexBounds(ctor.children[1], new Set(seen)) ?? dynamic;
+		if (size.choices && (capacity || !target.components?.length)) return size;
 		const bounds = capacity || !target.components?.length ? size : arrayBounds(buffer, at);
 		return { minimum: Math.max(0, bounds.minimum), limit: Math.min(bounds.limit, size.limit, dynamic.limit) };
 	}
 
-	function unaryBounds(node: NodeMap['negate'] | NodeMap['~'], seen: Set<Node>): Bounds | undefined {
+	type Decisions = readonly { scope?: WindowBindings; condition: Node; branch: number }[];
+	const unknownExtent: Bounds = { minimum: 0, limit: maxInt32 };
+
+	function selectedBounds(value: Bounds, decisions: Decisions): Bounds {
+		while (value.condition && value.choices) {
+			const condition = value.condition;
+			const choice = decisions.find(entry => entry.scope === value.scope && samePath(entry.condition, condition))?.branch;
+			if (choice === undefined) break;
+			const selected = value.choices[choice];
+			if (!selected) break;
+			value = value.owners && !selected.owners ? { ...selected, owners: value.owners } : selected;
+		}
+		return value;
+	}
+
+	function combineBounds(left: Bounds, right: Bounds,
+		evaluate: (a: Bounds, b: Bounds, size: Bounds, decisions: Decisions) => Bounds | undefined,
+		size: Bounds = unknownExtent, decisions: Decisions = []): Bounds | undefined {
+		left = selectedBounds(left, decisions);
+		right = selectedBounds(right, decisions);
+		size = selectedBounds(size, decisions);
+		const { condition, scope } = left.condition ? left : right.condition ? right : size;
+		if (!condition) return evaluate(left, right, size, decisions);
+		const branch = (i: number) => combineBounds(left, right, evaluate, size, [...decisions, { condition, scope, branch: i }]);
+		const a = branch(0), b = branch(1);
+		if (a && b) return mergeBounds(a, b, condition, scope);
+	}
+
+	function mapBounds(bounds: Bounds, evaluate: (value: Bounds) => Bounds | undefined) {
+		return combineBounds(bounds, bounds, evaluate);
+	}
+
+	function unaryBounds(node: NodeMap['negate'] | NodeMap['~'], seen: Set<Node>, bindings?: WindowBindings): Bounds | undefined {
 		const type = resolver(node);
 		if (type.kind !== 'type' || type.family !== 'int' || type.size !== 4) return;
-		const bounds = indexBounds(node.children[0], seen);
+		const bounds = indexBounds(node.children[0], seen, bindings);
 		if (!bounds || bounds.minimum < ~maxInt32 || bounds.limit > maxInt32) return;
 		const base = node.kind === '~' ? -1 : 0;
 		if (base - bounds.minimum > maxInt32) return;
-		return { minimum: base - bounds.limit, limit: base - bounds.minimum };
+		return mapBounds(bounds, value => ({ minimum: base - value.limit, limit: base - value.minimum }));
 	}
 
-	function arithmeticBounds(node: Node, seen: Set<Node>): Bounds | undefined {
-		if (node.kind !== '+' && node.kind !== '-' && node.kind !== '*' && node.kind !== '/') return;
+	type IndexOp = Parameters<typeof semantic.fold>[0];
+
+	function indexOperator(kind: Node['kind']): kind is IndexOp {
+		return ['+', '-', '*', '/', '%', '&', '|', '^', '<:', ':>'].includes(kind);
+	}
+
+	function arithmeticBounds(node: Node, seen: Set<Node>, bindings?: WindowBindings): Bounds | undefined {
+		const op = node.kind;
+		if (!indexOperator(op) || !('children' in node) || !node.children) return;
 		const type = resolver(node);
 		if (type.kind !== 'type' || type.family !== 'int' || type.size !== 4) return;
-		const left = indexBounds(node.children[0], new Set(seen));
-		const right = indexBounds(node.children[1], new Set(seen));
-		if (!left || !right || (node.kind === '/' && right.minimum <= 0 && right.limit >= 0)) return;
+		const [x, y] = node.children;
+		if (!x || !y) return;
+		const left = indexBounds(x, new Set(seen), bindings);
+		if (!left) return;
+		if (sameIndex(x, y, bindings)) return mapBounds(left, a => foldBounds(op, a, a));
+		const right = indexBounds(y, new Set(seen), bindings);
+		if (right) return combineBounds(left, right, (a, b) => foldBounds(op, a, b));
+	}
+
+	function foldBounds(op: IndexOp, left: Bounds, right: Bounds): Bounds | undefined {
+		if (op === '/' && right.minimum <= 0 && right.limit >= 0) return;
+		if (!['+', '-', '*', '/'].includes(op) && (left.minimum !== left.limit || right.minimum !== right.limit)) return;
 		const values: number[] = [];
 		for (const a of [left.minimum, left.limit])
 			for (const b of [right.minimum, right.limit]) {
 				if (!Number.isFinite(a) || !Number.isFinite(b)) return;
-				const result = semantic.fold(node.kind, BigInt(a), BigInt(b), 31n);
+				const result = semantic.fold(op, BigInt(a), BigInt(b), 31n);
 				if (result === undefined || BigInt.asIntN(32, result) !== result) return;
 				values.push(Number(result));
 			}
 		return { minimum: Math.min(...values), limit: Math.max(...values) };
 	}
 
-	function constantInteger(index: Node, seen: Set<Node>) {
+	function constantInteger(index: Node, seen: Set<Node>, bindings?: WindowBindings) {
 		return semantic.knownInt(index, node => {
-			const bounds = measureBounds(node, seen);
+			const owner = inputCaller(node, bindings);
+			const bounds = owner ? indexBounds(node, new Set(owner.seen), owner.bindings) : measureBounds(node, seen, bindings);
 			if (bounds && bounds.limit === bounds.minimum && Number.isFinite(bounds.limit)) return bounds.limit;
-		});
+		}, bindings);
 	}
 
-	function indexBounds(index: Node | undefined, seen = new Set<Node>()): Bounds | undefined {
+	const scopedBounds = new WeakMap<WindowBindings, Map<Node, Bounds | undefined>>();
+	const localBounds = new Map<Node, Bounds | undefined>();
+
+	function conditionalIndex(source: NodeMap['?'], seen: Set<Node>, bindings?: WindowBindings) {
+		const [condition, left, right] = source.children;
+		if (!right) return;
+		const input = boundWindowInput(condition, bindings);
+		const truth = knownTruth(input, new Map(), undefined, bindings);
+		if (truth !== undefined) return indexBounds(truth ? left : right, seen, bindings);
+		const a = indexBounds(left, new Set(seen), bindings);
+		const b = samePath(left, right) ? a : indexBounds(right, seen, bindings);
+		return a && b && mergeBounds(a, b, input, input === condition ? bindings : undefined);
+	}
+
+	function indexBounds(index: Node | undefined, seen = new Set<Node>(), bindings?: WindowBindings): Bounds | undefined {
 		if (!index || seen.has(index)) return;
+		const input = boundWindowInput(index, bindings);
+		const caller = inputCaller(input, bindings);
+		if (caller) return indexBounds(input, new Set(caller.seen), caller.bindings);
 		seen.add(index);
 		const source = initializer(index) ?? index;
-		const measured = measureBounds(source, seen);
+		let cache = bindings ? scopedBounds.get(bindings) : localBounds;
+		if (!cache && bindings) {
+			cache = new Map<Node, Bounds | undefined>();
+			scopedBounds.set(bindings, cache);
+		}
+		if (cache?.has(source)) return cache.get(source);
+		const result = evaluateIndex(source, seen, bindings);
+		cache?.set(source, result);
+		return result;
+	}
+
+	function evaluateIndex(source: Node, seen: Set<Node>, bindings?: WindowBindings): Bounds | undefined {
+		const emitted = emittedSource(source);
+		if (emitted) return indexBounds(emitted, seen, bindings);
+		if (source.kind === '?' && source.children[2])
+			return conditionalIndex(source, seen, bindings);
+		const measured = measureBounds(source, seen, bindings);
 		if (measured) return measured;
-		const constant = constantInteger(index, seen);
+		const constant = constantInteger(source, seen, bindings);
 		if (constant !== undefined) return { minimum: Number(constant), limit: Number(constant) };
-		if (source.kind === 'negate' || source.kind === '~') return unaryBounds(source, seen);
-		return arithmeticBounds(source, seen);
+		if (source.kind === 'negate' || source.kind === '~') return unaryBounds(source, seen, bindings);
+		return arithmeticBounds(source, seen, bindings);
 	}
 
 	function isSlotLimit(buffer: Node, index: Node, at: number) {
@@ -567,6 +654,504 @@ export function checker({
 
 	function checksByteOffsets(fn: SymbolMap['function']) {
 		return fn === stringSlice || isStringRead(fn);
+	}
+
+	function windowTarget(source: Node, context = semantic) {
+		if (source.kind === 'call') return context.effectiveCallFunction(source);
+		if (source.kind === '>>' && source.children.length === 2 && source.children[1])
+			return pipeStageFn(source.children[1]);
+	}
+
+	function windowInputs(source: Node, fn: SymbolMap['function'], context = semantic) {
+		const params = fn.parameters ?? [];
+		const input = source.kind === '>>' ? source.children[0] : source.kind === 'call' ? source.children[1] : undefined;
+		return input && (source.kind === '>>' || input.kind === 'data')
+			? context.stageArguments(input, context.resolver(input), params)
+			: bindCallArguments(params, argumentNodes(input)).arguments;
+	}
+
+	function windowArguments(source: Node, context = semantic) {
+		const fn = windowTarget(source, context);
+		if (fn && fn.flags & Flags.Intrinsic && fn.name === 'window') return windowInputs(source, fn, context);
+	}
+
+	function indexIdentity(value: Node, bindings?: WindowBindings): Node {
+		const input = boundWindowInput(value, bindings);
+		const source = initializer(input) ?? input;
+		if (!['+', '-', '|', '^', '<:', ':>', '*', '/'].includes(source.kind)) return input;
+		const [x, y] = childNodes(source);
+		if (!x || !y) return input;
+		const neutral = source.kind === '*' || source.kind === '/' ? 1n : 0n;
+		if (constantInteger(y, new Set(), bindings) === neutral) return indexIdentity(x, bindings);
+		if (['+', '|', '^', '*'].includes(source.kind) && constantInteger(x, new Set(), bindings) === neutral)
+			return indexIdentity(y, bindings);
+		return input;
+	}
+
+	function sameIndex(left: Node, right: Node, bindings?: WindowBindings, pairs = new Map<Node, Map<Node, boolean>>()): boolean {
+		left = indexIdentity(left, bindings);
+		right = indexIdentity(right, bindings);
+		if (samePath(left, right)) return true;
+		const a = initializer(left) ?? left, b = initializer(right) ?? right;
+		const previous = pairs.get(a)?.get(b);
+		if (previous !== undefined) return previous;
+		const matches = compareIndex(a, b, bindings, pairs);
+		const row = pairs.get(a) ?? new Map<Node, boolean>();
+		row.set(b, matches);
+		pairs.set(a, row);
+		return matches;
+	}
+
+	function compareIndex(a: Node, b: Node, bindings: WindowBindings | undefined, pairs: Map<Node, Map<Node, boolean>>) {
+		if (a.kind === 'number' && b.kind === 'number') return a.value === b.value;
+		if (a.kind !== b.kind || !['+', '-', '*', '/', '%', '&', '|', '^', '<:', ':>', 'negate', '~'].includes(a.kind)) return false;
+		const x = childNodes(a), y = childNodes(b);
+		if (!x.length || x.length !== y.length) return false;
+		const equal = (i: number, j: number) => !!x[i] && !!y[j] && sameIndex(x[i], y[j], bindings, pairs);
+		return x.every((_, i) => equal(i, i)) ||
+			(['+', '*', '&', '|', '^'].includes(a.kind) && equal(0, 1) && equal(1, 0));
+	}
+
+	function mergeBounds(left: Bounds, right: Bounds, condition?: Node, scope?: WindowBindings): Bounds {
+		if (left === right) return left;
+		const minimum = Math.min(left.minimum, right.minimum), limit = Math.max(left.limit, right.limit);
+		const owners = left.owners && right.owners ? [...new Set([...left.owners, ...right.owners])] : undefined;
+		if (minimum === limit && !owners) return { minimum, limit };
+		const count = (left.count ?? 1) + (right.count ?? 1);
+		if (count > 256) return { minimum, limit, owners };
+		return { condition, scope, count, choices: [left, right], owners, minimum, limit };
+	}
+
+	type WindowBindings = Map<Symbol, Node>;
+	const callers = new WeakMap<WindowBindings, { bindings?: WindowBindings; seen: Set<Node> }>();
+
+	function inputCaller(input: Node, bindings?: WindowBindings) {
+		if (bindings && [...bindings.values()].includes(input)) return callers.get(bindings);
+	}
+
+	function boundWindowInput(value: Node, bindings?: WindowBindings) {
+		if (!bindings) return value;
+		const input = initializer(value) ?? value;
+		return input.kind === 'ident' ? bindings.get(input.symbol) ?? value : value;
+	}
+
+	function returnedWindowBounds(source: Node, seen: Set<Node>, bindings?: WindowBindings, at?: number): Bounds | undefined {
+		const emitted = emittedSource(source);
+		if (emitted) return windowBounds(emitted, seen, bindings, at);
+		if (source.kind === '?' && source.children[2]) {
+			const truth = knownTruth(source.children[0], new Map(), undefined, bindings);
+			if (truth !== undefined) return windowBounds(truth ? source.children[1] : source.children[2], seen, bindings, at);
+			const left = windowBounds(source.children[1], new Set(seen), bindings, at);
+			if (samePath(source.children[1], source.children[2])) return left;
+			const right = windowBounds(source.children[2], new Set(seen), bindings, at);
+			const condition = boundWindowInput(source.children[0], bindings);
+			if (left || right) {
+				const a = left ?? windowBounds(source.children[1], new Set(seen), bindings, source.end);
+				const b = right ?? windowBounds(source.children[2], seen, bindings, source.end);
+				if (a && b) return mergeBounds(a, b, condition, condition === source.children[0] ? bindings : undefined);
+			}
+			return;
+		}
+		const next = returnedInput(source, seen, bindings);
+		if (next) return windowBounds(next.value, seen, next.bindings, at);
+	}
+
+	function returnedInput(source: Node, seen: Set<Node>, bindings?: WindowBindings) {
+		const target = windowTarget(source);
+		const fn = target?.definition;
+		if (!target || fn?.kind !== 'fn' || !fn.statements || seen.has(fn)) return;
+		const results = fn.statements.filter(statement => statement.kind === 'next');
+		const result = results[0]?.children?.[0];
+		if (results.length !== 1 || !result) return;
+		const args = windowInputs(source, target);
+		const scope = new Map(bindings);
+		fn.parameters?.forEach(({ symbol }, i) => {
+			const arg = args[i];
+			if (arg) scope.set(symbol, boundWindowInput(arg, bindings));
+		});
+		const forwarded = boundWindowInput(result, scope);
+		if (forwarded !== result) return { value: forwarded, bindings };
+		callers.set(scope, { bindings, seen: new Set(seen) });
+		seen.add(fn);
+		return { value: result, bindings: scope };
+	}
+
+	type WindowCache = Map<number | undefined, Map<Node, Bounds | undefined>>;
+	let checkedWindows: WindowCache | undefined;
+	const boundWindows = new WeakMap<WindowBindings, WindowCache>();
+
+	function windowCache(bindings: WindowBindings | undefined, at: number | undefined) {
+		let caches = bindings ? boundWindows.get(bindings) : checkedWindows;
+		if (!caches) {
+			if (!bindings) return;
+			caches = new Map();
+			boundWindows.set(bindings, caches);
+		}
+		let cache = caches.get(at);
+		if (!cache) {
+			cache = new Map();
+			caches.set(at, cache);
+		}
+		return cache;
+	}
+
+	function windowBounds(value: Node, seen = new Set<Node>(), bindings?: WindowBindings, at?: number): Bounds | undefined {
+		const input = boundWindowInput(value, bindings);
+		const caller = inputCaller(input, bindings);
+		if (caller)
+			return windowBounds(input, new Set(caller.seen), caller.bindings, at === undefined ? undefined : input.end);
+		const source = initializer(input);
+		if (!source || seen.has(source)) return;
+		if (at !== undefined && source.kind === 'call' && source.children[0].kind === 'typeident')
+			return { ...bufferBounds(input, source, bindings ? input.end : at, false, seen), endpoint: source.children[1], bindings, owners: [input] };
+		const args = windowArguments(source);
+		const cache = windowCache(bindings, args ? undefined : at);
+		if (cache?.has(source)) return cache.get(source);
+		seen.add(source);
+		const bounds = args
+			? rangeBounds(args.map(arg => arg && boundWindowInput(arg, bindings)), source.end, seen, bindings)
+			: returnedWindowBounds(source, seen, bindings, at);
+		cache?.set(source, bounds);
+		return bounds;
+	}
+
+	function rangeBounds(args: readonly (Node | undefined)[], at: number, seen: Set<Node>, bindings?: WindowBindings): Bounds {
+		const backing = args[0] && windowBounds(args[0], new Set(seen), bindings, bindings ? args[0].end : at);
+		const left = indexBounds(args[1], new Set(seen), bindings);
+		const right = indexBounds(args[2], new Set(seen), bindings);
+		const width = args[1] && args[2] && rangeWidth(args[1], args[2], bindings);
+		const dynamic = { minimum: 0, limit: maxInt32 };
+		return combineBounds(left ?? dynamic, right ?? dynamic, (a, b, size) => ({
+			origin: args[1], endpoint: args[2], bindings,
+			minimum: Math.max(0, b.minimum - a.limit, width?.minimum ?? 0),
+			limit: Math.min(width?.limit ?? maxInt32, Math.min(size.limit, b.limit) - Math.max(0, a.minimum)),
+		}), backing) ?? dynamic;
+	}
+
+	function rangeStatus(left: Bounds, right: Bounds, size: Bounds, at: number, origin: Node, endpoint: Node) {
+		const width = rangeWidth(origin, endpoint) ?? unknownExtent;
+		return combineBounds(left, right, (a, b, owner, decisions) => {
+			const first = Math.max(0, a.minimum), last = Math.min(b.limit, owner.limit);
+			const count = Math.max(0, width.minimum, b.minimum - a.limit);
+			if (first + count > last || count > width.limit || a.limit < 0 || b.minimum > owner.limit)
+				return { minimum: 0, limit: 0 };
+			const start = Math.min(a.limit, last - count), end = Math.max(b.minimum, first + count);
+			const vacant = count > 0 && owner.owners?.every(buffer =>
+				windowVacancy(buffer, { start, end, count, first, last, origin, endpoint }, at, owner.limit, decisions));
+			const status = vacant ? 1 : 2;
+			return { minimum: status, limit: status };
+		}, size)?.limit;
+	}
+
+	function checkWindow(buffer: Node, start: Node, end: Node, at: number) {
+		const left = indexBounds(start), right = indexBounds(end);
+		if (left && left.limit < 0) return error('window start must be non-negative', start);
+		if (right && right.limit < 0) return error('window end must be non-negative', end);
+		if (left && right && left.minimum > right.limit) return error('window start must not exceed end', start);
+		const size: Bounds = windowBounds(buffer, new Set(), undefined, at) ?? { minimum: 0, limit: maxInt32 };
+		if (Math.max(left?.minimum ?? 0, right?.minimum ?? 0) > size.limit)
+			return error(`window range exceeds buffer length (at most ${size.limit})`, end);
+		const status = rangeStatus(left ?? unknownExtent, right ?? unknownExtent, size, at, start, end);
+		if (status === 0)
+			return error('window range must satisfy 0 <= start <= end <= buffer length', end);
+		if ([start, end].some(bound => exceedsExtent(buffer, bound, size, at)))
+			return error('window range exceeds buffer length', end);
+		if (status === 1)
+			error('window includes a vacant slot; initialize every element with set first', buffer);
+	}
+
+	type RequiredSlots = { origin: Node; endpoint: Node; start: number; end: number; count: number; first: number; last: number };
+
+	function windowVacancy(buffer: Node, required: RequiredSlots, at: number, limit: number, decisions: Decisions) {
+		const type = resolver(buffer);
+		if (type.kind !== 'type' || type.family !== 'buffer' || !hasHandle(type.elem)) return false;
+		const writes: Growth[] = [];
+		visitStorageWrites(buffer, at, write => writes.push(write));
+		const merged = mergeWrites(writes).map(write =>
+			write.index && !write.span ? { ...write, span: slotBounds(write.index) } : write);
+		let budget = 256;
+		function vacant(path: Decisions): boolean {
+			if (hasVacancy(merged, required, at, limit, path)) return true;
+			if (relativeVacancy(merged, required, at, path)) return true;
+			if (--budget <= 0) return false;
+			const seen: Bounds[] = [];
+			for (const write of merged) {
+				const bounds = selectedBounds(write.span ?? unknownExtent, path);
+				const { condition, scope } = bounds;
+				if (!condition) continue;
+				if (seen.some(b => b.scope === scope && b.condition && samePath(b.condition, condition)))
+					return [0, 1].every(branch => vacant([...path, { condition, scope, branch }]));
+				seen.push(bounds);
+			}
+			return false;
+		}
+		return vacant(decisions);
+	}
+
+	function slotBounds(value: Node, memo = new Map<Node, Bounds>()): Bounds {
+		const slot = indexIdentity(value);
+		const source = initializer(slot) ?? slot;
+		const cached = memo.get(source);
+		if (cached) return cached;
+		let bounds = indexBounds(slot) ?? unknownExtent;
+		if (source.kind === '?' && source.children[2]) {
+			const [condition, left, right] = source.children;
+			const truth = knownTruth(condition);
+			if (truth !== undefined || sameIndex(left, right))
+				return slotBounds(truth === false ? right : left, memo);
+			bounds = mergeBounds(slotBounds(left, memo), slotBounds(right, memo), condition);
+		}
+		const result = { ...bounds, slot };
+		memo.set(source, result);
+		return result;
+	}
+
+	function mergeWritePair(write: Growth, other: Growth, guard: Guard, index: Node, alternate: Node): Growth {
+		if (!write.span && !other.span && sameIndex(index, alternate)) return { ...write, branch: guard.parent };
+		const previous = other.span ?? slotBounds(alternate);
+		const current = write.span ?? slotBounds(index);
+		const span = guard.expected ? mergeBounds(current, previous, guard.condition) : mergeBounds(previous, current, guard.condition);
+		return { ...write, branch: guard.parent, span, index: guard.condition };
+	}
+
+	function mergeWrites(writes: Growth[]) {
+		const result: Growth[] = [];
+		const pending = new Map<Node, Growth>();
+		for (let write of writes) {
+			while (write.branch) {
+				const guard = write.branch;
+				if (guard.taken) {
+					write = { ...write, branch: guard.parent };
+					continue;
+				}
+				const other = pending.get(guard.condition);
+				if (!other) {
+					pending.set(guard.condition, write);
+					break;
+				}
+				if (other.branch?.expected === guard.expected || !write.single || !other.single ||
+					!write.index || !other.index || write.clear !== other.clear) {
+					if (!write.clear) result.push(write);
+					break;
+				}
+				pending.delete(guard.condition);
+				write = mergeWritePair(write, other, guard, write.index, other.index);
+			}
+			if (!write.branch) result.push(write);
+		}
+		for (const write of pending.values()) if (!write.clear) result.push(write);
+		return result;
+	}
+
+	function relativeVacancy(writes: Growth[], required: RequiredSlots, at: number, path: Decisions) {
+		const { origin, endpoint, count } = required;
+		if (required.first === required.start && required.last === required.end) return false;
+		const relative = writes.map(write => {
+			const { slot } = selectedBounds(write.span ?? unknownExtent, path);
+			if (!slot) return { ...write, span: write.clear ? { minimum: count, limit: count } : unknownExtent };
+			const beforeEnd = rangeWidth(slot, endpoint);
+			const offset = rangeWidth(origin, slot);
+			if (write.clear && (!offset || offset.minimum < 0 || offset.limit >= count))
+				return { ...write, span: { minimum: count, limit: count } };
+			const span = beforeEnd && beforeEnd.limit <= 0 ? { minimum: count, limit: count } : offset ?? unknownExtent;
+			return { ...write, span: { ...span, slot } };
+		});
+		return hasVacancy(relative, { ...required, first: 0, start: 0, end: count, last: count }, at, count, path);
+	}
+
+	function hasVacancy(writes: Growth[], required: RequiredSlots, at: number, limit: number, decisions: Decisions) {
+		const { start, end, first, last, count } = required;
+		const final = new Set<number | Node>();
+		const refills: Bounds[] = [];
+		const assigned = new Map<Bounds, Bounds[]>();
+		const cleared: Bounds[] = [];
+		for (const write of writes.toSorted((a, b) => b.start - a.start)) {
+			const slot = write.index;
+			if (!write.single || !slot) return false;
+			if (write.clear && write.until < at) continue;
+			const bounds = selectedBounds(write.span ?? unknownExtent, decisions);
+			const low = Math.max(0, bounds.minimum);
+			const high = Math.min(limit - 1, bounds.limit);
+			if (!intersectsSlots(bounds, { minimum: first, limit: last - 1 })) continue;
+			if (duplicateSlot(final, bounds.slot, low, high)) continue;
+			const range = { minimum: low, limit: high, choices: bounds.choices };
+			if (!write.clear) refills.push(range);
+			else if (low >= start && high < end) {
+				const candidates = refills.filter(fill => intersectsSlots(fill, range));
+				if (!candidates.length) return true;
+				if (!cleared.some(other => intersectsSlots(other, range))) {
+					if (!assignRefill(candidates, assigned)) return true;
+					cleared.push(range);
+				}
+			}
+		}
+		if (refills.length < count) return true;
+		if (start >= end) return false;
+		if (refills.filter(fill => intersectsSlots(fill, { minimum: start, limit: end - 1 })).length < end - start) return true;
+		if (!refills.some(range => range.choices)) return false;
+		return !coversWindow(refills, start, end);
+	}
+
+	function coversWindow(refills: Bounds[], start: number, end: number) {
+		const assigned = new Map<Bounds, Bounds[]>();
+		for (let i = start; i < end; i++) {
+			const slot = { minimum: i, limit: i };
+			const candidates = refills.filter(fill => intersectsSlots(fill, slot));
+			if (!assignRefill(candidates, assigned)) return false;
+		}
+		return true;
+	}
+
+	function assignRefill(candidates: Bounds[], assigned: Map<Bounds, Bounds[]>, seen = new Set<Bounds>()): boolean {
+		for (const fill of candidates) {
+			if (seen.has(fill)) continue;
+			seen.add(fill);
+			const previous = assigned.get(fill);
+			if (!previous || assignRefill(previous, assigned, seen)) {
+				assigned.set(fill, candidates);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	function intersectsSlots(left: Bounds, right: Bounds): boolean {
+		if (left.limit < right.minimum || right.limit < left.minimum) return false;
+		if (left.choices) return left.choices.some(choice => intersectsSlots(choice, right));
+		if (right.choices) return right.choices.some(choice => intersectsSlots(left, choice));
+		return true;
+	}
+
+	function identicalSlot(left: Node, right: Node) {
+		if (sameIndex(left, right)) return true;
+		const distance = rangeWidth(left, right);
+		return distance?.minimum === 0 && distance.limit === 0;
+	}
+
+	function duplicateSlot(slots: Set<number | Node>, slot: Node | undefined, low: number, high: number) {
+		if (low === high) {
+			if (slots.has(low)) return true;
+			slots.add(low);
+		} else if (slot) {
+			for (const index of slots)
+				if (typeof index !== 'number' && identicalSlot(index, slot)) return true;
+			slots.add(slot);
+		}
+		return false;
+	}
+
+	function offsetBounds(index: Node, matches: (value: Node) => boolean, bindings?: WindowBindings) {
+		const memo = new Map<Node, Bounds | undefined>();
+		function offset(value: Node): Bounds | undefined {
+			const input = indexIdentity(value, bindings);
+			const source = initializer(input) ?? input;
+			if (memo.has(source)) return memo.get(source);
+			memo.set(source, undefined);
+			const result = displacement(input, source);
+			memo.set(source, result);
+			return result;
+		}
+		function displacement(input: Node, source: Node): Bounds | undefined {
+			if (matches(input)) return { minimum: 0, limit: 0 };
+			if (source.kind !== '+' && source.kind !== '-') return;
+			const [left, right] = source.children;
+			const base = offset(left), delta = indexBounds(right, new Set(), bindings);
+			if (base && delta) return source.kind === '+'
+				? { minimum: base.minimum + delta.minimum, limit: base.limit + delta.limit }
+				: { minimum: base.minimum - delta.limit, limit: base.limit - delta.minimum };
+			if (source.kind === '-') return;
+			const other = offset(right), add = indexBounds(left, new Set(), bindings);
+			if (other && add) return { minimum: other.minimum + add.minimum, limit: other.limit + add.limit };
+		}
+		const distance = offset(index);
+		if (distance && distance.minimum >= -maxInt32 && distance.limit <= maxInt32) return distance;
+	}
+
+	type Terms = Map<Node, number>;
+
+	function addTerms(target: Terms, source: Terms, factor: number) {
+		for (const [term, count] of source) {
+			const sum = ((target.get(term) ?? 0) + Math.imul(count, factor)) | 0;
+			if (sum) target.set(term, sum);
+			else target.delete(term);
+		}
+		return target;
+	}
+
+	function rangeWidth(start: Node, end: Node, bindings?: WindowBindings, origin?: Node) {
+		const memo = new Map<Node, Terms>();
+		const atoms: Node[] = [];
+		function terms(value: Node): Terms {
+			const input = indexIdentity(value, bindings);
+			const source = initializer(input) ?? input;
+			const cached = memo.get(source);
+			if (cached) return cached;
+			const result = expand(source);
+			memo.set(source, result);
+			return result;
+		}
+		function expand(source: Node): Terms {
+			if (source.kind === '+' || source.kind === '-') {
+				const [left, right] = source.children;
+				return addTerms(new Map(terms(left)), terms(right), source.kind === '+' ? 1 : -1);
+			}
+			if (source.kind === 'negate') return addTerms(new Map(), terms(source.children[0]), -1);
+			if (source.kind === '*') {
+				const [left, right] = source.children;
+				const x = constantInteger(left, new Set(), bindings), y = constantInteger(right, new Set(), bindings);
+				if (x !== undefined) return addTerms(new Map(), terms(right), Number(x));
+				if (y !== undefined) return addTerms(new Map(), terms(left), Number(y));
+			}
+			const atom = atoms.find(node => sameIndex(node, source, bindings));
+			if (!atom) atoms.push(source);
+			return new Map([[atom ?? source, 1]]);
+		}
+		const difference = addTerms(new Map(terms(end)), terms(start), -1);
+		if (origin) addTerms(difference, terms(origin), 1);
+		let minimum = 0, limit = 0;
+		for (const [node, count] of difference) {
+			const bounds = indexBounds(node, new Set(), bindings);
+			if (!bounds) return;
+			const a = bounds.minimum * count, b = bounds.limit * count;
+			minimum += Math.min(a, b);
+			limit += Math.max(a, b);
+			if (!Number.isSafeInteger(minimum) || !Number.isSafeInteger(limit)) return;
+		}
+		if (minimum === limit) return { minimum: minimum | 0, limit: limit | 0 };
+		if (minimum >= -maxInt32 && limit <= maxInt32) return { minimum, limit };
+	}
+
+	function exceedsExtent(buffer: Node, bound: Node, size: Bounds, at: number) {
+		const distance = offsetBounds(bound, value => isSlotLimit(buffer, value, at));
+		if (distance && distance.minimum > 0) return true;
+		return pastEndpoint(size, bound, 1);
+	}
+
+	function pastEndpoint(size: Bounds, index: Node, threshold: number): boolean {
+		if (!size.endpoint) return !!size.choices?.every(choice => pastEndpoint(choice, index, threshold));
+		const distance = rangeWidth(size.endpoint, index, size.bindings, size.origin);
+		if (distance) return distance.minimum >= threshold;
+		const upper = rangeWidth(size.endpoint, index, size.bindings);
+		return !!upper && upper.minimum >= threshold;
+	}
+
+	function outsideWindow(size: Bounds, index: Node, bounds?: Bounds): boolean {
+		if (!size.limit || (bounds && (bounds.limit < 0 || bounds.minimum >= size.limit))) return true;
+		if (bounds?.condition && size.condition && bounds.scope === size.scope && samePath(bounds.condition, size.condition))
+			return !!bounds.choices?.every((choice, i) => outsideWindow(size.choices?.[i] ?? size, index, choice));
+		if (bounds?.choices) return bounds.choices.every(choice => outsideWindow(size, index, choice));
+		if (size.choices) return size.choices.every(choice => outsideWindow(choice, index, bounds));
+		return pastEndpoint(size, index, 0);
+	}
+
+	function checkWindowRead(buffer: Node, index: Node, at: number) {
+		const size = windowBounds(buffer);
+		if (!size) return;
+		const bounds = indexBounds(index);
+		if (bounds && bounds.limit < 0) return error('get index must be non-negative', index);
+		const distance = offsetBounds(index, value => isSlotLimit(buffer, value, at));
+		if (outsideWindow(size, index, bounds) || distance && distance.minimum >= 0)
+			error('get index must be less than window length', index);
 	}
 
 	function checkStringSlice(value?: Node, start?: Node, end?: Node) {
@@ -602,7 +1187,7 @@ export function checker({
 		return type?.kind === 'type' && type.family === 'buffer' && type.storage === 'sparse';
 	}
 
-	function sameIndex(written: Node | undefined, other: Bounds | undefined, index: Node, bounds: Bounds | undefined) {
+	function sameSlotIndex(written: Node | undefined, other: Bounds | undefined, index: Node, bounds: Bounds | undefined) {
 		return written && samePath(written, index) ||
 			bounds && bounds.minimum === other?.limit && bounds.limit === other.minimum;
 	}
@@ -644,7 +1229,7 @@ export function checker({
 	function testedSlot(condition: Node, buffer: Node, index: Node, since: number) {
 		const evaluate = (live: boolean) => knownTruth(condition, new Map(), probe => {
 			if (probe.node.end < since || !samePath(probe.buffer, buffer)) return;
-			if (sameIndex(probe.index, indexBounds(probe.index), index, indexBounds(index))) return live;
+			if (sameSlotIndex(probe.index, indexBounds(probe.index), index, indexBounds(index))) return live;
 		});
 		const vacant = evaluate(false), occupied = evaluate(true);
 		if (vacant !== undefined && vacant !== occupied) return occupied;
@@ -686,7 +1271,7 @@ export function checker({
 			last = write.start;
 			const next = write.clear ? false : write.index ? true : undefined;
 			if (write.start < node.end && node.end <= write.until && write.path === path &&
-				sameIndex(write.index, other, index, bounds)) live = next;
+				sameSlotIndex(write.index, other, index, bounds)) live = next;
 			else if (live !== next) live = undefined;
 		}
 		enter(guards.get(node));
@@ -734,8 +1319,8 @@ export function checker({
 		});
 	}
 
-	type Bounds = { limit: number; minimum: number };
-	type Growth = { branch?: Guard; skipped?: boolean; clear?: boolean; single: boolean; path: string; start: number; until: number; index?: Node; bounds?: Bounds };
+	type Bounds = { slot?: Node; count?: number; scope?: WindowBindings; condition?: Node; choices?: Bounds[]; limit: number; minimum: number; owners?: Node[]; bindings?: WindowBindings; origin?: Node; endpoint?: Node };
+	type Growth = { branch?: Guard; span?: Bounds; skipped?: boolean; clear?: boolean; single: boolean; path: string; start: number; until: number; index?: Node; bounds?: Bounds };
 	const pendingBounds: (() => void)[] = [];
 	const guardedWrites: { write: Growth; guard: Guard; until: number }[] = [];
 	const unconditional = new WeakMap<Node, number>();
@@ -764,13 +1349,12 @@ export function checker({
 	function recordGrowth(fn: SymbolMap['function'], buffer: Node | undefined, position: number, index?: Node, call?: Node) {
 		if (!buffer || fn.parameters?.[position]?.ownership !== 'var') return;
 		const clear = isUnset(fn) || !!(fn.flags & Flags.Intrinsic) && fn.name === 'extract';
-		if (clear && !sparseType(resolver(buffer))) return;
 		const { root, path, start } = bufferPath(semantic.explicitThread(buffer));
 		const writes = slotGrowth.get(root) ?? [];
 		const set = fn.flags & Flags.Intrinsic && fn.name === 'set';
 		const write: Growth = {
 			clear, path, start: call?.end ?? start, until: 0,
-			single: !!set && !repeated.has(buffer) && !(call && repeated.has(call)),
+			single: (clear || !!set) && !repeated.has(buffer) && !(call && repeated.has(call)),
 			index: set || clear ? index : undefined,
 		};
 		if (call) setWriteInterval(write, call);
@@ -786,9 +1370,7 @@ export function checker({
 		return write.bounds;
 	}
 
-	function arrayBounds(buffer: Node, at: number, since = 0) {
-		let minimum = 0;
-		const writes = new Map<number, Growth>();
+	function visitStorageWrites(buffer: Node, at: number, visit: (write: Growth, start: number) => void) {
 		initializer(buffer, (owner, suffix) => {
 			const { root, path, start: origin } = bufferPath(owner);
 			const start = owner === buffer ? at : origin;
@@ -797,13 +1379,20 @@ export function checker({
 			const end = scope?.end ?? start;
 			const full = path ? path + suffix : suffix.slice(1);
 			for (const write of slotGrowth.get(root) ?? []) {
-				if (write.skipped || write.start < since || write.start > end) continue;
-				if (!write.path || write.path === full || full.startsWith(write.path + '.')) {
-					const bounds = growthBounds(write);
-					writes.set(write.start, write);
-					if (!write.branch && write.start <= start && start <= write.until) minimum = Math.max(minimum, bounds.minimum);
-				}
+				if (!write.skipped && write.start <= end && (!write.path || write.path === full || full.startsWith(write.path + '.')))
+					visit(write, start);
 			}
+		});
+	}
+
+	function arrayBounds(buffer: Node, at: number, since = 0) {
+		let minimum = 0;
+		const writes = new Map<number, Growth>();
+		visitStorageWrites(buffer, at, (write, start) => {
+			if (write.clear || write.start < since) return;
+			const bounds = growthBounds(write);
+			writes.set(write.start, write);
+			if (!write.branch && write.start <= start && start <= write.until) minimum = Math.max(minimum, bounds.minimum);
 		});
 		let limit = 0;
 		for (const write of [...writes.values()].sort((a, b) => a.start - b.start)) {
@@ -893,6 +1482,19 @@ export function checker({
 			checkUnset(first, argNodes[0], argNodes[1], node);
 	}
 
+	function checkStorageArguments(chosen: SymbolMap['function'], argTypes: Type[], argNodes: readonly (Node | undefined)[], node: Node) {
+		if (chosen.flags & Flags.Intrinsic) {
+			const [buffer, start, end] = argNodes;
+			if (buffer && start && end && chosen.name === 'window')
+				pendingBounds.push(() => checkWindow(buffer, start, end, node.end));
+			if (buffer && start && chosen.name === 'get' && !isStringRead(chosen))
+				pendingBounds.push(() => checkWindowRead(buffer, start, node.end));
+		}
+		if (chosen === stringSlice) checkStringSlice(argNodes[0], argNodes[1], argNodes[2]);
+		if (isStringRead(chosen)) checkStringIndex(argNodes[0], argNodes[1]);
+		checkSlotAccess(chosen, argTypes[0], argNodes, node);
+	}
+
 	function checkCallArgs(
 		chosen: SymbolMap['function'],
 		argTypes: Type[],
@@ -909,9 +1511,7 @@ export function checker({
 		argTypes.forEach((_, i) => recordGrowth(chosen, argNodes[i], i, argNodes[1], node));
 		if (chosen.flags & Flags.Intrinsic && chosen.name === 'simd.store')
 			checkVectorRange(argNodes[0], argNodes[1], argTypes[2], node.end, resolve);
-		if (chosen === stringSlice) checkStringSlice(argNodes[0], argNodes[1], argNodes[2]);
-		if (isStringRead(chosen)) checkStringIndex(argNodes[0], argNodes[1]);
-		checkSlotAccess(chosen, argTypes[0], argNodes, node);
+		checkStorageArguments(chosen, argTypes, argNodes, node);
 		const bindings = callTypeBindings(chosen, argTypes);
 		checkTypeArgConstraints(chosen, bindings, node);
 
@@ -1192,7 +1792,7 @@ export function checker({
 		const bounds = indexBounds(index);
 		if (bounds && bounds.limit < 0) return error('Vector index must be non-negative', index);
 		const ctor = initializer(buffer);
-		const { limit } = bufferBounds(buffer, ctor, at, false);
+		const { limit } = windowBounds(buffer) ?? bufferBounds(buffer, ctor, at, false);
 		if (Math.max(0, bounds?.minimum ?? 0) > limit - lanes ||
 			shortVectorTail(buffer, ctor, index, lanes, at))
 			error(`Vector<Uint8> requires ${lanes} bytes starting at the index`, index);
@@ -3383,12 +3983,21 @@ export function checker({
 			pathsAt(access, loan.root).some(path => overlaps(path, loan.path));
 	}
 
+	function hasRecordInput(parameters: NodeMap['parameter'][]) {
+		return parameters.some(({ symbol: { type } }) => type?.kind === 'type' && type.family === 'data');
+	}
+
+	function isBufferResult(result: Type | string) {
+		return typeof result !== 'string' && result.kind === 'type' && result.family === 'buffer';
+	}
+
 	function returnedBufferFields(call: NodeMap['call'], result: Type | string, context: typeof semantic, active: Set<Node>): BufferLocation[] {
 		const target = context.effectiveCallFunction(call);
 		const fn = target?.definition;
 		if (!target || target.returnOwnership === 'own' || fn?.kind !== 'fn' || active.has(fn)) return [];
 		const parameters = fn.parameters ?? [];
-		if (!parameters.some(parameter => parameter.symbol.type?.kind === 'type' && parameter.symbol.type.family === 'data')) return [];
+		const bufferResult = isBufferResult(result);
+		if (!bufferResult && !hasRecordInput(parameters)) return [];
 		const args = bindCallArguments(target.parameters ?? [], argumentNodes(call.children[1])).arguments;
 		const locations: BufferLocation[] = [];
 		active.add(fn);
@@ -3400,7 +4009,7 @@ export function checker({
 			for (const field of fields) {
 				const index = parameters.findIndex(parameter => parameter.symbol === field.root);
 				const arg = args[index];
-				if (arg && field.path) locations.push(...bufferLocations(arg, context, field.path, active));
+				if (arg && (field.path || bufferResult)) locations.push(...bufferLocations(arg, context, field.path, active));
 			}
 		}
 		active.delete(fn);
@@ -3410,7 +4019,12 @@ export function checker({
 	function borrowedBuffers(value: Node, result: Type, context: typeof semantic, active = new Set<Node>()) {
 		const locations: BufferLocation[] = [];
 		context.borrowOrigins(value, context.effectiveCallFunction, source => {
-			if (source.kind === 'call') locations.push(...returnedBufferFields(source, result, context, active));
+			if (source.kind === 'call') {
+				const buffer = windowArguments(source, context)?.[0];
+				if (buffer) locations.push(...bufferLocations(buffer, context, '', active));
+				else locations.push(...returnedBufferFields(source, result, context, active));
+				return;
+			}
 			if (source.kind !== 'ident' && source.kind !== '.' && source.kind !== '$') return;
 			const type = context.resolver(source);
 			if (type.kind === 'type' && type.family === 'buffer' && context.someType(type.elem, member => sameType(member, result)))
@@ -3564,6 +4178,12 @@ export function checker({
 	}
 
 	let handles = false;
+	function forwardedParameters(fn: NodeMap['fn'], resolve = effectiveCallFunction) {
+		const roots = new Set((fn.statements ?? []).flatMap(statement =>
+			statement.kind === 'next' ? borrowOrigins(statement, resolve) : []));
+		return (fn.parameters ?? []).flatMap((parameter, index) => roots.has(parameter.symbol) ? [index] : []);
+	}
+
 	function inferBorrowReturns(): void {
 		const seen = new Set<Node>();
 		const collect = (node: Node): void => {
@@ -3597,9 +4217,7 @@ export function checker({
 		while (changed) {
 			changed = false;
 			for (const fn of functions) {
-				const roots = new Set((fn.statements ?? []).flatMap(statement =>
-					statement.kind === 'next' ? borrowOrigins(statement) : []));
-				const origins = (fn.parameters ?? []).flatMap((parameter, index) => roots.has(parameter.symbol) ? [index] : []);
+				const origins = forwardedParameters(fn);
 				const previous = fn.symbol.returnBorrowOrigins;
 				if (origins.length === previous?.length && origins.every((origin, index) => origin === previous[index])) continue;
 				fn.symbol.returnBorrowOrigins = origins;
@@ -3895,7 +4513,8 @@ export function checker({
 			const [source, stage] = node.children;
 			if (source && stage) {
 				const input = pipeSourceType(source, resolver(source));
-				if (pipeStageFn(stage)?.overloads?.some(checksByteOffsets) || sparsePipe(input, selectedPipeStage(stage, input)))
+				const arm = selectedPipeStage(stage, input);
+				if (pipeStageFn(stage)?.overloads?.some(checksByteOffsets) || checksWindow(arm) || sparsePipe(input, arm))
 					checkPipeInput(stage, input, source);
 				else checkPipeEffects(stage, input, source);
 			}
@@ -3903,10 +4522,14 @@ export function checker({
 		if (node.kind === 'call' && !threadStage) checkStageSlot(node);
 	}
 
+	function checksWindow(fn?: SymbolMap['function']) {
+		return fn && !!(fn.flags & Flags.Intrinsic) && (fn.name === 'window' || fn.name === 'get');
+	}
+
 	function checkStageSlot(node: NodeMap['call']) {
 		const fn = effectiveCallFunction(node);
 		if (!fn?.parameters) return;
-		const checked = isUnset(fn) || checksByteOffsets(fn) || sparseType(callArgumentTypes(fn, node.children[1])[0]);
+		const checked = isUnset(fn) || checksWindow(fn) || checksByteOffsets(fn) || sparseType(callArgumentTypes(fn, node.children[1])[0]);
 		if (!checked && !fn.parameters.some(param => param.ownership === 'var')) return;
 		const args = node.children[1];
 		const bound = bindCallArguments(fn.parameters, argumentNodes(args));
@@ -4024,7 +4647,7 @@ export function checker({
 		for (let i = 1; i < kids.length; i++) {
 			const stage = kids[i];
 			if (!stage) continue;
-			checkPipeInput(stage, emit, i === 1 ? kids[0] : undefined);
+			checkPipeInput(stage, emit, i === 1 || checksWindow(pipeStageFn(stage)) ? stageInput(kids, i) : undefined);
 			emit = stageEmitType(stage, emit);
 		}
 		const terminal = kids[kids.length - 1];
@@ -4152,7 +4775,7 @@ export function checker({
 			? bound.arguments.map((arg, i) => arg && (bound.defaulted.includes(i) || !supplied[i]) ? resolve(arg) : supplied[i] ?? BT.Unknown)
 			: supplied;
 		if (types.some(isTypeParam)) return;
-		const args = bound?.arguments ?? (source && checksByteOffsets(fn)
+		const args = bound?.arguments ?? (source && (checksByteOffsets(fn) || !!(fn.flags & Flags.Intrinsic))
 			? semantic.stageArguments(source, input, fn.parameters) : []);
 		if (source && types.some(sparseType)) checkMutableCallArgs(fn, stage, args, 0, false, resolve);
 		checkCallArgs(fn, types, stage, args, resolve, defaultsOnly ? bound?.defaulted : undefined);
@@ -4337,6 +4960,7 @@ export function checker({
 			if (emission?.family === 'emission' && emission.rest && !emission.elements.length)
 				return emission.restOwnership;
 		}
+		if (node.kind === 'ident' && node.symbol.kind === 'function' && node.symbol.flags & Flags.Intrinsic) return node.symbol.returnOwnership;
 		const fn = pipeFunctionNode(node);
 		if (fn) return functionOutputOwnership(fn);
 		return expressionOwnership(node);
@@ -4798,7 +5422,7 @@ export function checker({
 			: resolver(input);
 	}
 
-	function inferPipeStage(stage: Node, input: Node, stageIndex = 1) {
+	function inferPipeStage(stage: Node, input: Node, stageIndex = 1, emitted = input) {
 		checkStageReachable(stage, input);
 		const fnSym = pipeStageFn(stage);
 		if (!fnSym) return;
@@ -4815,7 +5439,7 @@ export function checker({
 			const dollarT = single
 				? (paramDeclaredType(stage, 0) ?? p0.type ?? inputType)
 				: inputType;
-			semantic.annotateStage(stage.statements, dollarT, input, params);
+			semantic.annotateStage(stage.statements, dollarT, emitted, params);
 		}
 		if (!params?.length) return;
 		if (inputType.kind !== 'type' || inputType.family === 'unknown')
@@ -4828,13 +5452,25 @@ export function checker({
 		inferMultiParamStage(stage, params, inputType);
 	}
 
+	function emittedSource(source: Node) {
+		if (source.kind !== '>>' || source.children.length < 3) return;
+		return stageInput(source.children, source.children.length);
+	}
+
 	function stageInput(children: Node[], position: number): Node | undefined {
 		const stage = children[position - 1];
-		const buffer = children[position - 2];
-		if (!buffer || !stage) return stage;
+		if (!stage || position < 2) return stage;
+		if (stage.kind === 'fn') {
+			const results = stage.statements?.filter(statement => statement.kind === 'next');
+			return results?.length === 1 ? results[0]?.children?.[0] ?? stage : stage;
+		}
 		const fn = pipeStageFn(stage);
-		if (fn && (fn.flags & Flags.Intrinsic) && (fn.name === 'length' || fn.name === 'capacity'))
-			return { ...stage, kind: '>>', start: buffer.start, children: [buffer, stage] };
+		const output = fn?.returnType;
+		if (fn && ((fn.flags & Flags.Intrinsic) && (fn.name === 'length' || fn.name === 'capacity' || fn.name === 'window') ||
+			output?.kind === 'type' && output.family === 'buffer')) {
+			const buffer = stageInput(children, position - 1);
+			if (buffer) return { ...stage, kind: '>>', start: buffer.start, children: [buffer, stage] };
+		}
 		return stage;
 	}
 
@@ -4842,7 +5478,9 @@ export function checker({
 		if (stagedLoop(children)) return;
 		for (let i = 1; i < children.length; i++) {
 			const stage = children[i];
-			const input = stageInput(children, i);
+			const emitted = stageInput(children, i);
+			const prior = children[i - 1];
+			const input = prior?.kind === 'fn' ? prior : emitted;
 			if (!stage || !input) continue;
 			if (stage.kind === '|') {
 				// Each dispatch arm infers `$` from its own declared type.
@@ -4850,12 +5488,12 @@ export function checker({
 					if (n.kind === '|') {
 						collect(n.children[0]);
 						collect(n.children[1]);
-					} else inferPipeStage(n, input, i);
+					} else inferPipeStage(n, input, i, emitted);
 				};
 				collect(stage);
 			} else if (stage.kind === 'fn' && input.kind === '$' && !stage.parameters?.length && resolver(input) === BT.Unknown)
 				nestedStageInputs.set(stage, input);
-			else inferPipeStage(stage, input, i);
+			else inferPipeStage(stage, input, i, emitted);
 		}
 	}
 
@@ -5024,7 +5662,40 @@ export function checker({
 				finalizeSemantics(statement, seen, template);
 	}
 
+	function checkHostWindow(def: NodeMap['def']) {
+		const fn = def.value;
+		if (fn.kind !== 'fn' || fn.symbol.returnType?.kind !== 'type' || fn.symbol.returnType.family !== 'buffer') return;
+		const forwarding = new Map<NodeMap['fn'], number[]>([[fn, []]]);
+		const exposed = new Set<Node>();
+		function descriptorCall(call: NodeMap['call']) {
+			const target = effectiveCallFunction(call);
+			if (!target) return;
+			if (target.flags & Flags.Intrinsic) {
+				if (target.name === 'window') exposed.add(call);
+				if (target.name === 'get') return { ...target, returnBorrowOrigins: [] };
+			}
+			const body = target.definition;
+			if (body?.kind !== 'fn' || !body.statements) return target;
+			if (!forwarding.has(body)) forwarding.set(body, []);
+			return { ...target, returnBorrowOrigins: forwarding.get(body) };
+		}
+		let changed = true;
+		while (changed && !exposed.size) {
+			changed = false;
+			for (const [body, previous] of forwarding) {
+				const origins = forwardedParameters(body, descriptorCall);
+				if (origins.length === previous.length) continue;
+				forwarding.set(body, origins);
+				changed = true;
+			}
+		}
+		if (exposed.size) error('cannot expose a borrowed Buffer window through the host ABI', def);
+	}
+
 	return {
+		checkHostWindows(defs?: NodeMap['def'][]) {
+			if (!errors.length) defs?.forEach(checkHostWindow);
+		},
 		run: () => {
 			if (linkedRoot.kind === 'root') linkedRoot.children.forEach(markInferredBinding);
 			walkPipes(root);
@@ -5052,6 +5723,8 @@ export function checker({
 			checkBlockLoans();
 			if (handles) checkHandleOwnership();
 			resolveGuards();
+			localBounds.clear();
+			checkedWindows = new Map();
 			for (const validate of pendingBounds) validate();
 		},
 		resolver,

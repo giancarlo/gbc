@@ -967,6 +967,49 @@ main {
 		if (hasLinker) allocationTest(a, true, cases);
 	});
 
+	function windowModuleCase(name: string, library: string, source: string, expected: string) {
+		s.test(name, a => {
+			for (const dependency of ['lib.gb', 'lib.gbm'])
+				checkTargets(a, `#importmap { @lib = './${dependency}'; }
+${source}`, expected, cwd => {
+					const file = join(cwd, 'lib.gb');
+					writeFileSync(file, library);
+					if (dependency === 'lib.gbm') {
+						execFileSync(process.execPath, [executable, 'library', 'lib.gb'], { cwd });
+						unlinkSync(file);
+					}
+				});
+		});
+	}
+
+	windowModuleCase('Buffer windows borrow through source and standalone module boundaries',
+		`export sub = <T>(b: Buffer<T>, i: Int32): Buffer<T> { window(b,i,length(b)) };
+export read = (b: Buffer<Int32>): Int32 { get(b,0) };`,
+		`main { b = Buffer<Int32>(2); set(b,1,7); w = @lib.sub(b,1); @lib.read(w) >> out }`, '7');
+
+	windowModuleCase('window-free library wrappers preserve reordered borrowed windows across calls',
+		`first = (a:Buffer<Int32>):Int32 { get(a,0) };
+export both = (a:Buffer<Int32>, b:Buffer<Int32>):Int32 { first(a)+length(b) }`,
+		`run = (n:Int32):Int32 {
+	b=Buffer<Int32>(3); set(b,2,7); x=window(b,0,2); y=window(b,2,3);
+	next n==0 ? @lib.both(y,x) : run(n-1)
+};
+main { run(1) >> out }`, '9');
+
+	s.test('Buffer windows use no LLVM heap allocations and preserve the source owner', a => {
+		const src = `sub = <T>(b: Buffer<T>, i: Int32): Buffer<T> { window(b,i,length(b)) };
+main {
+	b = Buffer<String>(3); set(b,1,'first'); set(b,2,'second');
+	'B' >> out; w = sub(b,1); e = window(w,2,2); one = window(w,0,1);
+	(length(e) == 0 && length(w) == 2 ? get(one,0) : 'bad') >> out;
+	get(w,1) >> out; '!' >> out; get(b,1) >> out
+}`;
+		const sys = { readFile: () => src, readBytes: () => new Uint8Array() };
+		const cases = [{ sys, debug: false, expected: 'firstsecond!0first' }];
+		allocationTest(a, false, cases);
+		if (hasLinker) allocationTest(a, true, cases);
+	});
+
 	s.test('mutable buffer calls from source and standalone bundles across targets', a => {
 		for (const dependency of ['lib.gb', 'lib.gbm'])
 			checkTargets(a, `#importmap { @lib = './${dependency}'; }
@@ -3462,6 +3505,46 @@ main {
 		slotCase(`sparse slots reject invalid dynamic capacity ${size}`, `
 			make = (n:Int32):own Slots<Int64> { Slots<Int64>(n) };
 			main { make(${size}) >> capacity >> out }`);
+
+	slotCase('Buffer windows retain their offset and extent in borrowed tagged unions', `
+		read = (a: Buffer<Int32> | String, n:Int32):Int32 {
+			c=Buffer<Int32>(3); set(c,0,8); v=window(c,0,2);
+			next n == 0 ? (a >> Buffer<Int32> { length($)*10+get($,0) } | String { length($) }) + get(v,0) : read(a,n-1)
+		};
+		outer = (f:Bool):Int32 {
+			b=Buffer<Int32>(2); set(b,0,3); set(b,1,7);
+			next read(f ? window(b,1,2) : 'abc',1)
+		};
+		main { outer(true) >> out; outer(false) >> out }`, '2511');
+
+	slotCase('Buffer windows use relative offsets for byte vector reads', `
+		main {
+			b = Buffer<Uint8>(17); simd.store(b,1,Vector<Uint8>(255));
+			v = window(b,1,17); equalMask(Vector<Uint8>(v,0), Vector<Uint8>(255)) >> out
+		}`, '65535');
+
+	slotCase('Buffer windows preserve typed reads through recursion, generic calls, pipes and slice', `
+		sub = <T>(b: Buffer<T>, i: Int32): Buffer<T> { window(b,i,length(b)) };
+		tail = (b: Buffer<Int32>, n: Int32): Buffer<Int32> { n == 0 ? b : tail(sub(b,1),n-1) };
+		main {
+			b = Buffer<Int32>(4); set(b,1,5); set(b,2,7);
+			w = tail(b,2); length(w) >> out; get(w,0) >> out;
+			length(window(w,2,2)) >> out; slice(b,1,3) >> out;
+			s = Buffer<String>(2); set(s,1,'a\${1}');
+			s -> window(1,2) -> get(0) >> out;
+			r = Buffer<[x:Int32,s:String]>(2); set(r,1,[x=8,s='b\${2}']);
+			v = sub(r,1); get(v,0).s >> out; get(v,0).x >> out;
+			set(r,1,[x=9,s='next']); get(r,1).x >> out
+		}`, '27057a1b289');
+
+	for (const [start,end,index] of [[-1,1,0],[2,1,0],[0,2147483647,0],[1,2,-1],[1,2,1],[2,2,0]])
+		slotCase(`Buffer windows trap at dynamic [${start},${end}) index ${index}`, `
+			read = (b: Buffer<Int32>, start: Int32, end: Int32, i: Int32): Int32 { get(window(b,start,end),i) };
+			main { read(Buffer<Int32>(3),${start},${end},${index}) >> out }`);
+
+	slotCase('Buffer windows trap on a dynamic vacant resource range', `
+		size = (b: Buffer<NativeHandle>, end: Int32): Int32 { length(window(b,0,end)) };
+		main { b = Buffer<NativeHandle>(1); size(b,1) >> out }`);
 
 	slotCase('String get preserves positional binding for carried records', `
 		main {

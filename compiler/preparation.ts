@@ -866,7 +866,7 @@ export function prepareCheckedProgram(
 				const body = prepareBody(statements, scope, instanceScope, input, false, resultType);
 				const element = instanceScope.stream?.[0];
 				const classification = classifyEmission(element ? restEmissionType([], [], element) : result.emission ?? result.type);
-				const signature: Signature = { node, name: names.get(node) ?? target.name, parameters: concrete, ownedParameters, result: resultType, input, ...classification };
+				const signature: Signature = { node, name: names.get(node) ?? target.name, parameters: concrete, ownedParameters, resultOwnership: target.returnOwnership, result: resultType, input, ...classification };
 				return { signature, body };
 			});
 			return { id, instanceScope };

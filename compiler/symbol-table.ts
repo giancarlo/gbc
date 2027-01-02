@@ -560,6 +560,7 @@ export function ProgramSymbolTable() {
 		};
 	}
 	const getType = typeParam();
+	const windowType = typeParam();
 	const setType = typeParam();
 	const unsetType = typeParam();
 	const capacityType = typeParam();
@@ -640,6 +641,20 @@ export function ProgramSymbolTable() {
 		frames: FramesIntrinsic,
 		frameAt: FrameAtIntrinsic,
 		stack: StackIntrinsic,
+		window: {
+			kind: 'function',
+			name: 'window',
+			flags: Flags.Intrinsic,
+			returnOwnership: 'borrow',
+			returnBorrowOrigins: [0],
+			typeParams: [windowType],
+			parameters: [
+				param('b', bufferTypeOf(windowType)),
+				param('start', BaseTypes.Int32),
+				param('end', BaseTypes.Int32),
+			],
+			returnType: bufferTypeOf(windowType),
+		},
 		get: {
 			kind: 'function',
 			name: 'get',

@@ -811,6 +811,9 @@ interface FuncBuilder extends ModuleType {
 	 * binder adopts them — freed at block exit, or released together with
 	 * the binder if it escapes. */
 	bindingSym?: GbcSymbol;
+	windowBytes?: number;
+	windowBase?: number;
+	windowInputs?: Map<number, number>;
 	selfLoopDepth?: number;
 	selfLoopUsed?: boolean;
 	relocs?: Reloc[];
@@ -861,6 +864,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	const recordObjects = !!objectSink;
 	const datas: ModuleData[] = [];
 	const enc = new TextEncoder();
+	function usesWindow(node: Node): boolean {
+		if (node.kind === 'ident') return !!(node.symbol.flags & Flags.Intrinsic) && node.symbol.name === 'window';
+		if (node.kind === 'fn' && node.parameters?.some(parameter => parameter.value && usesWindow(parameter.value))) return true;
+		if (node.kind === 'fn' || node.kind === 'main' || node.kind === 'test')
+			return !!node.statements?.some(usesWindow);
+		return childNodes(node).some(child => child && usesWindow(child));
+	}
+	const windowSize = 12;
+	const windows = usesWindow(root);
+	let windowStorage = 0;
 	let heap = 0;
 	const internCache = new Map<string, number>();
 	// Every `intern` call while recording a fn for `.gbm` storage must be
@@ -951,6 +964,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	const imports: ModuleImport[] = [];
 	const types: ModuleType[] = [];
 	const globals: ModuleGlobal[] = [];
+	const windowFrame = globals.length;
+	const windowLimit = windowFrame + 1;
+	const mainWindowFrame = windowFrame + 2;
+	if (windows) for (let i = 0; i < 3; i++)
+		globals.push({ type: I32, mutable: false, init: [OP_I32_CONST, 0] });
 
 	// Debug builds: a shadow call stack lives between static data and the
 	// heap (below heapStart, so `__free`'s static guard ignores it). Three
@@ -1047,6 +1065,20 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function emitHostCall(fn: FuncBuilder, field: string, params: number[], results: number[]) {
 		fn.relocTainted = true;
+		if (windows && (field === 'stdoutHost' || field === 'stderrHost' || field === 'writeFileHost')) {
+			const bytes = allocLocal(fn, I32);
+			emitStoreLocal(bytes, fn);
+			if (field === 'writeFileHost') {
+				const path = allocLocal(fn, I32);
+				emitStoreLocal(path, fn);
+				emitLoadLocal(path, fn);
+				emitLoadLocal(bytes, fn);
+				emitLoadLocal(path, fn);
+				fn.body.push(OP_I32_CONST, 8, OP_I32_ADD);
+			} else emitLoadLocal(bytes, fn);
+			emitBufferData(bytes, fn);
+			params = [...params, ...params];
+		}
 		fn.body.push(OP_CALL);
 		fn.callFixups.push({ offset: fn.body.length, builderIdx: 0, size: 5, host: { field, params, results } });
 		fn.body.push(0, 0, 0, 0, 0);
@@ -3458,6 +3490,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			case 'maxUint64':
 				return compileIntMinMax(args, fn, BaseTypes.Uint64, 'max');
 		}
+		if (name === 'window') return compileWindow(args, fn);
 		if (name === 'length') return compileLength(args, fn);
 		if (name === 'set') return compileBufferSet(args, fn);
 		if (name === 'capacity') return compileBufferCap(args, fn);
@@ -3470,9 +3503,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			compileExpr(args, fn);
 			const buf = allocLocal(fn, I32);
 			emitStoreLocal(buf, fn);
-			emitLoadLocal(buf, fn);
-			emitConst(8, fn);
-			fn.body.push(OP_I32_ADD);
+			emitBufferData(buf, fn);
 			emitLoadLocal(buf, fn);
 			fn.body.push(OP_I32_LOAD);
 			uleb128(2, fn.body);
@@ -4253,16 +4284,217 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		uleb128(off, fn.body);
 	}
 
-	// Address of slot `idx` in buffer `base`: base + 8 + idx*stride.
+	function initWindowStorage(main: FuncBuilder) {
+		if (!windows) return;
+		heap = Math.max(8, heap);
+		initAddress(windowFrame, heap);
+		initAddress(mainWindowFrame, heap + windowStorage);
+		windowStorage += main.windowBytes ?? 0;
+		initAddress(windowLimit, windowStorage);
+		heap += windowStorage;
+	}
+
+	function initAddress(index: number, address: number) {
+		const global = globals[index];
+		if (!global) throw new Error('Missing address global');
+		global.init = [OP_I32_CONST];
+		sleb128(address, global.init);
+	}
+
+	function emitWindowTest(base: number, fn: FuncBuilder) {
+		emitLoadLocal(base, fn);
+		fn.body.push(OP_GLOBAL_GET, windowFrame, OP_I32_SUB, OP_GLOBAL_GET, windowLimit, OP_I32_LT_U);
+	}
+
+	function emitBufferData(base: number, fn: FuncBuilder) {
+		if (fn.relocs) fn.relocTainted = true;
+		if (windows) {
+			emitWindowTest(base, fn);
+			fn.body.push(OP_IF, I32);
+			emitHeaderRead(base, 8, fn);
+			fn.body.push(OP_ELSE);
+		}
+		emitLoadLocal(base, fn);
+		fn.body.push(OP_I32_CONST, 8, OP_I32_ADD);
+		if (windows) fn.body.push(OP_END);
+	}
+
+	function windowLocal(fn: FuncBuilder) {
+		if (fn.relocs) fn.relocTainted = true;
+		const local = allocLocal(fn, I32);
+		fn.body.push(OP_GLOBAL_GET, fn.windowBase ?? windowFrame);
+		emitConst(fn.windowBytes ?? 0, fn);
+		fn.body.push(OP_I32_ADD);
+		emitStoreLocal(local, fn);
+		fn.windowBytes = (fn.windowBytes ?? 0) + windowSize;
+		if (fn.windowBase === undefined) windowStorage = Math.max(windowStorage, fn.windowBytes);
+		return local;
+	}
+
+	function captureWindow(pointer: number, fn: FuncBuilder) {
+		const size = allocLocal(fn, I32), data = allocLocal(fn, I32);
+		emitWindowTest(pointer, fn);
+		fn.body.push(OP_IF, 0x40);
+		emitHeaderRead(pointer, 0, fn);
+		emitStoreLocal(size, fn);
+		emitHeaderRead(pointer, 8, fn);
+		emitStoreLocal(data, fn);
+		fn.body.push(OP_END);
+		return () => {
+			emitWindowTest(pointer, fn);
+			fn.body.push(OP_IF, 0x40);
+			const local = windowLocal(fn);
+			for (const offset of [0, 4, 8]) {
+				emitLoadLocal(local, fn);
+				emitLoadLocal(offset === 8 ? data : size, fn);
+				fn.body.push(OP_I32_STORE, 2, offset);
+			}
+			emitLoadLocal(local, fn);
+			emitStoreLocal(pointer, fn);
+			fn.body.push(OP_END);
+		};
+	}
+
+	function bufferTags(type: Type) {
+		if (type.kind !== 'type' || type.family !== 'union') return [];
+		return type.members.filter(member => member.kind === 'type' && member.family === 'buffer').map(memberTag);
+	}
+
+	function captureTaggedWindow(payload: number, tag: number, type: Type, tags: number[], fn: FuncBuilder) {
+		const pointer = allocLocal(fn, I32);
+		emitTagAnyMatch(tags, tag, fn);
+		fn.body.push(OP_IF, I32);
+		loadPayload(payload, type, fn);
+		fn.body.push(OP_ELSE, OP_I32_CONST, 0, OP_END);
+		emitStoreLocal(pointer, fn);
+		const copy = captureWindow(pointer, fn);
+		return () => {
+			copy();
+			emitLoadLocal(pointer, fn);
+			fn.body.push(OP_IF, 0x40);
+			emitLoadLocal(pointer, fn);
+			bitcast(I32, unionPayloadWasm(type), fn);
+			emitStoreLocal(payload, fn);
+			fn.body.push(OP_END);
+		};
+	}
+
+	function captureWindowResult(type: Type, fn: FuncBuilder) {
+		const tags = bufferTags(type);
+		if (tags.length) {
+			const tag = allocLocal(fn, I32), payload = allocLocal(fn, unionPayloadWasm(type));
+			emitStoreLocal(tag, fn);
+			emitStoreLocal(payload, fn);
+			captureTaggedWindow(payload, tag, type, tags, fn)();
+			emitLoadLocal(payload, fn);
+			emitLoadLocal(tag, fn);
+		} else if (type.kind === 'type' && type.family === 'buffer') {
+			const result = allocLocal(fn, I32);
+			emitStoreLocal(result, fn);
+			captureWindow(result, fn)();
+			emitLoadLocal(result, fn);
+		}
+	}
+
+	function loadWindowParameters(fn: FuncBuilder, parameters: NodeMap['parameter'][]) {
+		const copies = [];
+		for (const { symbol } of parameters) {
+			const index = fn.paramMap.get(symbol);
+			if (index === undefined || symbol.ownership === 'own' || symbol.ownership === 'var') continue;
+			const type = typeOf(symbol);
+			if (type.kind === 'type' && type.family === 'buffer') {
+				copies.push(captureWindow(index, fn));
+				(fn.windowInputs ??= new Map()).set(index, allocLocal(fn, I32));
+			} else {
+				const tag = fn.tagMap?.get(symbol), tags = bufferTags(type);
+				if (tag !== undefined && tags.length) copies.push(captureTaggedWindow(index, tag, type, tags, fn));
+			}
+		}
+		for (const copy of copies) copy();
+		for (const [pointer, data] of fn.windowInputs ?? []) {
+			emitBufferData(pointer, fn);
+			emitStoreLocal(data, fn);
+		}
+	}
+
+	function spillWindows(fn: FuncBuilder) {
+		if (fn.windowBase !== undefined) return;
+		const saved: number[] = [];
+		for (let offset = 0; offset < (fn.windowBytes ?? 0); offset += windowSize) {
+			for (const word of [0, 8]) {
+				const local = allocLocal(fn, word ? I32 : I64);
+				fn.body.push(OP_GLOBAL_GET, windowFrame, word ? OP_I32_LOAD : OP_I64_LOAD, 2);
+				uleb128(offset + word, fn.body);
+				emitStoreLocal(local, fn);
+				saved.push(local);
+			}
+		}
+		return () => saved.forEach((local, index) => {
+			fn.body.push(OP_GLOBAL_GET, windowFrame);
+			emitLoadLocal(local, fn);
+			fn.body.push(index % 2 ? OP_I32_STORE : OP_I64_STORE, 2);
+			uleb128(Math.floor(index / 2) * windowSize + (index % 2 ? 8 : 0), fn.body);
+		});
+	}
+
+	function compileWindow(args: Node | undefined, fn: FuncBuilder): Type {
+		const [buffer, start, end] = bufArgList(args);
+		if (!buffer || !start || !end) throw new Error('window requires a buffer, start and end');
+		const type = inferType(buffer, fn);
+		if (type.kind !== 'type' || type.family !== 'buffer') throw new Error('window requires a Buffer');
+		const base = allocLocal(fn, I32), left = allocLocal(fn, I32), right = allocLocal(fn, I32);
+		compileValueExpr(buffer, fn);
+		trackCallArgOwned(buffer, type, false, false, false, fn);
+		emitStoreLocal(base, fn);
+		compileValueExpr(start, fn);
+		emitStoreLocal(left, fn);
+		compileValueExpr(end, fn);
+		emitStoreLocal(right, fn);
+		emitLoadLocal(left, fn);
+		emitLoadLocal(right, fn);
+		fn.body.push(OP_I32_GT_U);
+		emitLoadLocal(right, fn);
+		emitHeaderRead(base, 0, fn);
+		fn.body.push(OP_I32_GT_U, OP_I32_OR);
+		emitTrapIf(fn);
+		const view = windowLocal(fn);
+		for (const offset of [0, 4]) {
+			emitLoadLocal(view, fn);
+			emitLoadLocal(right, fn);
+			emitLoadLocal(left, fn);
+			fn.body.push(OP_I32_SUB, OP_I32_STORE, 2, offset);
+		}
+		emitLoadLocal(view, fn);
+		emitSlotAddr(base, left, fieldBytes(type.elem), fn);
+		fn.body.push(OP_I32_STORE, 2, 8);
+		const offset = resourceOffset(type.elem);
+		if (offset !== undefined) {
+			fn.body.push(OP_BLOCK, 0x40, OP_LOOP, 0x40);
+			emitLoadLocal(left, fn);
+			emitLoadLocal(right, fn);
+			fn.body.push(OP_I32_EQ, OP_BR_IF, 1);
+			emitSlotAddr(base, left, fieldBytes(type.elem), fn);
+			emitFieldLoad(BaseTypes.Int32, offset, fn);
+			fn.body.push(OP_I32_EQZ);
+			emitTrapIf(fn);
+			emitLoadLocal(left, fn);
+			fn.body.push(OP_I32_CONST, 1, OP_I32_ADD);
+			emitStoreLocal(left, fn);
+			fn.body.push(OP_BR, 0, OP_END, OP_END);
+		}
+		emitLoadLocal(view, fn);
+		return type;
+	}
+
 	function emitSlotAddr(
 		base: number,
 		idx: number,
 		stride: number,
 		fn: FuncBuilder,
+		data?: number,
 	) {
-		fn.body.push(OP_LOCAL_GET);
-		uleb128(base, fn.body);
-		fn.body.push(OP_I32_CONST, 8, OP_I32_ADD);
+		if (data === undefined) emitBufferData(base, fn);
+		else emitLoadLocal(data, fn);
 		fn.body.push(OP_LOCAL_GET);
 		uleb128(idx, fn.body);
 		fn.body.push(OP_I32_CONST);
@@ -4552,7 +4784,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				}
 			}
 		}
-		emitSlotAddr(base, idx, stride, fn);
+		const input = bNode.kind === 'ident' ? fn.paramMap.get(bNode.symbol) : undefined;
+		emitSlotAddr(base, idx, stride, fn, input === undefined ? undefined : fn.windowInputs?.get(input));
 		const offset = sparse ? undefined : resourceOffset(elem);
 		if (offset !== undefined) {
 			fn.body.push(OP_LOCAL_TEE);
@@ -4779,10 +5012,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (tail) emitShadowReplaceTop(fn, site);
 			else emitShadowPush(fn, site);
 		}
+		const target = funcBuilders[builderIdx];
+		const restore = windows && !tail && fn.windowBytes && !runtimeBuilderName(builderIdx) ? spillWindows(fn) : undefined;
 		fn.body.push(tail ? OP_RETURN_CALL : OP_CALL);
 		const fixupOffset = fn.body.length;
 		for (let i = 0; i < 5; i++) fn.body.push(0);
 		fn.callFixups.push({ offset: fixupOffset, builderIdx, size: 5 });
+		if (!tail && windows && target) captureWindowResult(target.returnType, fn);
+		restore?.();
 		if (traced && !tail) emitShadowPop(fn);
 	}
 
@@ -8481,6 +8718,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			});
 	}
 
+	function loopParameter(target: Type, unionTemplate: boolean, actual: Type) {
+		return !isUnknownType(target) && (!unionTemplate || isUnionType(target) || sameWasmShape(target, actual));
+	}
+
+	function rebindsWindow(fn: FuncBuilder, params: GbcSymbol[], args: readonly (Node | undefined)[]) {
+		if (!fn.windowInputs) return false;
+		return params.some((symbol, i) => {
+			const local = fn.paramMap.get(symbol);
+			const arg = args[i];
+			return local !== undefined && fn.windowInputs?.has(local) && (arg?.kind !== 'ident' || arg.symbol !== symbol);
+		});
+	}
+
 	function trySelfLoopArgs(
 		args: readonly Node[],
 		params: GbcSymbol[],
@@ -8489,8 +8739,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		unionTemplate = false,
 	): boolean {
 		const depth = fn.selfLoopDepth;
-		if (depth === undefined) return false;
 		const facts = bindCallArguments(params, args);
+		if (depth === undefined || rebindsWindow(fn, params, facts.arguments)) return false;
 		const ownedIn = ownership.ownedParameters(fnSym, environment);
 		const moves: [number, number][] = [];
 		const slots: { arg: Node; param: number; type: number; target: Type; owned: boolean }[] = [];
@@ -8521,11 +8771,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const target = p.type;
 			const param = fn.paramMap.get(p);
 			const arg = facts.arguments[i];
-			if (!target || isUnknownType(target) || param === undefined || !arg) return false;
+			if (!target || !arg || param === undefined) return false;
+			if (!loopParameter(target, unionTemplate, typeOf(p))) return false;
 			const owned = p.ownership === 'own' || !!ownedIn?.[i];
 			if (owned && !hasHandle(target) && argumentNeedsProjection(arg, target, fn)) return false;
 			const union = isUnionType(target);
-			if (unionTemplate && !union && !sameWasmShape(target, typeOf(p))) return false;
 			if (union || (unionTemplate && !scalarOrVoidReturn(target))) {
 				if (!forwardBorrowed(i, p, param, target, arg, owned)) return false;
 				continue;
@@ -8785,6 +9035,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const wasInlining = inliningStages.has(fnNode.symbol);
 		inliningStages.add(fnNode.symbol);
 		try {
+			if (windows) loadWindowParameters(builder, fnNode.parameters ?? []);
 			const loopStart = beginSelfLoop(builder);
 			const ownedIn = (fnNode.parameters ?? []).map(
 				p => p.symbol.ownership === 'own',
@@ -9130,13 +9381,21 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
+	function needsWindowFrame(node: NodeMap['fn']) {
+		return windows && node.parameters?.some(({ symbol }) => {
+			if (symbol.ownership === 'own' || symbol.ownership === 'var') return false;
+			const type = typeOf(symbol);
+			return type.kind === 'type' && (type.family === 'buffer' || bufferTags(type).length > 0);
+		});
+	}
+
 	function compileBody(builder: FuncBuilder, fnNode: NodeMap['fn']) {
 		const obj = spliceByBuilder.get(builder);
-		if (obj) {
+		if (obj && !needsWindowFrame(fnNode)) {
 			spliceObject(builder, obj);
 			return;
 		}
-		if (fnNode.objectBacked)
+		if (fnNode.objectBacked && (!obj || !fnNode.statements))
 			throw new Error(
 				`gbm: missing object for "${builder.name ?? fnNode.symbol.name ?? ''}"`,
 			);
@@ -9292,6 +9551,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	// Phase 4: compile main
 	const mainBuilder: FuncBuilder = {
+		windowBase: mainWindowFrame,
 		params: [],
 		results: [],
 		body: [],
@@ -9349,20 +9609,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	resolveCallFixups(baseFuncIdx);
 	const mainFuncIdx = baseFuncIdx + compactMainBuilderIdx;
 
+		initWindowStorage(mainBuilder);
 		const shadowBase = (heap + 7) & ~7;
 		const heapStart =
 			(debugBuild ? shadowBase + SHADOW_BYTES : shadowBase) + 4;
 		if (debugBuild) {
-			const patch = (idx: number, v: number) => {
-				const g = globals[idx];
-				if (!g) return;
-				const init: number[] = [OP_I32_CONST];
-				sleb128(v, init);
-				g.init = init;
-			};
-			patch(shadowSpIdx, shadowBase);
-			patch(shadowBaseIdx, shadowBase);
-			patch(shadowLimitIdx, shadowBase + SHADOW_BYTES);
+			initAddress(shadowSpIdx, shadowBase);
+			initAddress(shadowBaseIdx, shadowBase);
+			initAddress(shadowLimitIdx, shadowBase + SHADOW_BYTES);
 		}
 		const heapGlobalIdx = globals.length;
 		const heapInit: number[] = [OP_I32_CONST];
