@@ -7,7 +7,7 @@ export Timeout = -1;
 export Cancelled = -2;
 
 export type Loop = [
-	entries: Buffer<PollEntry>, ids: Buffer<Int64>, deadlines: Buffer<Float64>,
+	entries: Buffer<PollEntry>, ids: Buffer<Int64>, admissions: Buffer<Int64>, deadlines: Buffer<Float64>,
 	reservations: Buffer<Int32>, ready: Buffer<Int32>, state: Buffer<Int32>, limit: Int32
 ];
 
@@ -27,7 +27,7 @@ Timers = 12;
 Due = 13;
 
 make = (n: Int32, limit: Int32): own Loop {
-	[entries = Buffer<PollEntry>(n), ids = Buffer<Int64>(n + 1), deadlines = Buffer<Float64>(n),
+	[entries = Buffer<PollEntry>(n), ids = Buffer<Int64>(n + 1), admissions = Buffer<Int64>(n), deadlines = Buffer<Float64>(n),
 		reservations = Buffer<Int32>(n), ready = Buffer<Int32>(n), state = Buffer<Int32>(14), limit = limit]
 };
 
@@ -78,7 +78,7 @@ insert = (q: var Loop, h: own PollHandle, mask: Int32, deadline: Float64, size: 
 	set(q.reservations,i,size);
 	set(q.state,Count,count(q) + 1);
 	set(q.state,Bytes,bytes(q) + size);
-	next assign(q,i,deadline)
+	next assign(q,i,deadline) >> Int64 { set(q.admissions,i,$); next $ }
 };
 
 valid = (mask: Int32, d: Float64): Bool {
@@ -116,7 +116,7 @@ ack = (q: var Loop): Void {
 
 export release = (q: var Loop): Void {
 	slot(q) >> (i: Int32) {
-		i >= 0 ? (unset(q.entries,i), timer(q,i,0.0), set(q.ids,i,Int64(0)), set(q.state,Count,count(q) - 1),
+		i >= 0 ? (unset(q.entries,i), timer(q,i,0.0), set(q.ids,i,Int64(0)), set(q.admissions,i,Int64(0)), set(q.state,Count,count(q) - 1),
 			set(q.state,Bytes,bytes(q) - get(q.reservations,i)), ack(q))
 	}
 };

@@ -56,6 +56,15 @@ try {
 		}
 		await expect('end:');
 	};
+	if (!forced) {
+		const dropped = await open();
+		dropped.write(request('/drop'));
+		await expect('/droptest');
+		equal((await read(dropped)).length, 0);
+		const fresh = await open();
+		fresh.write(request('/fresh'));
+		await finish(fresh, '/freshtest');
+	}
 	await good();
 	if (!forced) {
 		const peer = await open();

@@ -34,13 +34,19 @@ upgrade = (s: var @http.Server, q: var @event.Loop) {
 };
 dispatch = (s: var @http.Server, q: var @event.Loop) {
 	(@event.flags(q) == @event.Timeout ? 'timeout:' : @event.flags(q) == @event.Cancelled ? 'cancel:' : '') >> out;
+	probe = Buffer<Uint8>(1);
+	set(probe,0,Uint8(65));
+	@http.respond(s,q,200,probe,probe) >> InvalidRange { '' >> out } | (p: @http.InProgress) { p.id >> out; fail() }
+		| Busy { fail() } | Closed { fail() } | Unsupported { fail() } | IoError { fail() };
+	@http.upgrade(s,q) >> InvalidRange { '' >> out } | Buffer<Uint8> { fail() };
 	@http.step(s,q) >> (r: @http.Request) {
+		r.target == '/fresh' && @event.slot(q) != 1 ? fail();
 		r.target >> out;
 		@http.header(r,'host') >> String { $ >> out } | Error { fail() };
 		@http.header(r,'X-tEsT') >> String { $ >> out } | NotFound { '' >> out };
 		@http.header(r,'Content-Type') >> String { $ >> out } | NotFound { '' >> out };
 		r.target == '/raw' ? (stdout(r.headers) >> Int32 { $ != length(r.headers) ? fail() } | Error { fail() });
-		r.target == '/upgrade' ? upgrade(s,q) : respond(s,q,r.target == '/big' ? 4194304 : 2,r.target == '/cancel')
+		r.target == '/drop' ? (@event.slot(q) != 1 ? fail(), @event.release(q)) : r.target == '/upgrade' ? upgrade(s,q) : respond(s,q,r.target == '/big' ? 4194304 : 2,r.target == '/cancel')
 	} | (p: @http.InProgress) { p.id < Int64(1) ? fail(); 'wait:' >> out } | (c: @http.Complete) { c.written < 1 ? fail(); 'done:' >> out } | Error { 'end:' >> out }
 };
 report = (q: @event.Loop) {

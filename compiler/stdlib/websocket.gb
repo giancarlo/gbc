@@ -75,7 +75,7 @@ response = (b: var Buffer<Uint8>, i: Int32, nonce: String): Int32 {
 };
 
 export type Sessions = [
-	data: Buffer<Uint8>, state: Buffer<Int32>, deadlines: Buffer<Float64>, stride: Int32,
+	data: Buffer<Uint8>, state: Buffer<Int32>, deadlines: Buffer<Float64>, owners: Buffer<Int64>, stride: Int32,
 	input: Int32, frame: Int32, message: Int32, timeout: Int32
 ];
 export type Open = [index: Int32];
@@ -106,7 +106,7 @@ make = (slots: Int32, input: Int32, frame: Int32, message: Int32, timeout: Int32
 	(Int64(input) + Int64(message) + Int64(max(frame + 10,129))) >> (size: Int64): own Sessions | InvalidRange {
 	size * Int64(slots) > Int64(2147483639) ? InvalidRange() :
 		Sessions([data=Buffer<Uint8>(Int32(size) * slots),state=Buffer<Int32>(slots * Fields),
-			deadlines=Buffer<Float64>(slots),stride=Int32(size),input=input,frame=frame,message=message,timeout=timeout]) }
+			deadlines=Buffer<Float64>(slots),owners=Buffer<Int64>(slots),stride=Int32(size),input=input,frame=frame,message=message,timeout=timeout]) }
 };
 export create = (slots: Int32, maxHeader: Int32, maxFrame: Int32, maxMessage: Int32, timeoutMs: Int32): own Sessions | InvalidRange {
 	slots <= 0 || slots > 536870909 / Fields || maxHeader <= 0 || maxFrame <= 0 || maxFrame > 2147483633 || maxMessage <= 0 || timeoutMs <= 0
@@ -116,10 +116,13 @@ read = (s: Sessions, i: Int32, field: Int32): Int32 { get(s.state,i * Fields + f
 save = (s: var Sessions, i: Int32, field: Int32, value: Int32) { set(s.state,i * Fields + field,value) };
 output = (s: Sessions, i: Int32): Int32 { i * s.stride + s.input + s.message };
 export active = (s: Sessions, q: Loop): Bool {
-	slot(q) >= 0 && slot(q) < capacity(s.deadlines) && read(s,slot(q),Phase) != 0
+	slot(q) >= 0 && slot(q) < capacity(s.deadlines) && get(s.owners,slot(q)) == get(q.admissions,slot(q)) && read(s,slot(q),Phase) != 0
+};
+reset = (s: var Sessions, i: Int32) {
+	loop >> (j: Int32) { j >= Fields ? break; save(s,i,j,0) }
 };
 clear = (s: var Sessions, q: var Loop) {
-	loop >> (j: Int32) { j >= Fields ? break; save(s,slot(q),j,0) };
+	set(s.owners,slot(q),Int64(0));
 	release(q)
 };
 reject = (s: var Sessions, q: var Loop, e: own Failure): own Failure {
@@ -134,6 +137,8 @@ begin = (s: var Sessions, q: var Loop, nonce: String, tail: Buffer<Uint8>, i: In
 	base = i * s.stride;
 	dest = output(s,i);
 	loop >> (j: Int32) { j >= length(tail) ? break; set(s.data,base + j,get(tail,j)) };
+	reset(s,i);
+	set(s.owners,i,get(q.admissions,i));
 	save(s,i,Phase,Handshake);
 	save(s,i,End,length(tail));
 	set(s.deadlines,i,deadline);

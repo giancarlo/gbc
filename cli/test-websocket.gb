@@ -15,7 +15,7 @@ send = (w: var @websocket.Sessions, q: @event.Loop, binary: Bool, b: Buffer<Uint
 	@websocket.send(w,q,binary,b) >> Int32 { $ != length(b) ? fail() } | Error { fail() };
 	@websocket.send(w,q,binary,b) >> Busy { '' >> out } | Int32 { fail() } | Closed { fail() } | InvalidRange { fail() }
 };
-drive = (w: var @websocket.Sessions, q: var @event.Loop) {
+drive = (stage: var Buffer<Int32>, w: var @websocket.Sessions, q: var @event.Loop) {
 	(@event.flags(q) == @event.Timeout ? 'timeout:' : @event.flags(q) == @event.Cancelled ? 'cancel:' : '') >> out;
 	loop >> {
 		@event.slot(q) < 0 ? break;
@@ -25,7 +25,8 @@ drive = (w: var @websocket.Sessions, q: var @event.Loop) {
 			set(greeting,0,Uint8(255));
 			@websocket.send(w,q,false,greeting) >> InvalidRange { '' >> out } | Int32 { fail() } | Closed { fail() } | Busy { fail() };
 			set(greeting,0,Uint8(65));
-			send(w,q,false,greeting)
+			get(stage,0) == 0 ? (@event.slot(q) != 1 ? fail(), set(stage,0,1), @event.release(q), 'drop:done:' >> out)
+				: send(w,q,false,greeting)
 		} | (m: @websocket.Message) {
 			!m.binary && length(m.data) == 1 && get(m.data,0) == Uint8(33) ?
 				(@websocket.close(w,q) >> Int32 { $ != (w.frame == 1 ? 0 : 1000) ? fail() } | Error { fail() })
@@ -42,8 +43,20 @@ open = (w: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop, r: 
 		'opening:' >> out
 	} | Error { 'bad:' >> out }
 };
-dispatch = (w: var @websocket.Sessions, tiny: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop) {
-	@websocket.active(w,q) ? drive(w,q) : @websocket.active(tiny,q) ? drive(tiny,q) :
+reuse = (w: var @websocket.Sessions, q: var @event.Loop, stage: var Buffer<Int32>): Void {
+	empty = Buffer<Uint8>(0);
+	@websocket.send(w,q,false,empty) >> Closed { '' >> out } | Int32 { fail() } | InvalidRange { fail() } | Busy { fail() };
+	@websocket.close(w,q) >> Closed { '' >> out } | Int32 { fail() } | InvalidRange { fail() } | Busy { fail() };
+	@websocket.step(w,q) >> InvalidRange { '' >> out } | (o: @websocket.Open) { o.index >> out; fail() } | (m: @websocket.Message) { m.binary >> out; fail() }
+		| (p: @websocket.Progress) { p.id >> out; fail() } | (c: @websocket.Complete) { c.status >> out; fail() } | (r: @websocket.Ready) { r.index >> out; fail() }
+		| Busy { fail() } | Closed { fail() } | Unsupported { fail() } | IoError { fail() };
+	set(stage,0,2)
+};
+dispatch = (stage: var Buffer<Int32>, w: var @websocket.Sessions, tiny: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop): Void {
+	get(stage,0) >> Int32 {
+		$ == 1 ? (@event.slot(q) != 1 || @websocket.active(w,q) ? fail() : reuse(w,q,stage))
+	};
+	@websocket.active(w,q) ? drive(stage,w,q) : @websocket.active(tiny,q) ? drive(stage,tiny,q) :
 	(@http.step(s,q) >> (r: @http.Request) {
 		r.target == '/tiny' ? open(tiny,s,q,r) : open(w,s,q,r)
 	} | (p: @http.InProgress) { p.id < Int64(1) ? fail() } | (c: @http.Complete) { c.written >> out; fail() } | Error { fail() })
@@ -57,13 +70,14 @@ report = (q: @event.Loop) {
 };
 serve = (w: var @websocket.Sessions, tiny: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop, listener: own Listener, port: Int32) {
 	@event.submit(q,listener,PollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
+	stage = Buffer<Int32>(1);
 	port >> out;
 	':' >> out;
 	report(q);
 	loop >> {
 		@event.step(q,60000) >> Int64 {
 			$ == Int64(0) ? done;
-			@event.slot(q) == 0 ? listen(s,q) : dispatch(w,tiny,s,q);
+			@event.slot(q) == 0 ? listen(s,q) : dispatch(stage,w,tiny,s,q);
 			report(q)
 		} | Error { fail() }
 	}

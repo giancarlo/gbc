@@ -3,7 +3,7 @@
 (readInto, writeFrom, PollRead, PollWrite) = @.index;
 
 export type Server = [
-	data: Buffer<Uint8>, used: Buffer<Int32>, phase: Buffer<Int32>,
+	data: Buffer<Uint8>, used: Buffer<Int32>, phase: Buffer<Int32>, owners: Buffer<Int64>,
 	stride: Int32, limit: Int32, response: Int32, timeout: Int32
 ];
 export type Request = [target: String, headers: Buffer<Uint8>];
@@ -11,8 +11,8 @@ export type InProgress = [id: Int64];
 export type Complete = [written: Int32];
 
 make = (slots: Int32, maxHeader: Int32, maxResponse: Int32, timeoutMs: Int32, size: Int32): own Server | InvalidRange {
-	slots <= 0 || maxHeader <= 0 || maxResponse <= 0 || timeoutMs <= 0 || slots > 536870909 || Int64(size) * Int64(slots) > Int64(2147483639)
-		? InvalidRange() : Server([data=Buffer<Uint8>(slots * size),used=Buffer<Int32>(slots),phase=Buffer<Int32>(slots),
+	slots <= 0 || maxHeader <= 0 || maxResponse <= 0 || timeoutMs <= 0 || slots > 268435454 || Int64(size) * Int64(slots) > Int64(2147483639)
+		? InvalidRange() : Server([data=Buffer<Uint8>(slots * size),used=Buffer<Int32>(slots),phase=Buffer<Int32>(slots),owners=Buffer<Int64>(slots),
 			stride=size,limit=maxHeader,response=maxResponse,timeout=timeoutMs])
 };
 export create = (slots: Int32, maxHeader: Int32, maxResponse: Int32, timeoutMs: Int32): own Server | InvalidRange {
@@ -220,10 +220,17 @@ drive = (s: var Server, q: var Loop, i: Int32, base: Int32, used: Int32, phase: 
 		| InvalidRange { reject(s,q,InvalidRange()) } | Unsupported { reject(s,q,Unsupported()) }
 		| IoError { reject(s,q,IoError()) }
 };
+bind = (s: var Server, i: Int32, id: Int64): Void {
+	get(s.owners,i) == id ? done : (clear(s,i), set(s.owners,i,id))
+};
+advance = (s: var Server, q: var Loop, i: Int32): own Result {
+	bind(s,i,get(q.admissions,i));
+	next get(s.phase,i) < 0 ? Busy() : drive(s,q,i,i * s.stride,get(s.used,i),get(s.phase,i))
+};
 export step = (s: var Server, q: var Loop): own Result {
 	slot(q) >> (i: Int32): own Result {
 		i < 0 || i >= capacity(s.used) ? InvalidRange() : flags(q) == Timeout || flags(q) == Cancelled ? reject(s,q,Closed())
-			: get(s.phase,i) < 0 ? Busy() : drive(s,q,i,i * s.stride,get(s.used,i),get(s.phase,i))
+			: advance(s,q,i)
 	}
 };
 
@@ -259,14 +266,16 @@ frame = (s: var Server, i: Int32, status: Int32, contentType: Buffer<Uint8>, bod
 visible = (b: Buffer<Uint8>, i: Int32): Bool {
 	i >= length(b) ? true : byte(b,i) < 32 || byte(b,i) >= 127 ? false : visible(b,i + 1)
 };
-ready = (s: Server, i: Int32): Bool { i >= 0 && i < capacity(s.phase) && get(s.phase,i) < 0 };
+ready = (s: Server, q: Loop, i: Int32): Bool {
+	i >= 0 && i < capacity(s.phase) && get(s.owners,i) == get(q.admissions,i) && get(s.phase,i) < 0
+};
 
 send = (s: var Server, q: var Loop, i: Int32, status: Int32, contentType: Buffer<Uint8>, body: Buffer<Uint8>, now: Float64): own Progress {
 	frame(s,i,status,contentType,body);
 	next resume(s,q,PollWrite,now + Float64(s.timeout))
 };
 export respond = (s: var Server, q: var Loop, status: Int32, contentType: Buffer<Uint8>, body: Buffer<Uint8>): own Progress {
-	!ready(s,slot(q)) ? InvalidRange() :
+	!ready(s,q,slot(q)) ? InvalidRange() :
 		status < 200 || status > 599 || status == 204 || status == 304 || (status == 205 && length(body) != 0) || length(contentType) == 0 ||
 		Int64(length(contentType)) + Int64(length(body)) + Int64(70 + digits(length(body))) > Int64(s.response) || !visible(contentType,0) ? reject(s,q,InvalidRange()) :
 		(monotonicMilliseconds() >> Float64 { send(s,q,slot(q),status,contentType,body,$) }
@@ -280,7 +289,7 @@ handoff = (s: var Server, i: Int32, base: Int32): own Buffer<Uint8> {
 };
 export upgrade = (s: var Server, q: Loop): own Buffer<Uint8> | InvalidRange {
 	slot(q) >> (i: Int32): own Buffer<Uint8> | InvalidRange {
-		ready(s,i) ? handoff(s,i,i * s.stride) : InvalidRange()
+		ready(s,q,i) ? handoff(s,i,i * s.stride) : InvalidRange()
 	}
 };
 

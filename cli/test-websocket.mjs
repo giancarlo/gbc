@@ -74,7 +74,7 @@ try {
 		peer.write(join(request(key).replace('GET /', 'GET ' + path), tail));
 		const accept = key === sample ? 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=' :
 			createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-		await peer.expect(join(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`, frame(1, 'A', false)));
+		await peer.expect(join(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`, path === '/drop' ? [] : frame(1, 'A', false)));
 		return peer;
 	};
 	const close = async (peer, remaining = 0) => {
@@ -84,6 +84,9 @@ try {
 		await peer.eof();
 		await terminal('1000done', remaining);
 	};
+	const dropped = await open([], sample, '/drop');
+	await dropped.eof();
+	await terminal('drop:done');
 	const first = await open(join(frame(1, 'hello'), frame(2)));
 	await first.expect(join(frame(1, 'hello', false), frame(2, [], false)));
 	first.write(join(frame(1, [226], true, false), frame(9, 'ping'), frame(10), frame(0, [130,172])));
