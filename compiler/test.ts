@@ -720,13 +720,54 @@ main { s = [z = 1, y = 7, x = 42]; forward(s) >> out; s.y >> out }`;
 				a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '42', '7', '7']);
 			}
 		});
-		s.test(`top-level conditional constants retain their inferred type (debug=${debug})`, (a: TestApi) => {
-			const result = Program({ debug }).compile(`flag=():Bool { true };
-v=flag() ? [x=1,y=2] : [x=1,y=true];
+		s.test(`top-level conditional record constants check both arms (debug=${debug})`, (a: TestApi) => {
+			for (const use of ['show(v)', 'alias=v; show(alias)', 'v >> show', 'show(Point(v))']) {
+				const compile = (arms: string) => Program({ debug }).compile(`flag=():Bool { false };
+v=flag() ? ${arms};
 type Point=[x:Int32,y:Int32];
 show=(a:Point) { a.y >> out };
-main { alias=v; show(alias) }`);
-			a.ok(result.bytes);
+main { ${use} }`);
+				const good = '[x=1,y=2]';
+				const bad = '[x=1,y=true]';
+				for (const arms of [`${good} : ${bad}`, `${bad} : ${good}`]) {
+					const result = compile(arms);
+					a.ok(result.errors.some(e => e.message.includes(use === 'v >> show' ? 'pipe stage does not consume' : 'not assignable')));
+					a.equal(result.bytes, undefined);
+				}
+				a.ok(compile(`${good} : [x=1,y=7]`).bytes);
+			}
+		});
+		s.test(`exported conditional records check both arms through module access (debug=${debug})`, (a: TestApi) => {
+			const compile = (arms: string, target?: 'llvm') => Program({ debug, sys: {
+				readFile: path => path === '/main.gb' ? `m=@.lib;
+type Point=[x:Int32,y:Int32];
+show=(a:Point) { a.y >> out };
+main { show(m.v) }` : `flag=():Bool { false }; export v=flag() ? ${arms};`,
+				readBytes: () => new Uint8Array(),
+			} }).compileFile('/main.gb', { target });
+			for (const arms of ['[x=1,y=2] : [x=1,y=true]', '[x=1,y=true] : [x=1,y=2]']) {
+				const result = compile(arms);
+				a.ok(result.errors.some(e => e.message.includes('not assignable to parameter of type "Point"')));
+				a.equal(result.bytes, undefined);
+			}
+			a.ok(compile('[x=1,y=2] : [x=1,y=7]', 'llvm').ir);
+		});
+		s.test(`imported generic calls check top-level conditional records (debug=${debug})`, (a: TestApi) => {
+			const compile = (arms: string) => Program({ debug, sys: {
+				readFile: path => path === '/main.gb' ? 'm=@.lib; main { m.check(1) }' :
+					`flag=():Bool { false };
+v=flag() ? ${arms};
+type Point=[x:Int32,y:Int32];
+show=(a:Point,n:Int32) { a.y >> out; n >> out };
+export check=<T>(n:T) { show(v,n) };`,
+				readBytes: () => new Uint8Array(),
+			} }).compileFile('/main.gb');
+			for (const arms of ['[x=1,y=2] : [x=1,y=true]', '[x=1,y=true] : [x=1,y=2]']) {
+				const result = compile(arms);
+				a.ok(result.errors.some(e => e.message.includes('not assignable to parameter of type "Point"')));
+				a.equal(result.bytes, undefined);
+			}
+			a.ok(compile('[x=1,y=2] : [x=1,y=7]').bytes);
 		});
 		s.test(`imported generic conditional locals use specialized fields (debug=${debug})`, (a: TestApi) => {
 			const compile = (value: string) => Program({ debug, sys: {

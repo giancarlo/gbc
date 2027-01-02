@@ -82,6 +82,10 @@ export function dataMemberKeys(members: Record<string, Symbol>): string[] {
 	return keys;
 }
 
+export function moduleMember(receiver: Node, field: Node) {
+	return receiver.kind === 'ident' && receiver.symbol.flags & Flags.Module && field.kind === 'ident' ? field : undefined;
+}
+
 export function dataMemberValue(receiver: Node, field: Node): Node | undefined {
 	if (receiver.kind !== 'data') return undefined;
 	const items = dataItems(receiver);

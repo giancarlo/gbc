@@ -5,7 +5,7 @@ import { decodeEscapes } from './literals.js';
 import { createCtorLookup, createOwnershipAnalysis } from './ownership.js';
 import { childNodes } from './node.js';
 import type { CompilerAstContext, Node, NodeMap } from './node.js';
-import { movedPipeBuffer, argumentNodes, bindCallArguments, carriedPipeArguments, conditionalType, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
+import { moduleMember, movedPipeBuffer, argumentNodes, bindCallArguments, carriedPipeArguments, conditionalType, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, hasHandle, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType, restEmissionType } from './symbol-table.js';
@@ -1086,7 +1086,7 @@ export function prepareCheckedProgram(
 		function memberType(node: NodeMap['.']): Type {
 			const [receiver, field] = node.children;
 			const selected = receiver.kind === 'data' ? dataMemberValue(receiver, field)
-				: receiver.kind === 'ident' && receiver.symbol.flags & Flags.Module && field.kind === 'ident' ? field : undefined;
+				: moduleMember(receiver, field);
 			if (selected) {
 				const items = dataItems(receiver);
 				const initializers = items.some(item => item.kind === 'propdef') ? items.map(itemValue) : undefined;

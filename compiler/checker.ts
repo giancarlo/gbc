@@ -30,7 +30,7 @@ import type {
 } from './symbol-table.js';
 
 import { decodeEscapes } from './literals.js';
-import { integerArmFits, movedPipeBuffer, collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, dataMemberKeys, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
+import { integerArmFits, moduleMember, movedPipeBuffer, collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, dataMemberKeys, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 function requiresOwner(type: Type) {
@@ -152,15 +152,15 @@ export function checker({
 	const ownershipBlocks = new Set<Block>();
 	const testBlocks = new Set<NodeMap['test']>();
 
-	const inferredLocals = new WeakSet<Node>();
+	const inferredBindings = new WeakSet<Node>();
 
-	function markLocal(node: Node) {
+	function markInferredBinding(node: Node) {
 		if (node.kind === 'def' && !node.type && !(node.symbol.flags & Flags.Variable))
-			inferredLocals.add(node);
+			inferredBindings.add(node);
 	}
 
 	function markStatement(statement: Node, until: number) {
-		markLocal(statement);
+		markInferredBinding(statement);
 		let input = statement.kind === 'def' ? statement.value : statement;
 		while (input.kind === '>>' || input.kind === 'next') {
 			if (input.kind === '>>') unconditional.set(input, until);
@@ -606,9 +606,10 @@ export function checker({
 	function recordConditional(arg: Node | undefined, target: Type) {
 		if (target.kind !== 'type' || target.family !== 'data') return;
 		let seen: Set<Node> | undefined;
-		while (arg?.kind === 'ident') {
-			const def = arg.symbol.definition;
-			if (def?.kind !== 'def' || !inferredLocals.has(def) || seen?.has(def)) return;
+		while (arg?.kind === 'ident' || arg?.kind === '.') {
+			const ident = arg.kind === '.' ? moduleMember(arg.children[0], arg.children[1]) : arg;
+			const def = ident?.symbol.definition;
+			if (def?.kind !== 'def' || !inferredBindings.has(def) || seen?.has(def)) return;
 			(seen ??= new Set()).add(def);
 			arg = collapsedValue(def.value);
 		}
@@ -1083,7 +1084,7 @@ export function checker({
 		elementContexts.set(template, contexts);
 
 		function visit(node: Node, stage = false, dollar?: Type, inline = false) {
-			markLocal(node);
+			markInferredBinding(node);
 			if (node.kind === '$')
 				return setConcreteType(node, dollar ?? reduceType(resolver(node), bindings));
 			if (node.kind === 'fn' && node.typeParameters?.length) return;
@@ -4686,6 +4687,7 @@ export function checker({
 
 	return {
 		run: () => {
+			if (linkedRoot.kind === 'root') linkedRoot.children.forEach(markInferredBinding);
 			walkPipes(root);
 			check(root);
 			for (const [stage, source] of nestedStageInputs) inferPipeStage(stage, source);
