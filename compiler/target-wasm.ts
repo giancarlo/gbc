@@ -5264,10 +5264,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 
 	function literalLayoutType(items: Node[], target: ResolvedType | undefined, constructorLiteral: boolean) {
 		if (target?.family !== 'data') return;
-		if (hasHandle(target)) return target;
-		if (constructorLiteral && items.length === Object.keys(target.members).length &&
-			items.every(item => item.kind === 'propdef' && item.label && Object.hasOwn(target.members, item.symbol.name)))
-			return target;
+		if (hasHandle(target) || constructorLiteral && matchesRecordFields(items, target)) return target;
+	}
+
+	function matchesRecordFields(items: Node[], target: RecordType) {
+		return items.length === Object.keys(target.members).length &&
+			items.every(item => item.kind === 'propdef' && item.label && Object.hasOwn(target.members, item.symbol.name));
 	}
 
 	function singletonValue(items: Node[]): Node | undefined {
@@ -6246,7 +6248,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			}
 		}
 		stampErrorData(argNode, parameterType);
-		const argType = compileValueExpr(argNode, fn);
+		const target = parameterType;
+		const argType = withPipeValue(fn, () => {
+			if (argNode.kind === 'data' && target.kind === 'type' && target.family === 'data' &&
+				!evaluatedArguments.get(fn)?.has(argNode) && matchesRecordFields(dataItems(argNode), target) &&
+				Object.values(target.members).some(field => field.type && isUnionType(field.type)))
+				return compileData(argNode, fn, undefined, target, true);
+			return compileExpr(argNode, fn);
+		});
 		coerceIntWidth(argType, parameterType, fn);
 		maybeUpcastAdjust(argType, parameterType, fn);
 		if (isUnknownType(parameterType))

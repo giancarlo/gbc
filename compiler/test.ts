@@ -9041,6 +9041,35 @@ main {
 		}
 	});
 
+	s.test('inline record arguments preserve union tags across source and GBM imports', (a: TestApi) => {
+		const library = `export type Other = [v: Bool];
+export type Route = NativeHandle | Other;
+export type Opt = [value: Route];
+export other = (): own Other { [v=true] };
+export mode = (r: Route): Int32 { r >> Other { 1 } | NativeHandle { 0 } };
+export use = (o: Opt): Int32 { mode(o.value) };
+export type Scalar = [value: Int32 | String];
+scalarMode = (r: Int32 | String): Int32 { r >> String { 1 } | Int32 { 0 } };
+export scalar = (o: Scalar): Int32 { scalarMode(o.value) };`;
+		for (const bundled of [false, true])
+			a.modules({
+				bundles: bundled ? { '/lib.gbm': { entry: '/lib.gb', files: { '/lib.gb': library } } } : undefined,
+				files: {
+					'/lib.gb': library,
+					'/main.gb': `#importmap { @lib = '${bundled ? './lib.gbm' : './lib.gb'}'; }
+main {
+	@lib.use([value=@lib.other()]) >> out;
+	@lib.mode(@lib.other()) >> out;
+	result = @lib.use([value=@lib.other()]);
+	result >> out;
+	@lib.scalar([value='foo']) >> out
+}`,
+				},
+				entry: '/main.gb',
+				out: ['1', '1', '1', '1'],
+			});
+	});
+
 	s.test('bound call facts survive source and GBM imports', (a: TestApi) => {
 		const library = `export sub = (left: Int32, right: Int32): Int32 { left - right };
 export pick = <T, U>(left: T, right: U): T { left };
