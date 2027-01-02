@@ -3686,6 +3686,68 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('Generic record parameters preserve labels and specialize each field', (a: TestApi) => {
+		const box = 'type Box<T> = [x:T,y:Int32]; read = <T>(b:Box<T>):T { b.x };';
+		const anonymous = 'read = <T>(b:[x:T,y:Int32]):T { b.x };';
+		const program = Program();
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			for (const [prefix, message] of [
+				['', 'pipe stage does not consume'],
+				['(b:Bool):Bool { b } | ', 'No matching overload'],
+			] as const) {
+				for (const imported of [false, true]) {
+					const pipe = (fields: string, y = 'T') => {
+						const reader = `read = ${prefix}<T>(b:[x:T,y:${y}]):T { b.x }`;
+						const main = `main { [${fields}] >> ${imported ? 'm.' : ''}read >> out }`;
+						if (!imported) return program.compile(`${reader}; ${main}`, { target });
+						return Program({ sys: {
+							readFile: path => path === '/reader.gb' ? `export ${reader}` : `m = @.reader; ${main}`,
+							readBytes: () => new Uint8Array(),
+						} }).compileFile('/main.gb', { target });
+					};
+					const bad = pipe('x=1,y=true');
+					a.ok(bad.errors.some(error => error.message.includes(message)));
+					a.equal(bad.bytes, undefined);
+					a.equal(bad.ir, undefined);
+					a.equalValues(pipe('x=1,y=2').errors, []);
+					a.equalValues(pipe('y=2,x=false', 'Int32').errors, []);
+				}
+			}
+			for (const source of [
+				anonymous + 'main { read([x=1,y=true]) >> out }',
+				'type Tag<T> = [id:Int32]; read = (b:Tag<Int32>):Int32 { b.id }; main { b:Tag<Bool> = [id=1]; read(b) >> out }',
+				'read = <T>(b:[x:T,y:T]):T { b.x }; main { read([x=1,y=true]) >> out }',
+				box + 'type Other<T> = [x:T,y:Int32]; main { b:Other<Int32> = [x=1,y=2]; read(b) >> out }',
+			]) {
+				const result = program.compile(source, { target });
+				a.ok(result.errors.some(error => error.message.includes('not assignable')));
+				a.equal(result.bytes, undefined);
+				a.equal(result.ir, undefined);
+			}
+			for (const [source, expected] of [
+				[box + 'main { b:Box<Int32> = [x=1,y=2]; read(b) >> out }', ['1']],
+				[box + 'main { b:Box<Int32> = [x=1,y=2]; b >> read >> out }', ['1']],
+				[anonymous + 'main { read([x=1,y=2]) >> out }', ['1']],
+				[anonymous + 'main { read([y=2,x=false]) >> out; [y=2,x=false] >> read >> out }', ['false', 'false']],
+				['read = <T>(b:[x:T]):T { b.x }; main { read([x=1]) >> out; !read([x=false]) >> out }', ['1', 'true']],
+				['read = <T>(b:[x:T,Int32]):T { b.x }; main { read([x=1,2]) >> out }', ['1']],
+			] as const) {
+				const result = program.compile(source, { target });
+				a.equalValues(result.errors, []);
+				if (target === 'wasm') {
+					a.assert(result.bytes);
+					const output: string[] = [];
+					a.equal(runWasm(result.bytes, text => output.push(text)).exitCode, 0);
+					a.equalValues(output, [...expected]);
+				} else a.assert(result.ir);
+			}
+		}
+	});
+	s.test('Generic positional parameters drop Void and collapse a sole member', (a: TestApi) => {
+		checkBorrowedCall(a, 'read = <T>(x:T,b:[gone:Void,T]):T { x }; main { read(1,2) >> out }', ['1']);
+		checkBorrowedCall(a, 'read = <T>(x:T,b:[Void,T]):T { x }; main { read(1,2) >> out }', ['1']);
+		checkBorrowedCall(a, 'read = <T>(x:T,b:[Void,T,Bool]):T { x }; main { read(1,[2,true]) >> out }', ['1']);
+	});
 	s.test('Thread and nested call arguments are checked after generic specialization', (a: TestApi) => {
 		const program = Program();
 		const g = 'g = (y: Bool): Bool { !y }';

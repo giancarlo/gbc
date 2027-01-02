@@ -403,7 +403,11 @@ export function parseType(
 					m.kind === 'variable' && m.type
 						? { ...m, type: substituteType(m.type, subst) }
 						: m;
-			return { ...t, members };
+			const generic = t.generic && {
+				declaration: t.generic.declaration,
+				args: t.generic.args.map(arg => substituteType(arg, subst)),
+			};
+			return { ...t, members, generic };
 		}
 		if (t.family === 'buffer')
 			return {
@@ -509,14 +513,12 @@ export function parseType(
 			const a = typeArgument(argNodes[i]);
 			if (p.name && a) subst.set(p.name, a);
 		});
+		const type = substituteType(sym.type, subst);
+		if (type.kind === 'type' && type.family === 'data')
+			type.generic = { declaration: sym, args: params.map(p => substituteType(p, subst)) };
 		return {
 			...node,
-			symbol: {
-				kind: 'type',
-				name: sym.name,
-				flags: 0,
-				type: substituteType(sym.type, subst),
-			},
+			symbol: { kind: 'type', name: sym.name, flags: 0, type },
 		};
 	}
 

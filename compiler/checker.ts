@@ -3467,13 +3467,20 @@ export function checker({
 		return mismatch;
 	}
 
+	function genericRecordParameter(fn: SymbolMap['function']) {
+		const param = fn.parameters?.[0]?.type;
+		return fn.parameters?.length === 1 && genericFunction(fn) &&
+			param?.kind === 'type' && param.family === 'data';
+	}
+
 	function checkPipeBinding(fn: SymbolMap['function'], stage: Node, input: ResolvedType, source: Node | undefined, resolve: typeof resolver) {
 		const overloads = fn.overloads;
 		if (!overloads) return checkPipeArguments(fn, stage, input, source, resolve);
 		const match = semantic.selectPipeOverload(overloads, input);
 		if (!match) {
 			if (hasUnresolvedType(input) && overloads.some(arm => arm.typeParams?.length)) return;
-			return pipeOverloadError(overloads, stage, input, source);
+			return pipeOverloadError(overloads, stage, input, source) ??
+				(overloads.some(genericRecordParameter) ? 'No matching overload for this pipeline stage' : undefined);
 		}
 		if (match.flags & Flags.Intrinsic && match.name === 'get')
 			return checkPipeArguments(match, stage, input, source, resolve);
@@ -3510,7 +3517,7 @@ export function checker({
 	function checkPipeInput(stage: Node, emit: Type | undefined, source?: Node, resolve = resolver) {
 		if (emit?.kind !== 'type' || emit.family === 'unknown' || emit.family === 'void') return;
 		if (source) recordPipeGrowth(stage, emit, source);
-		const fn = stage.kind === 'ident' ? pipeStageFn(stage) : undefined;
+		const fn = stage.kind === 'ident' || stage.kind === '.' ? pipeStageFn(stage) : undefined;
 		const members = emit.family === 'union' ? emit.members : [emit];
 		if (fn) {
 			for (const input of members) {
@@ -3524,9 +3531,12 @@ export function checker({
 		}
 		const accept = stageAcceptType(stage);
 		if (!accept || isTypeParam(accept)) return;
-		const uncovered = members.find(m =>
-			(m.kind !== 'type' || m.family !== 'void') && !covers(accept, m),
-		);
+		const uncovered = members.find(m => {
+			if (m.kind === 'type' && m.family === 'void') return false;
+			const expected = fn && genericRecordParameter(fn)
+				? reduceType(accept, callTypeBindings(fn, [m])) : accept;
+			return !covers(expected, m);
+		});
 		if (uncovered)
 			error(
 				`pipe stage does not consume "${typeToStr(uncovered)}" of "${typeToStr(emit)}"`,

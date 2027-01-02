@@ -1062,16 +1062,21 @@ function canAssignCoercion(to: ResolvedType, a: ResolvedType): boolean {
 	);
 }
 
+function sameRecordApplication(a: RecordShape, b: RecordShape): boolean {
+	const left = a.generic, right = b.generic;
+	return a.name === b.name && !!left && left.declaration === right?.declaration &&
+		left.args.length === right.args.length && left.args.every((arg, i) => {
+			const other = right.args[i];
+			return !!other && (sameType(arg, other) ||
+				arg.kind === 'type' && arg.family === 'data' &&
+				other.kind === 'type' && other.family === 'data' && sameRecordApplication(arg, other));
+		});
+}
+
 function canAssignData(to: ResolvedType, a: ResolvedType): boolean {
 	if (to.family !== 'data' || a.family !== 'data') return false;
 	if (isNativeHandle(to) || isNativeHandle(a)) return false;
-	// A named type is nominal — its identity is the type-symbol instance,
-	// not its structure. The `to === a` test in `canAssign` is that identity
-	// check, so reaching here means the instances already differ; two types that
-	// each carry a declared identity are therefore distinct and never assign,
-	// even with identical members. An anonymous block (`__data`) has no declared
-	// identity, so it coerces structurally into a named type.
-	if (to.name !== '__data' && a.name !== '__data') return false;
+	if (to.name !== '__data' && a.name !== '__data' && !sameRecordApplication(to, a)) return false;
 	return !incompatibleField(to, a);
 }
 
@@ -2402,29 +2407,40 @@ export function createSemanticContext(
 		return node.children.map(resolver);
 	}
 
-	// Reduce a record type's members under bindings, dropping `Void` members and
-	// collapsing a single member to its type.
 	function reduceDataMembers(
 		data: Extract<ResolvedType, { family: 'data' }>,
 		bindings: Map<string, Type>,
 		depth: number,
 	): Type {
-		const { members } = data;
-		const reduced: Type[] = [];
 		let changed = false;
-		for (const k of Object.keys(members)) {
-			const mt = members[k]?.type;
-			if (!mt) continue;
-			const r = reduceType(mt, bindings, depth + 1);
-			if (r.kind === 'type' && r.family === 'void') {
+		const generic = data.generic && {
+			declaration: data.generic.declaration,
+			args: data.generic.args.map(arg => {
+				const type = reduceType(arg, bindings, depth + 1);
+				if (type !== arg) changed = true;
+				return type;
+			}),
+		};
+		const members: Record<string, Symbol> = {};
+		const reduced: Type[] = [];
+		let labeled = false;
+		for (const key of Object.keys(data.members)) {
+			const field = data.members[key];
+			if (!field?.type) continue;
+			const type = reduceType(field.type, bindings, depth + 1);
+			if (isVoidType(type)) {
 				changed = true;
 				continue;
 			}
-			if (r !== mt) changed = true;
-			reduced.push(r);
+			if (type !== field.type) changed = true;
+			labeled ||= Number.isNaN(Number(key));
+			members[key] = field.kind === 'variable' && type !== field.type
+				? { ...field, type } : field;
+			reduced.push(type);
 		}
 		if (!changed) return data;
-		if (reduced.length === 0) return BT.Void;
+		if (!reduced.length) return BT.Void;
+		if (labeled) return { ...data, members, generic };
 		const first = reduced[0];
 		if (reduced.length === 1 && first) return first;
 		return dataTypeOf(reduced);

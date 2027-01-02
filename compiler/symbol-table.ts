@@ -47,6 +47,7 @@ type TypeShape =
 			name: string;
 			size: number;
 			family: 'data';
+			generic?: { declaration: TypeSymbol; args: Type[] };
 			members: Record<string, Symbol>;
 			moduleTypes?: Record<string, TypeSymbol>;
 	  }
@@ -366,15 +367,12 @@ export function unifyTypeParam(
 		argType.kind === 'type' &&
 		argType.family === 'data'
 	) {
-		const pk = Object.keys(paramType.members);
-		const ak = Object.keys(argType.members);
-		for (let i = 0; i < pk.length; i++)
-			unifyTypeParam(
-				paramType.members[pk[i] ?? '']?.type,
-				argType.members[ak[i] ?? '']?.type,
-				names,
-				out,
-			);
+		const positions = Object.keys(argType.members);
+		for (const [i, key] of Object.keys(paramType.members).entries()) {
+			const actual = Number.isNaN(Number(key)) ? key : positions[i];
+			unifyTypeParam(paramType.members[key]?.type,
+				actual === undefined ? undefined : argType.members[actual]?.type, names, out);
+		}
 	}
 }
 
