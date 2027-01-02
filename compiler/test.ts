@@ -1621,6 +1621,33 @@ main { pick(1) >> twice >> out; pick(0) >> twice >> out }`);
 	});
 
 	s.addSpec(lifecycle);
+	s.test('shared conditional aliases do not multiply origin traversal', (a: TestApi) => {
+		const names = Array.from({ length: 30 }, (_, i) => `x${i}`);
+		const aliases = names.map((name, i) => `x${i + 1}=flag ? ${name} : ${name};`).join(' ');
+		const src = `read=(flag:Bool) {
+			b=Buffer<Int32>(1); x0=flag ? 0 : 1; ${aliases}
+			next length(b)+x30+${names.join('+')}
+		}; main { read(true) >> out; read(false) >> out }`;
+		for (const debug of [false, true])
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '32']);
+	});
+
+	s.test('shared conditional aliases protect both buffer origins', (a: TestApi) => {
+		for (const debug of [false, true]) for (const root of ['l', 'r']) {
+			const body = `test=(flag:Bool) {
+				l=Buffer<String>(1); r=Buffer<String>(1);
+				x=flag ? get(l,0) : get(r,0); y=flag ? x : x;`;
+			for (const [prefix, action, expected] of [
+				['eat=(b:own Buffer<String>){done};', `eat(${root})`, `"y" used after its value moved with "${root}"`],
+				['', `set(${root},0,'new')`, `mutable borrow of "${root}" overlaps live element borrow "y"`],
+			] as const) {
+				const result = Program({ debug }).compile(`${prefix} ${body} ${action}; y >> out }; main { test(true) }`);
+				a.equal(result.bytes, undefined);
+				a.ok(result.errors.some(error => error.message.includes(expected)));
+			}
+		}
+	});
+
 	s.test('borrowed return contracts retain all input origins', (a: TestApi) => {
 		const source = `pick = (a: String, b: String, k: Int32): String { k > 0 ? a : b };
 forward = (left: String, right: String): String { pick(b = right, a = left, k = 0) };

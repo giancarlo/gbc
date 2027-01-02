@@ -1512,8 +1512,17 @@ export function createSemanticContext(
 		visit?.(node);
 		const roots = (value: Node) => borrowOrigins(value, resolveCall, visit, new Set(seen), scope);
 		const merge = (values: readonly (Node | undefined)[]) => [...new Set(values.flatMap(value => value ? roots(value) : []))];
+		function conditional(value: NodeMap['?']) {
+			const [, left, right] = value.children;
+			if (left.kind === 'ident' && right?.kind === 'ident' && left.symbol === right.symbol) {
+				const origins = roots(left);
+				visit?.(right);
+				return [...new Set(origins)];
+			}
+			return merge(value.children.slice(1));
+		}
 		if (node.kind === 'next') return node.children?.[0] ? roots(node.children[0]) : [];
-		if (node.kind === '?') return merge(node.children.slice(1));
+		if (node.kind === '?') return conditional(node);
 		if (node.kind === '??') return merge(pipeOwnerSources(node));
 		if (node.kind === '.') {
 			const [receiver, field] = node.children;
