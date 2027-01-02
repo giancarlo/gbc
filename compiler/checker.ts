@@ -30,7 +30,7 @@ import type {
 } from './symbol-table.js';
 
 import { decodeEscapes } from './literals.js';
-import { collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, dataMemberKeys, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
+import { movedPipeBuffer, collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, dataMemberKeys, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 function requiresOwner(type: Type) {
@@ -2145,34 +2145,45 @@ export function checker({
 		return `line ${position.line + 1}, column ${position.start - lineStart}`;
 	}
 
-	function flagMovedUses(
-		n: Node,
+	function flagMovedUse(
+		symbol: Symbol,
+		position: Position,
 		moved: Map<Symbol, Move>,
-		borrowed?: Map<BorrowOrigin, ReadonlySet<Symbol>>,
+		borrowed: Map<BorrowOrigin, ReadonlySet<Symbol>>,
 	): void {
-		if (n.kind === 'ident') {
-			const move = moved.get(n.symbol);
-			if (move)
+		const move = moved.get(symbol);
+		if (move)
+			error(
+				`"${symbol.name ?? ''}" used after move ${move.context} at ${moveLocation(move.position)}`,
+				position,
+			);
+		else {
+			const owner = [...(borrowed.get(symbol) ?? [])].find(root => moved.has(root));
+			const ownerMove = owner && moved.get(owner);
+			if (owner && ownerMove)
 				error(
-					`"${n.symbol.name ?? ''}" used after move ${move.context} at ${moveLocation(move.position)}`,
-					n,
+					`"${symbol.name ?? ''}" used after its value moved with "${owner.name ?? ''}" ${ownerMove.context} at ${moveLocation(ownerMove.position)}`,
+					position,
 				);
-			else {
-				const owner = [...(borrowed?.get(n.symbol) ?? [])].find(root => moved.has(root));
-				const ownerMove = owner && moved.get(owner);
-				if (owner && ownerMove)
-					error(
-						`"${n.symbol.name ?? ''}" used after its value moved with "${owner.name ?? ''}" ${ownerMove.context} at ${moveLocation(ownerMove.position)}`,
-						n,
-					);
-			}
-			return;
-		}
-		if (n.kind === 'fn' || n.kind === 'main' || n.kind === 'test') return;
-		for (const k of childNodes(n)) {
-				if (k) flagMovedUses(k, moved, borrowed);
 		}
 	}
+
+	function markPipeMove(n: NodeMap['>>'], owned: Set<Symbol>, moved: Map<Symbol, Move>, context: typeof semantic) {
+		const [source, stage] = n.children;
+		if (!source || !stage) return;
+		const type = context.resolver(source);
+		const target = selectedPipeStage(stage, type);
+		if (!target) return;
+		const index = movedPipeBuffer(type, target);
+		if (index < 0) return;
+		const mark = (symbol: Symbol, position: Position) =>
+			moved.set(symbol, consumingMove(stage, target, index, position));
+		for (const value of context.pipeOwnerSources(source)) {
+			if (value.kind === 'ident') mark(value.symbol, value);
+			else walkEmbeds(value, owned, context, mark);
+		}
+	}
+
 	function walkEmbeds(
 		value: Node,
 		owned: ReadonlySet<Symbol> | undefined,
@@ -2238,7 +2249,7 @@ export function checker({
 	}
 
 	function consumingMove(
-		node: NodeMap['call'],
+		callee: Node,
 		fn: SymbolMap['function'],
 		index: number,
 		position: Position,
@@ -2247,7 +2258,6 @@ export function checker({
 		const parameterName = parameter?.name
 			? `"${parameter.name}"`
 			: `${index + 1}`;
-		const callee = node.children[0];
 		const name =
 			fn.name ?? (callee.kind === 'ident' ? callee.symbol.name : undefined);
 		const functionName = name ? ` of "${name}"` : '';
@@ -2257,23 +2267,34 @@ export function checker({
 		};
 	}
 
+	function checkPendingArguments(args: Node[], moved: Map<Symbol, Move>, context: typeof semantic, borrowed: Map<BorrowOrigin, ReadonlySet<Symbol>>) {
+		for (const input of args) {
+			const arg = collapsedValue(input);
+			if (isCopyType(context.resolver(arg))) continue;
+			context.borrowOrigins(arg, context.effectiveCallFunction, value => {
+				if (value.kind === 'ident') flagMovedUse(value.symbol, value, moved, borrowed);
+				else walkEmbeds(value, undefined, context, (symbol, position) =>
+					flagMovedUse(symbol, position, moved, borrowed));
+			});
+		}
+	}
+
 	function markCallMoves(
 		node: NodeMap['call'],
 		owned: Set<Symbol>,
 		moved: Map<Symbol, Move>,
 		context: typeof semantic,
+		fn: SymbolMap['function'],
+		bound: ReturnType<typeof bindCallArguments>,
 	): void {
-		const fn = context.effectiveCallFunction(node);
-		if (!fn) return;
-		const args = bindCallArguments(fn.parameters ?? [], argumentNodes(node.children[1])).arguments;
 		const seenExclusive = new Set<Symbol>();
-		for (let i = 0; i < args.length; i++) {
-			const input = args[i];
+		for (const i of bound.evaluationOrder) {
+			const input = bound.arguments[i];
 			const arg = input && collapsedValue(input);
 			const mode = fn.parameters?.[i]?.ownership;
 			if (!arg || (arg.kind !== 'ident' && mode !== 'own')) continue;
 			if (mode === 'own')
-				walkEmbeds(arg, owned, context, (symbol, position) => moved.set(symbol, consumingMove(node, fn, i, position)));
+				walkEmbeds(arg, owned, context, (symbol, position) => moved.set(symbol, consumingMove(node.children[0], fn, i, position)));
 			const type = context.resolver(arg);
 			const heap = requiresOwner(type);
 			if (!heap || hasHandle(type)) continue;
@@ -2297,38 +2318,100 @@ export function checker({
 					`cannot move borrowed "${arg.symbol.name ?? ''}" into an \`own\` parameter`,
 					arg,
 				);
-			else moved.set(arg.symbol, consumingMove(node, fn, i, arg));
+			else moved.set(arg.symbol, consumingMove(node.children[0], fn, i, arg));
 		}
+	}
+
+	function checkCallMoves(
+		source: NodeMap['call'],
+		call: NodeMap['call'],
+		owned: Set<Symbol>,
+		moved: Map<Symbol, Move>,
+		borrowed: Map<BorrowOrigin, ReadonlySet<Symbol>>,
+		context: typeof semantic,
+	) {
+		markConsumingMoves(source.children[0], owned, moved, borrowed, context);
+		const fn = context.effectiveCallFunction(call);
+		const raw = source.children[1];
+		if (!fn) {
+			if (raw) markConsumingMoves(raw, owned, moved, borrowed, context);
+			return;
+		}
+		const args = argumentNodes(call.children[1]);
+		const bound = bindCallArguments(fn.parameters ?? [], args);
+		const carried = source === call ? 0 : args.length - argumentNodes(raw).length;
+		const pending: Node[] = [];
+		for (const i of bound.evaluationOrder) {
+			const arg = bound.arguments[i];
+			if (!arg || bound.defaulted.includes(i)) continue;
+			if (pending.length >= carried)
+				checkArgumentMoves(arg, pending, owned, moved, borrowed, context);
+			pending.push(arg);
+		}
+		markCallMoves(call, owned, moved, context, fn, bound);
+	}
+
+	function checkArgumentMoves(
+		arg: Node,
+		pending: Node[],
+		owned: Set<Symbol>,
+		moved: Map<Symbol, Move>,
+		borrowed: Map<BorrowOrigin, ReadonlySet<Symbol>>,
+		context: typeof semantic,
+	) {
+		const before = moved.size;
+		markConsumingMoves(arg, owned, moved, borrowed, context);
+		if (pending.length && before !== moved.size)
+			checkPendingArguments(pending, new Map([...moved].slice(before)), context, borrowed);
 	}
 
 	function markConsumingMoves(
 		n: Node,
 		owned: Set<Symbol>,
 		moved: Map<Symbol, Move>,
+		borrowed: Map<BorrowOrigin, ReadonlySet<Symbol>>,
 		context: typeof semantic,
 	): void {
 		if (n.kind === 'fn' || n.kind === 'main' || n.kind === 'test') return;
+		if (n.kind === 'ident') return flagMovedUse(n.symbol, n, moved, borrowed);
 		if (n.kind === '->') {
 			let carrier: Node = n.children[0];
-			markConsumingMoves(carrier, owned, moved, context);
+			markConsumingMoves(carrier, owned, moved, borrowed, context);
 			for (let i = 1; i < n.children.length; i++) {
 				const stage = n.children[i];
 				if (!stage || stage.kind !== 'call') continue;
 				const call = threadCall(stage, carrier, i === 1);
-				markCallMoves(call, owned, moved, context);
-				const args = stage.children[1];
-				if (args) markConsumingMoves(args, owned, moved, context);
+				checkCallMoves(stage, call, owned, moved, borrowed, context);
 				const emission = context.callEmissionType(call);
 				if (!emission || classifyEmission(emission).cardinality !== 'zero')
 					carrier = call;
 			}
 			return;
 		}
-		if (n.kind === 'call') markCallMoves(n, owned, moved, context);
-		for (const k of childNodes(n)) {
-				if (k) markConsumingMoves(k, owned, moved, context);
+		if (n.kind === '?' && n.children[2]) {
+			markConsumingMoves(n.children[0], owned, moved, borrowed, context);
+			const yes = new Map(moved);
+			markConsumingMoves(n.children[1], owned, yes, borrowed, context);
+			markConsumingMoves(n.children[2], owned, moved, borrowed, context);
+			for (const [symbol, move] of yes) moved.set(symbol, move);
+			return;
 		}
+		if (n.kind === 'call') return checkCallMoves(n, n, owned, moved, borrowed, context);
+		if (n.kind === 'data') {
+			const pending: Node[] = [];
+			for (const member of dataItems(n)) {
+				const value = itemValue(member);
+				checkArgumentMoves(value, pending, owned, moved, borrowed, context);
+				pending.push(value);
+			}
+			return;
+		}
+		for (const k of childNodes(n)) {
+			if (k) markConsumingMoves(k, owned, moved, borrowed, context);
+		}
+		if (n.kind === '>>') markPipeMove(n, owned, moved, context);
 	}
+
 	function escapingBorrow(value: Node, owned: ReadonlySet<Symbol>, context: typeof semantic): boolean {
 		if (value.kind === '?') return value.children.slice(1).some(branch => !!branch && escapingBorrow(branch, owned, context));
 		if (isCopyType(context.resolver(value))) return false;
@@ -3018,8 +3101,7 @@ export function checker({
 		const moved = new Map<Symbol, Move>();
 		const borrowed = new Map<BorrowOrigin, ReadonlySet<Symbol>>();
 		for (const s of node.statements) {
-			flagMovedUses(s, moved, borrowed);
-			markConsumingMoves(s, owned, moved, context);
+			markConsumingMoves(s, owned, moved, borrowed, context);
 			if (s.kind === 'def') {
 				walkEmbeds(s.value, owned, context, (m, _, paths) => {
 					embeddedLocations.set(m, { root: s.symbol, paths });
@@ -3861,7 +3943,7 @@ export function checker({
 		for (const member of pipeMembers(type)) {
 			const match = semantic.selectPipeOverload(arms, member);
 			if (!match) continue;
-			checkStageParameter(stage, mode, match, source);
+			checkStageParameter(stage, mode, match, () => member, source);
 			if (classifyEmission(match.emissionType ?? match.returnType ?? BT.Void).cardinality === 'zero') continue;
 			const mixed = outputs.has(stage) && outputs.get(stage) !== match.returnOwnership;
 			outputs.set(stage, mixed ? 'borrow' : match.returnOwnership);
@@ -3877,7 +3959,7 @@ export function checker({
 		const fn = pipeStageFn(stage);
 		if (fn?.overloads) {
 			checkOverloadedStage(stage, fn.overloads, input(), mode, source, outputs);
-		} else if (fn) checkStageParameter(stage, mode, fn, source);
+		} else if (fn) checkStageParameter(stage, mode, fn, input, source);
 		if (stage.kind === 'fn') {
 			for (const statement of stage.statements ?? []) checkStageBodyOwnership(statement, stage, mode === 'borrow');
 			const root = stageInputs.get(stage);
@@ -3890,14 +3972,15 @@ export function checker({
 		}
 	}
 
-	function checkStageParameter(stage: Node, mode: OwnershipMode | undefined, fn: SymbolMap['function'], source?: Node) {
+	function checkStageParameter(stage: Node, mode: OwnershipMode | undefined, fn: SymbolMap['function'], input: () => Type, source?: Node) {
 		const expected = fn.parameters?.[0]?.ownership;
 		if (expected === 'var' && source) borrows.mutableStageInputs.set(stage, source);
 		if (expected === 'var' && mode !== 'own' && mode !== 'var')
 			error('a `var` stage requires mutable access from its input', stage);
-		if (expected === 'own' && mode === 'var')
+		const consumes = expected === 'own' || (fn.parameters?.some(p => p.ownership === 'own') && movedPipeBuffer(input(), fn) >= 0);
+		if (consumes && mode === 'var')
 			error('cannot move mutable borrow into `own` stage', stage);
-		if (expected === 'own' && mode === 'borrow')
+		if (consumes && mode === 'borrow')
 			error('cannot move shared borrow into `own` stage', stage);
 	}
 

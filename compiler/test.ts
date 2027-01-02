@@ -1,6 +1,7 @@
 import { binaryBenchmark, binaryCases, binaryIterations, binaryLabels } from './test-binary.js';
 import { integerBenchmark, integerCases, iterations, literals } from './test-integer.js';
 import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from './test-utf8.js';
+import { recordPipeCases } from './test-record-pipe.js';
 import { conversionCases } from './test-conversions.js';
 import { highlight as createHighlight } from './highlight.js';
 import { spec } from './test-api.js';
@@ -50,7 +51,7 @@ const trailingMixedRecord = 'show = (r: [name: Int32, Int32, last: Int32]) { r.1
 
 const probeOffset = 65536 - 4 * Uint32Array.BYTES_PER_ELEMENT;
 
-function withAllocationProbe(bytes: Uint8Array, poisonBuffers = false): Uint8Array {
+function withAllocationProbe(bytes: Uint8Array, poisonBuffers = false, checkLive = false): Uint8Array {
 	let pos = 8;
 	function readSize() {
 		let n = 0, shift = 0, byte: number;
@@ -76,22 +77,46 @@ function withAllocationProbe(bytes: Uint8Array, poisonBuffers = false): Uint8Arr
 		...increment(attempts), ...load(attempts), ...load(failAt),
 		0x46, 0x04, 0x40, 0x41, 0, 0x0f, 0x0b,
 	];
+	const liveMark = (value: number) => {
+		const offset: number[] = [];
+		uleb128(32768, offset);
+		return [
+			0x20, 0, 0x2d, 0, ...offset, 0x41, value, 0x46, 0x04, 0x40, 0, 0x0b,
+			0x20, 0, 0x41, value, 0x3a, 0, ...offset,
+		];
+	};
 	const free = [
 		...(poisonBuffers ? [0, 4, 8].flatMap(offset =>
 			[0x20, 0, 0x41, 0, 0x36, 2, offset]) : []),
-		0x20, 0, ...load(firstHeapPointer), 0x4f, 0x04, 0x40, ...increment(frees), 0x0b,
+		0x20, 0, ...load(firstHeapPointer), 0x4f, 0x04, 0x40, ...increment(frees),
+		...(checkLive ? liveMark(0) : []), 0x0b,
 	];
+	let allocatorIndex = 0;
 	while (pos < bytes.length) {
 		const id = bytes[pos++] ?? 0;
 		const start = pos;
 		const size = readSize();
 		const end = pos + size;
+		if (checkLive && id === 3) {
+			const count = readSize();
+			const functions: number[] = [];
+			uleb128(count + 1, functions);
+			functions.push(...bytes.subarray(pos, end));
+			uleb128(readSize(), functions);
+			allocatorIndex = count + WebAssembly.Module.imports(new WebAssembly.Module(bytes)).filter(i => i.kind === 'function').length;
+			const header = [...bytes.subarray(0, start)];
+			uleb128(functions.length, header);
+			bytes = Uint8Array.from([...header, ...functions, ...bytes.subarray(end)]);
+			pos = header.length + functions.length;
+			continue;
+		}
 		if (id !== 10) {
 			pos = end;
 			continue;
 		}
 		const code: number[] = [];
-		uleb128(readSize(), code);
+		uleb128(readSize() + Number(checkLive), code);
+		let original: Uint8Array | undefined;
 		const streq: number[] = [];
 		for (const prefix of [alloc, streq, free]) {
 			const length = readSize();
@@ -100,13 +125,28 @@ function withAllocationProbe(bytes: Uint8Array, poisonBuffers = false): Uint8Arr
 				readSize();
 				pos++;
 			}
+			if (checkLive && prefix === alloc) {
+				original = bytes.subarray(body, body + length);
+				const wrapper = [0, ...alloc, 0x20, 0, 0x10];
+				uleb128(allocatorIndex, wrapper);
+				wrapper.push(0x22, 0, ...liveMark(1), 0x0b);
+				uleb128(wrapper.length, code);
+				code.push(...wrapper);
+				pos = body + length;
+				continue;
+			}
 			uleb128(length + prefix.length, code);
 			code.push(...bytes.subarray(body, pos), ...prefix, ...bytes.subarray(pos, body + length));
 			pos = body + length;
 		}
 		const result = [...bytes.subarray(0, start)];
-		uleb128(code.length + end - pos, result);
-		return Uint8Array.from([...result, ...code, ...bytes.subarray(pos)]);
+		const extra: number[] = [];
+		if (original) {
+			uleb128(original.length, extra);
+			extra.push(...original);
+		}
+		uleb128(code.length + end - pos + extra.length, result);
+		return Uint8Array.from([...result, ...code, ...bytes.subarray(pos, end), ...extra, ...bytes.subarray(end)]);
 	}
 	throw new Error('Missing Wasm code section');
 }
@@ -146,7 +186,7 @@ declare const WebAssembly: {
 	Instance: new (module: unknown, imports: object) => { exports: { main(): void } };
 	Module: {
 		new (bytes: Uint8Array): unknown;
-		imports(module: unknown): { module: string; name: string }[];
+		imports(module: unknown): { module: string; name: string; kind: string }[];
 	};
 };
 
@@ -6610,6 +6650,80 @@ export probe = (value: ${from}) {
 				normal();
 			}
 		}
+	});
+
+	s.test('record pipe stages move array owners once and drop the remaining fields', (a: TestApi) => {
+		for (const { source, expected } of recordPipeCases(true)) {
+			const body = source.replace('main {', 'exercise = ():Void {') + '; main { exercise() }';
+			const { bytes, errors } = Program().compile(body);
+			a.equalValues(errors, []);
+			a.assert(bytes);
+			let output = '';
+			const { exports: { memory, main, __alloc } } = instantiateWasm(withAllocationProbe(bytes, false, true), chunk => { output += chunk; });
+			a.assert(typeof main === 'function' && typeof __alloc === 'function');
+			const counters = new Uint32Array(memory.buffer, probeOffset, 4);
+			counters[3] = Number(__alloc(16));
+			counters[1] = 0;
+			main();
+			a.equal(output, expected);
+			a.equal(counters[2], counters[1]);
+		}
+		const single = recordPipeCases(true)[0];
+		a.assert(single);
+		const inspect = single.source.replace('main {', 'inspect = (p:Pair<String>):Void { get(get(p.x,0),0) >> out }; main {')
+			.replace(/b=expand\(a\);[^]*$/, 'inspect(length(a.x)==1 ? a : expand(a)) }');
+		a.equalValues(Program().compile(inspect).errors, []);
+		const conditional = recordPipeCases(true).find(test => test.source.includes('>> choose'));
+		a.assert(conditional);
+		for (const name of ['a', 'b']) {
+			const reuse = conditional.source.replace('>> choose', `>> choose; get(${name}.y,0) >> out`);
+			a.ok(Program().compile(reuse).errors.some(error => error.message.includes('used after move')));
+		}
+		for (const { source } of recordPipeCases(true).filter(test => test.source.includes('?? a) >> mixed') || test.source.includes('show()) >> mixed'))) {
+			const reuse = source.replace('>> mixed', '>> mixed; get(a.y,0) >> out');
+			a.ok(Program().compile(reuse).errors.some(error => error.message.includes('used after move')));
+		}
+		const mixed = recordPipeCases(true).at(-1);
+		a.assert(mixed);
+		const defaulted = mixed.source.replace('y:Array<Int32>):Void', 'y:Array<Int32>,z:own Array<Int32> =Array<Int32>(1)):Void');
+		a.equalValues(Program().compile(defaulted).errors, []);
+		const { errors } = Program().compile(mixed.source.replace('a >> mixed', 'a >> mixed; get(a.y,0) >> out'));
+		a.ok(errors.some(error => error.message.includes('used after move')));
+		const nested = mixed.source.replace('):Void {\n\tz=', '):Int32 {\n\tz=')
+			.replace('get(get(z,0),0) >> out', 'get(get(z,0),0) >> out; next get(y,0)')
+			.replace('main {', 'both = (a:Int32,b:Int32):Int32 { a+b }; main {');
+		const members = nested.replace('a >> mixed', 'r=[p=a,n=(a >> mixed)]; both(get(r.p.y,0),r.n) >> out');
+		a.ok(Program().compile(members).errors.some(error => error.message.includes('used after move')));
+		const twice = nested.replace('a >> mixed', 'both(a >> mixed,a >> mixed) >> out');
+		a.ok(Program().compile(twice).errors.some(error => error.message.includes('used after move')));
+		const ordinaryFirst = twice.replace('main {', 'consume = (p:own Pair<String>):Int32 { get(p.y,0) }; main {')
+			.replace('both(a >> mixed', 'both(consume(a)');
+		a.ok(Program().compile(ordinaryFirst).errors.some(error => error.message.includes('used after move')));
+		const outer = twice.replace('a:Int32,b:Int32', 'a:own Pair<String>,b:Int32')
+			.replace('a+b', 'get(a.y,0)+b').replace('both(a >> mixed', 'both(a');
+		a.ok(Program().compile(outer).errors.some(error => error.message.includes('used after move')));
+		const wrapped = outer.replace('a:own Pair<String>', 'a:own [p:Pair<String>]')
+			.replace('get(a.y,0)+b', 'get(a.p.y,0)+b').replace('both(a,a >> mixed)', 'both([p=a],a >> mixed)');
+		const carried = wrapped.replace('both([p=a],a >> mixed)', '[p=a] -> both(a >> mixed)');
+		for (const source of [wrapped, carried])
+			a.ok(Program().compile(source).errors.some(error => error.message.includes('used after move')));
+		const projected = outer.replace('a:own Pair<String>', 'a:Array<Array<String> >')
+			.replace('get(a.y,0)+b', 'length(a)+b').replace('both(a,a >> mixed)', 'both(a.x,a >> mixed)');
+		a.ok(Program().compile(projected).errors.some(error => error.message.includes('used after move')));
+		const fallback = projected.replace('main {', 'emit = (n:Int32):Void { n >> out }; main {')
+			.replace('both(a.x,', 'both(emit(7) ?? a.x,');
+		a.ok(Program().compile(fallback).errors.some(error => error.message.includes('used after move')));
+		const threaded = projected.replace('both(a.x,a >> mixed)', 'a.x -> both(a >> mixed)');
+		a.ok(Program().compile(threaded).errors.some(error => error.message.includes('used after move')));
+		const constructed = recordPipeCases(true).find(test => test.source.includes('Pair<String>([x=xs'));
+		a.assert(constructed);
+		const embedded = constructed.source.replace('>> mixed', '>> mixed; get(get(xs,0),0) >> out');
+		a.ok(Program().compile(embedded).errors.some(error => error.message.includes('used after move')));
+		const either = nested.replace('a >> mixed', 'both(1,get(a.y,0)==7 ? (a >> mixed) : (a >> mixed)) >> out');
+		a.equalValues(Program().compile(either).errors, []);
+		const borrowed = mixed.source.replace('a >> mixed', 'borrow(a)')
+			.replace('main {', 'borrow = (a:Pair<String>):Void { a >> mixed }; main {');
+		a.ok(Program().compile(borrowed).errors.some(error => error.message.includes('cannot move shared borrow')));
 	});
 
 	s.test('direct Wasm checked conversion dispatch restores the live heap at each marker', (a: TestApi) => {

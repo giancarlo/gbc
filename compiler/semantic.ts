@@ -424,6 +424,17 @@ export function positionalTuple(input: Type) {
 	return keys.length >= 2 && keys.every((key, i) => key === String(i));
 }
 
+export function movedPipeBuffer(input: Type, target: SymbolMap['function']) {
+	const params = target.parameters;
+	if (!params || params.length < 2 || !params.some(p => p.ownership === 'own') || input.kind !== 'type' || input.family !== 'data') return -1;
+	const names = namedPipeFields(dataMemberKeys(input.members), params);
+	return pipeArgumentTypes(input, target).findIndex((type, i) => {
+		const param = params[i];
+		return param?.ownership === 'own' && (!names || names.includes(param.name ?? '')) &&
+			type.kind === 'type' && type.family === 'buffer';
+	});
+}
+
 function pipeArgumentTypes(
 	input: Type,
 	fnSym: SymbolMap['function'],
@@ -1449,6 +1460,7 @@ export function createSemanticContext(
 		const merge = (values: readonly (Node | undefined)[]) => [...new Set(values.flatMap(value => value ? roots(value) : []))];
 		if (node.kind === 'next') return node.children?.[0] ? roots(node.children[0]) : [];
 		if (node.kind === '?') return merge(node.children.slice(1));
+		if (node.kind === '??') return merge(pipeOwnerSources(node));
 		if (node.kind === '.') {
 			const [receiver, field] = node.children;
 			return roots(dataMemberValue(receiver, field) ?? receiver);
@@ -1859,6 +1871,36 @@ export function createSemanticContext(
 	}
 
 	const inferringReturn = new Set<Symbol>();
+
+	function pipeOwnerSources(source: Node): Node[] {
+		const node = collapsedValue(source);
+		if (node.kind === '?') {
+			const yes = pipeOwnerSources(node.children[1]);
+			return node.children[2] ? yes.concat(pipeOwnerSources(node.children[2])) : yes;
+		}
+		if (node.kind === '??') {
+			const [left, right] = node.children;
+			const result = classifyEmission(resolver(left));
+			if (result.cardinality === 'zero') return pipeOwnerSources(right);
+			const values = pipeOwnerSources(left);
+			return result.mayEmitVoid ? values.concat(pipeOwnerSources(right)) : values;
+		}
+		if (node.kind !== '->') return [node];
+		let carrier: Node = node.children[0];
+		let values = pipeOwnerSources(carrier);
+		for (let i = 1; i < node.children.length; i++) {
+			const stage = node.children[i];
+			if (stage?.kind !== 'call') continue;
+			const call = threadCall(stage, carrier, i === 1);
+			const emission = callEmissionType(call);
+			if (!emission) continue;
+			const result = classifyEmission(emission);
+			if (result.cardinality === 'zero') continue;
+			values = result.mayEmitVoid ? values.concat(call) : [call];
+			carrier = call;
+		}
+		return values;
+	}
 
 	function callEmissionType(node: NodeMap['call']): EmissionShape | undefined {
 		const callee = node.children[0];
@@ -2593,7 +2635,7 @@ export function createSemanticContext(
 		streamInputs,
 		callEmissionType,
 		specializedCallEmission,
-		threadCall,
+		threadCall, pipeOwnerSources,
 		inferFnEmission,
 		inferFnElementReturn,
 		setFnForwarding,

@@ -5,7 +5,7 @@ import { decodeEscapes } from './literals.js';
 import { createCtorLookup, createOwnershipAnalysis } from './ownership.js';
 import { childNodes } from './node.js';
 import type { CompilerAstContext, Node, NodeMap } from './node.js';
-import { argumentNodes, bindCallArguments, carriedPipeArguments, conditionalType, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
+import { movedPipeBuffer, argumentNodes, bindCallArguments, carriedPipeArguments, conditionalType, positionalTuple, numericConversion, numericOperands, numericOperation, createSemanticContext, dataItems, dataMemberValue, dispatchArgType, isUnaryCatchAll, itemValue, lengthEffects, literalType, mergeValueTypes, staticLength, streamInlineCandidate } from './semantic.js';
 import { createSpecializationEnvironment, createSpecializationKey, specializeType } from './specialization.js';
 import type { SpecializationEnvironment } from './specialization.js';
 import { BaseTypes, Flags, hasHandle, OriginIntrinsic, StackIntrinsic, bitwiseResultType, classifyEmission, fixedEmissionType, isFloatType, isHeapType, isInt64Type, isIntType, isNumericType, isVectorType, restEmissionType } from './symbol-table.js';
@@ -36,7 +36,7 @@ type ResolutionContext = Pick<ReturnType<typeof createSemanticContext>,
 	| 'reduceType' | 'selectOverload' | 'sameType' | 'canAssign' | 'sameElementStorage'
 	| 'scalarCtorType' | 'bufferCtorType' | 'resolveMemberType'
 	| 'numericValueType' | 'resolveCallReturn' | 'callArgumentTypes'
-	| 'pipeArgumentTypes' | 'selectPipeOverload' | 'threadCall' | 'fallbackResultType'
+	| 'pipeOwnerSources' | 'pipeArgumentTypes' | 'selectPipeOverload' | 'threadCall' | 'fallbackResultType'
 	| 'callTypeBindings' | 'functionTypeParameters' | 'resolver' | 'selectCallFunction' | 'returnedArguments' | 'borrowOrigins' | 'borrowBindingOrigins' | 'borrowLastUses'
 >;
 
@@ -312,6 +312,13 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 		return result.kind === 'type' && result.family === 'unknown' ? reduceType(result, context.environment.typeArguments) : result;
 	}
 
+	function resolvedStage(stage: Node | undefined, input: Type, context: ExpressionContext) {
+		if (!stage) return;
+		const fn = stage.kind === 'fn' ? stage.symbol : stage.kind === '.' ? staticMemberFunction(stage, context.environment)
+			: functionArgument(stage, context.environment);
+		return fn?.overloads ? resolvePipeOverload(fn.overloads, input, context.templates) : fn;
+	}
+
 	function stageReturn(stage: Node, input: Type, context: ExpressionContext): Type {
 		if (stage.kind === '|') return inferDispatchReturn(stage, input, context);
 		if (stage.kind === '.' || stage.kind === 'ident') {
@@ -344,8 +351,17 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 		return result ?? BaseTypes.Unknown;
 	}
 
-	function inferPipeType(node: NodeMap['>>'], context: ExpressionContext): Type {
+	function ownsStageResult(node: NodeMap['>>'], context: ExpressionContext) {
 		const flat = flattenPipe(node.children);
+		const stage = flat.pop();
+		if (!stage || !flat.length) return false;
+		const input = pipeType(flat, context);
+		if (input.kind !== 'type' || input.family !== 'data') return false;
+		const target = resolvedStage(stage, input, context);
+		return target?.returnOwnership === 'own' && movedPipeBuffer(input, target) >= 0;
+	}
+
+	function pipeType(flat: Node[], context: ExpressionContext): Type {
 		const first = flat[0];
 		if (!first) return BaseTypes.Unknown;
 		let output = expressionType(first, context);
@@ -408,7 +424,7 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 					expressionType(node.children[1], context),
 				);
 			case '>>':
-				return inferPipeType(node, context);
+				return pipeType(flattenPipe(node.children), context);
 			case '->':
 				return prepareThread(node, child => expressionType(child, context), call => threadResolution(call, context)).type;
 			case 'call':
@@ -505,12 +521,12 @@ function createPreparationContext(linkedRoot: Node, semantic: ResolutionContext 
 
 	return {
 		createOwnership: (externalExports = false) => createOwnershipAnalysis(linkedRoot, {
-			constructors, semantic, typeOf, expressionType, emissionType, nominalOf, threadCall,
+			constructors, semantic, typeOf, expressionType, emissionType, nominalOf, threadCall, ownsStageResult,
 			threadResolution, staticMemberFunction, resolveOverload,
 			returnedArguments: (target, args, context) => semantic.returnedArguments(target, args, node => expressionType(node, context)),
 		}, externalExports),
 		semantic, hasNumericArm, createEnvironment: createSpecializationEnvironment, typeOf,
-		functionResult, concreteType, expressionType, stageReturn, stageInputType, functionTypeOf, functionArgument, staticMemberFunction, resolveOverload, resolvePipeOverload, threadResolution, valueFallbackType,
+		functionResult, concreteType, expressionType, resolvedStage, stageReturn, stageInputType, functionTypeOf, functionArgument, staticMemberFunction, resolveOverload, resolvePipeOverload, threadResolution, valueFallbackType,
 		emissionType, threadCall, resolveThreadCall, prepareThread,
 		borrowOrigins: (node: Node, context: ExpressionContext) => semantic.borrowOrigins(node, call => threadResolution(call, context)?.target),
 		borrowLastUses: (statements: readonly Node[], context: ExpressionContext) => semantic.borrowLastUses(statements, call => threadResolution(call, context)?.target),
@@ -701,7 +717,7 @@ export function prepareCheckedProgram(
 				if (!retainedBinding(statement)) return;
 				const origins = hasHandle(types.get(statement.symbol)) ? [statement.symbol]
 					: semantic.borrowBindingOrigins(statement.symbol, call => preparation.threadResolution(call, context)?.target);
-				const end = origins.reduce((last, origin) => Math.max(last, uses.get(origin) ?? -1), index);
+				const end = origins.reduce((last, origin) => Math.max(last, uses.get(origin) ?? -1), uses.get(statement.symbol) ?? index);
 				const last = body[end];
 				if (!last) return;
 				const entries = (lastUses ??= new Map<Node, object[]>()).get(last);

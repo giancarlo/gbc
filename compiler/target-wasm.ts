@@ -21,6 +21,7 @@ import {
 	itemValue,
 	resolveArgNodes,
 	bindCallArguments,
+	movedPipeBuffer,
 	namedPipeFields,
 	pipeArgumentNodes,
 	pipeSlot,
@@ -1789,9 +1790,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_LOCAL_GET);
 			uleb128(eptr, fn.body);
 		};
+		loadEptr();
+		fn.body.push(OP_IF, 0x40);
 		emitCollectionElemFrees(loadEptr, mt.elem, fn);
 		loadEptr();
 		emitFixedCall(fn, freeBuilderIdx);
+		fn.body.push(OP_END);
 	}
 
 	function emitDataMemberFrees(
@@ -5875,7 +5879,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					? compileIdentCall(stage, args, fn)
 					: BaseTypes.Unknown;
 		const owned = fnSym && isUnionType(result) && calleeCannotRetain(fnSym);
-		return driveStages(stages.slice(1), result, fn, owned ? [] : undefined);
+		return driveCallResult(stages.slice(1), result, fn, fnSym, inferType(source, fn), owned ? [] : undefined);
 	}
 
 	function compilePipe(children: Node[], fn: FuncBuilder): Type {
@@ -5968,6 +5972,50 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return first.symbol;
 	}
 
+	function consumesWholeInput(stage: Node, type: Type, target: SymbolMap['function']) {
+		const params = target.parameters ?? [];
+		if (params.length > 1 && isInlineData(type)) return false;
+		const bound = bindCallArguments(params, [stage]);
+		return params[bound.arguments.indexOf(stage)]?.ownership === 'own';
+	}
+
+	function trackPipeSource(source: Node | undefined, stage: Node | undefined, type: Type, fn: FuncBuilder, ownedResult = false) {
+		if (!isHeapType(type)) return;
+		const target = preparation.resolvedStage(stage, type, expressionContext(fn));
+		if (ownedResult && target && stage && consumesWholeInput(stage, type, target)) return;
+		const consumed = ownedResult || (target && movedPipeBuffer(type, target) >= 0);
+		if (!consumed && (!source || !ownableExpr(source, fn))) return;
+		const sources = consumed && source ? preparation.semantic.pipeOwnerSources(source) : [];
+		const locals = registerPipeOwners(sources, fn);
+		if (sources.length && locals.length === sources.length) return;
+		const localIdx = allocLocal(fn, I32);
+		fn.body.push(OP_LOCAL_TEE);
+		uleb128(localIdx, fn.body);
+		if (!consumed) return localIdx;
+		for (const local of locals) {
+			emitLoadLocal(localIdx, fn);
+			emitLoadLocal(local, fn);
+			fn.body.push(OP_I32_EQ, OP_IF, 0x40);
+			emitConst(0, fn);
+			emitStoreLocal(localIdx, fn);
+			fn.body.push(OP_END);
+		}
+		(fn.owned ??= []).push({ sym: { kind: 'variable', name: '', flags: 0 }, localIdx, type, temp: true, conditionalMove: !!locals.length });
+	}
+
+	function registerPipeOwners(sources: Node[], fn: FuncBuilder) {
+		const locals: number[] = [];
+		for (const value of sources) {
+			if (value.kind !== 'ident') continue;
+			const localIdx = fn.paramMap.get(value.symbol);
+			if (localIdx === undefined) continue;
+			locals.push(localIdx);
+			if (!fn.owned?.some(o => o.sym === value.symbol))
+				(fn.owned ??= []).push({ sym: value.symbol, localIdx, type: inferType(value, fn) });
+		}
+		return locals;
+	}
+
 	function drivePipeValue(
 		source: Node,
 		stages: Node[],
@@ -6000,17 +6048,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				sourceType = inferred;
 		}
 		const passType = pipeInputType(sourceType, originalUnion);
-		// A fresh heap source fully consumed by the chain (scalar/void
-		// result — no stage forwarded the pointer) dies with the drive.
-		let srcTmp: number | undefined;
-		if (
-			isHeapType(passType) &&
-			ownableExpr(source, fn)
-		) {
-			srcTmp = allocLocal(fn, I32);
-			fn.body.push(OP_LOCAL_TEE);
-			uleb128(srcTmp, fn.body);
-		}
+		const srcTmp = trackPipeSource(source, stages[0], passType, fn);
 		const ownedUnion =
 			isUnionType(passType) &&
 			!(source.kind === 'ident' && fn.owned?.some(o => o.sym === source.symbol)) &&
@@ -6814,6 +6852,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			fn.body.push(OP_LOCAL_GET);
 			uleb128(dataLocal, fn.body);
 			emitFieldLoad(sft, sOff, fn);
+			if (detachStageBuffer(inputType, dataLocal, sOff, sft, pSym, fn))
+				(fn.owned ??= []).push({ sym: pSym, localIdx, type: sft, paramOwned: true });
 			fn.body.push(OP_LOCAL_SET);
 			uleb128(localIdx, fn.body);
 			fn.paramMap.set(pSym, localIdx);
@@ -6948,6 +6988,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		});
 	}
 
+	function detachStageBuffer(input: Type, ptr: number, offset: number, type: Type, param: GbcSymbol | undefined, fn: FuncBuilder) {
+		if (!isInlineData(input) || param?.ownership !== 'own' || type.kind !== 'type' || type.family !== 'buffer') return false;
+		emitLoadLocal(ptr, fn);
+		emitConst(0, fn);
+		emitFieldStore(type, offset, fn);
+		return true;
+	}
+
 	function spreadDataToStack(
 		inputType: Type,
 		paramSyms: GbcSymbol[],
@@ -6962,6 +7010,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			if (isVoidType(type)) return type;
 			emitFieldRead(ptr, type, offset, fn);
 			const param = paramSyms[i];
+			detachStageBuffer(inputType, ptr, offset, type, param, fn);
 			if (stage && param) projectStageArgument(stage, type, param.type, fn, param.ownership === 'own', drops);
 			return mode === 'call' ? coerceIntWidth(type, param?.type, fn) : type;
 		});
@@ -6981,6 +7030,14 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			return spreadDataToStack(inputType, params, fn, 'call', stage, drops);
 	}
 
+	function driveCallResult(rest: Node[], result: Type, fn: FuncBuilder, target: SymbolMap['function'] | undefined, input: Type, ownedUnion?: DispatchAliases): Type {
+		if (rest.length) {
+			const owned = target?.returnOwnership === 'own' && movedPipeBuffer(input, target) >= 0;
+			trackPipeSource(undefined, rest[0], result, fn, owned);
+		}
+		return driveStages(rest, result, fn, ownedUnion);
+	}
+
 	function driveDirectCallStage(
 		stage: NodeMap['ident'],
 		builderIdx: number,
@@ -6994,7 +7051,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		prepareStageArguments(stage, fnSym?.parameters ?? [], inputType, fn, scalarOrVoidReturn(retType) ? drops : undefined);
 		emitFixedCall(fn, builderIdx);
 		for (const drop of drops) drop();
-		return driveStages(rest, retType, fn);
+		return driveCallResult(rest, retType, fn, fnSym, inputType);
 	}
 
 	function driveSequenceTemplate(
@@ -7094,12 +7151,16 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const names = keys && namedPipeFields(keys, params);
 		const missing = names ? params.filter(p => !p.name || !names.includes(p.name)) : params.slice(count);
 		if (!missing.every(p => p.definition?.kind === 'parameter' && p.definition.value)) return;
-		const fields = data && names ? Object.values(data.members) : params;
+		const fields = data && names
+			? Object.entries(data.members).map(([key, field]) => params.find(p => p.name === key) ?? field)
+			: params;
 		return withStageArguments(stage, fields, inputType, fn, args => {
 			const call: NodeMap['call'] = { ...stage, kind: 'call', children: [stage, args] };
-			return hasNonScalarEmission(target)
-				? consumingExpression(fn, () => compilePipeSource([call, ...rest], fn))
-				: drivePipeValue(call, rest, callReturnUnion(call, fn), call, fn);
+			if (hasNonScalarEmission(target))
+				return consumingExpression(fn, () => compilePipeSource([call, ...rest], fn));
+			if (target.returnOwnership === 'own' && movedPipeBuffer(inputType, target) >= 0)
+				return driveCallResult(rest, compileExpr(call, fn), fn, target, inputType);
+			return drivePipeValue(call, rest, callReturnUnion(call, fn), call, fn);
 		}, names);
 	}
 
@@ -7130,6 +7191,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 	}
 
+	function driveSpecializedStage(stage: Node, template: NodeMap['fn'], target: SymbolMap['function'], inputType: Type, rest: Node[], fn: FuncBuilder) {
+		const argTypes = prepareStageArguments(inferredTemplates.has(template) ? stage : undefined, target.parameters ?? [], inputType, fn);
+		const idx = getOrCreateSpec(template, argTypes ?? inferStageArgumentTypes(inputType, target));
+		emitFixedCall(fn, idx);
+		return driveCallResult(rest, specReturn.get(idx) ?? armReturnOrVoid(abiReturnType(target)), fn, target, inputType);
+	}
+
 	function driveIdentStage(
 		stage: NodeMap['ident'],
 		inputType: Type,
@@ -7144,6 +7212,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		const template = fnTemplates.get(sym);
 		if (template && templateHasNonScalarEmission(template))
 			return driveSequenceTemplate(template, sym, inputType, rest, fn);
+		if (template && movedPipeBuffer(inputType, template.symbol) >= 0)
+			return driveSpecializedStage(stage, template, template.symbol, inputType, rest, fn);
 		const def = sym.definition;
 		const fnValue =
 			def?.kind === 'def' && def.value.kind === 'fn'
@@ -7210,17 +7280,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (defaulted) return defaulted;
 		if (arm.flags & Flags.Intrinsic)
 			return driveIntrinsicStage(stage, arm, inputType, rest, fn);
-		const tmpl = fnTemplates.get(arm);
-		const fixedLayout = !tmpl || inferredTemplates.has(tmpl);
-		const argTypes = prepareStageArguments(fixedLayout ? stage : undefined, arm.parameters ?? [], inputType, fn);
-		if (tmpl) {
-			const idx = getOrCreateSpec(tmpl, argTypes ?? inferStageArgumentTypes(inputType, arm));
-			emitFixedCall(fn, idx);
-			const r = specReturn.get(idx) ?? armReturnOrVoid(abiReturnType(arm));
-			return driveStages(rest, r, fn);
-		}
+		const template = fnTemplates.get(arm);
+		if (template) return driveSpecializedStage(stage, template, arm, inputType, rest, fn);
+		prepareStageArguments(stage, arm.parameters ?? [], inputType, fn);
 		emitArmCall(arm, sym.name, fn);
-		return driveStages(rest, armReturnOrVoid(abiReturnType(arm)), fn);
+		return driveCallResult(rest, armReturnOrVoid(abiReturnType(arm)), fn, arm, inputType);
 	}
 
 	function implicitDispatchType(stage: Node): ResolvedType | undefined {

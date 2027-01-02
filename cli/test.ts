@@ -2,6 +2,7 @@ import { binaryBenchmark, binaryCases, binaryIterations, binaryLabels } from '..
 import { integerBenchmark, integerCases, iterations, literals } from '../compiler/test-integer.js';
 import { throws } from 'node:assert/strict';
 import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from '../compiler/test-utf8.js';
+import { recordPipeCases } from '../compiler/test-record-pipe.js';
 import { conversionCases } from '../compiler/test-conversions.js';
 import { spec, type TestApi } from '@cxl/spec';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -32,13 +33,17 @@ function compileObject(input: string, triple: string, object: string, wasm = fal
 }
 
 function conversionTest(a: TestApi, wasm: boolean) {
-	const directory = mkdtempSync(join(process.cwd(), '.gbc-conversion-test-'));
+	allocationTest(a, wasm, [false, true].flatMap(debug =>
+		[false, true].map(imported => ({ debug, ...conversionCases(debug, imported) }))));
+}
+
+function allocationTest(a: TestApi, wasm: boolean, cases: (ReturnType<typeof conversionCases> & { debug: boolean })[]) {
+	const directory = mkdtempSync(join(process.cwd(), '.gbc-allocation-test-'));
 	const object = join(directory, 'case.o'), artifact = join(directory, 'case');
 	try {
 		const native = nativeToolchain(process.platform, process.arch);
 		const triple = `-mtriple=${wasm ? 'wasm32-unknown-unknown' : native.target}`;
-		for (const debug of [false, true]) for (const imported of [true, false]) {
-			const { expected, sys } = conversionCases(debug, imported);
+		for (const { debug, expected, sys } of cases) {
 			const { errors, ir } = Program({ debug, sys }).compileFile('/main.gb', { target: wasm ? 'llvm-wasm' : 'llvm' });
 			a.equal(errors.length, 0, errors[0]?.message);
 			a.assert(ir);
@@ -49,18 +54,23 @@ function conversionTest(a: TestApi, wasm: boolean) {
 				writeFileSync(wrapper, `#include <stdio.h>
 #include <stdlib.h>
 static int fault, attempts, live;
-static void *held;
+static void *held, *pointers[1024];
+__attribute__((destructor)) static void check(void) { if (live) abort(); }
 void *testcalloc(size_t count, size_t size) {
 	if (++attempts == fault) return NULL;
 	void *p = calloc(count, size);
+	if (!p || live == 1024) abort();
 	if (!held) held = p;
-	live++;
+	pointers[live++] = p;
 	return p;
 }
 void testfree(void *p) {
 	if (p == held) held = NULL;
+	int i = 0;
+	while (i < live && pointers[i] != p) i++;
+	if (i == live) abort();
+	pointers[i] = pointers[--live];
 	free(p);
-	live--;
 }
 int testisatty(int fd) { return 1; }
 long testwrite(int fd, const char *bytes, size_t size) {
@@ -920,6 +930,15 @@ long testwrite(int fd, const char *bytes, size_t size) {
 		const { sys, expected } = integerCases();
 		checkTargets(a, sys.readFile('main.gb'), expected, cwd =>
 			writeFileSync(join(cwd, 'cases.gb'), sys.readFile('cases.gb')));
+	});
+
+	s.test('record pipe array owners survive allocator reuse across targets', a => {
+		const cases = recordPipeCases().map(({ source, expected }) => {
+			checkTargets(a, source, expected);
+			return { expected, debug: false, sys: { readFile: () => source, readBytes: () => new Uint8Array() } };
+		});
+		allocationTest(a, false, cases);
+		if (hasLinker) allocationTest(a, true, cases);
 	});
 
 	s.test('mutable buffer calls from source and standalone bundles across targets', a => {

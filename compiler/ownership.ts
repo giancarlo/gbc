@@ -14,6 +14,7 @@ type ConstructorResolution = Pick<ReturnType<typeof createSemanticContext>, 'sel
 interface OwnershipResolution {
 	constructors: ReturnType<typeof createCtorLookup>;
 	semantic: ConstructorResolution;
+	ownsStageResult(node: NodeMap['>>'], context: ExpressionContext): boolean;
 	returnedArguments(target: SymbolMap['function'], args: Node | undefined, context: ExpressionContext): readonly Node[] | undefined;
 	typeOf(symbol: Symbol, environment: SpecializationEnvironment): Type;
 	expressionType(node: Node, context: ExpressionContext): Type;
@@ -460,7 +461,7 @@ export function createOwnershipAnalysis(root: Node, resolution: OwnershipResolut
 			}
 			return ownableExpr(carrier, context);
 		}
-		if (node.kind === '>>') return conversionOrigin(node, undefined, context);
+		if (node.kind === '>>') return resolution.ownsStageResult(node, context) || conversionOrigin(node, undefined, context);
 		if (node.kind === 'call') return ownableCall(node, context);
 		return false;
 	}
