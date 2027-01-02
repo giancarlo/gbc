@@ -25,7 +25,7 @@ drive = (stage: var Buffer<Int32>, w: var @websocket.Sessions, q: var @event.Loo
 			set(greeting,0,Uint8(255));
 			@websocket.send(w,q,false,greeting) >> InvalidRange { '' >> out } | Int32 { fail() } | Closed { fail() } | Busy { fail() };
 			set(greeting,0,Uint8(65));
-			get(stage,0) == 0 ? (@event.slot(q) != 1 ? fail(), set(stage,0,1), @event.release(q), 'drop:done:' >> out)
+			get(stage,0) == 0 ? (@event.slot(q) != get(stage,1) ? fail(), set(stage,0,1), @event.release(q), 'drop:done:' >> out)
 				: send(w,q,false,greeting)
 		} | (m: @websocket.Message) {
 			!m.binary && length(m.data) == 1 && get(m.data,0) == Uint8(33) ?
@@ -54,7 +54,7 @@ reuse = (w: var @websocket.Sessions, q: var @event.Loop, stage: var Buffer<Int32
 };
 dispatch = (stage: var Buffer<Int32>, w: var @websocket.Sessions, tiny: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop): Void {
 	get(stage,0) >> Int32 {
-		$ == 1 ? (@event.slot(q) != 1 || @websocket.active(w,q) ? fail() : reuse(w,q,stage))
+		$ == 1 ? (@event.slot(q) != get(stage,1) || @websocket.active(w,q) ? fail() : reuse(w,q,stage))
 	};
 	@websocket.active(w,q) ? drive(stage,w,q) : @websocket.active(tiny,q) ? drive(stage,tiny,q) :
 	(@http.step(s,q) >> (r: @http.Request) {
@@ -68,12 +68,57 @@ report = (q: @event.Loop) {
 	set(line,0,Uint8(10));
 	stdout(line) >> Int32 { $ != 1 ? fail() } | Error { fail() }
 };
+replacementHttp = (s: var @http.Server, q: var @event.Loop, k: Int32) {
+	probe = Buffer<Uint8>(1);
+	set(probe,0,Uint8(65));
+	@http.respond(s,q,200,probe,probe) >> InvalidRange { '' >> out } | (p: @http.InProgress) { p.id >> out; fail() }
+		| Busy { fail() } | Closed { fail() } | Unsupported { fail() } | IoError { fail() };
+	@http.upgrade(s,q) >> InvalidRange { '' >> out } | Buffer<Uint8> { fail() };
+	@http.step(s,q) >> (r: @http.Request) {
+		k == 1 && r.target == '/abandon' ? @event.release(q) :
+			(k == 2 && r.target == '/reply') || (k == 3 && r.target == '/queued') ?
+				(@http.respond(s,q,200,probe,probe) >> (p: @http.InProgress) {
+					p.id <= Int64(1) ? fail();
+					k == 3 ? (!@event.cancel(q,p.id) ? fail())
+				} | Error { fail() }) : fail()
+	} | (p: @http.InProgress) { p.id <= Int64(1) ? fail() }
+		| (c: @http.Complete) { k != 2 || c.written < 1 ? fail() } | Error { fail() }
+};
+replacement = (stage: var Buffer<Int32>, w: var @websocket.Sessions, tiny: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop, peer: own NativeHandle, k: Int32) {
+	@http.admit(s,q,peer) >> Int64 { $ != Int64(1) ? fail() } | Error { fail() };
+	loop >> {
+		@event.count(q) == 0 ? break;
+		@event.step(q,5000) >> Int64 {
+			$ == Int64(0) || @event.slot(q) != 0 ? fail()
+		} | Error { fail() };
+		@event.flags(q) == @event.cancelled ? @event.release(q) :
+			k < 4 ? replacementHttp(s,q,k) : dispatch(stage,w,tiny,s,q);
+		k == 0 ? break;
+		done
+	}
+};
+replacements = (w: var @websocket.Sessions, tiny: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop) {
+	stage = Buffer<Int32>(2);
+	loop >> (k: Int32) {
+		k == 6 ? break;
+		@event.step(q,5000) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
+		@event.create(1,size) >> (p: own @event.Loop) {
+			accept(get(q.entries,0).handle) >> (peer: own NativeHandle) {
+				replacement(stage,w,tiny,s,p,peer,k); done
+			} | Error { fail() }; done
+		} | Error { fail() };
+		@event.rearm(q,pollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
+		report(q)
+	}
+};
 serve = (w: var @websocket.Sessions, tiny: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop, listener: own Listener, port: Int32) {
 	@event.submit(q,listener,pollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
-	stage = Buffer<Int32>(1);
+	stage = Buffer<Int32>(2);
+	set(stage,1,1);
 	port >> out;
 	':' >> out;
 	report(q);
+	replacements(w,tiny,s,q);
 	loop >> {
 		@event.step(q,60000) >> Int64 {
 			$ == Int64(0) ? done;

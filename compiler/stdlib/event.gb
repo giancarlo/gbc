@@ -11,6 +11,8 @@ export type Loop = [
 	reservations: Buffer<Int32>, ready: Buffer<Int32>, state: Buffer<Int32>, limit: Int32
 ];
 
+lastAdmission = Buffer<Int64>(1);
+
 countIndex = 0;
 bytesIndex = 1;
 stoppedIndex = 2;
@@ -72,13 +74,20 @@ assign = (q: var Loop, i: Int32, deadline: Float64): Int64 {
 	}
 };
 
-insert = (q: var Loop, h: own PollHandle, mask: Int32, deadline: Float64, size: Int32): Int64 {
+nextAdmission = (counter: var Buffer<Int64>): Int64 {
+	current = get(counter,0);
+	next current == 9223372036854775807 ? Int64(0) :
+		(current + Int64(1) >> Int64 { set(counter,0,$); next $ })
+};
+
+insert = (q: var Loop, h: own PollHandle, mask: Int32, deadline: Float64, size: Int32, admission: Int64): Int64 {
 	i = find(q,Int64(0));
 	set(q.entries,i,[handle=h,events=mask,ready=0]);
 	set(q.reservations,i,size);
 	set(q.state,countIndex,count(q) + 1);
 	set(q.state,bytesIndex,bytes(q) + size);
-	next assign(q,i,deadline) >> Int64 { set(q.admissions,i,$); next $ }
+	set(q.admissions,i,admission);
+	next assign(q,i,deadline)
 };
 
 valid = (mask: Int32, d: Float64): Bool {
@@ -91,7 +100,9 @@ export submit = (q: var Loop, h: own PollHandle, mask: Int32, deadline: Float64,
 		: size < 0 || !valid(mask,deadline) ? InvalidRange()
 		: size > 2147483647 - bytes(q) ? InvalidRange()
 		: size > q.limit - bytes(q) || count(q) == capacity(q.entries) || full(q) ? Busy()
-		: insert(q,h,mask,deadline,size)
+		: (nextAdmission(lastAdmission) >> Int64: own Int64 | Busy {
+			$ == Int64(0) ? Busy() : insert(q,h,mask,deadline,size,$)
+		})
 };
 
 mark = (q: var Loop, id: Int64, i: Int32): Bool {

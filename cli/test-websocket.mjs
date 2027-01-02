@@ -77,13 +77,29 @@ try {
 		await peer.expect(join(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`, path === '/drop' ? [] : frame(1, 'A', false)));
 		return peer;
 	};
-	const close = async (peer, remaining = 0) => {
+	const close = async (peer, remaining = 0, tag = '1000done') => {
 		const reason = [3, 232, 65];
 		peer.write(frame(8, reason));
 		await peer.expect(frame(8, reason, false));
 		await peer.eof();
-		await terminal('1000done', remaining);
+		await terminal(tag, remaining);
 	};
+	for (const path of ['', '/abandon', '/reply', '/queued']) {
+		const peer = await connectPeer();
+		peer.write(path ? request().replace('GET /', 'GET ' + path) : 'G');
+		if (path === '/reply')
+			await peer.expect(join('HTTP/1.1 200 \r\nContent-Type: A\r\nContent-Length: 1\r\nConnection: close\r\n\r\nA'));
+		await peer.eof();
+		equal(await line(), '10');
+	}
+	const abandoned = await open([], sample, '/drop');
+	await abandoned.eof();
+	await terminal('opening:drop:done');
+	const replacement = await open();
+	replacement.write(frame(1, 'fresh'));
+	await replacement.expect(frame(1, 'fresh', false));
+	await close(replacement, 0, 'opening:1000done');
+
 	const dropped = await open([], sample, '/drop');
 	await dropped.eof();
 	await terminal('drop:done');

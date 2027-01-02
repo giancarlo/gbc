@@ -168,7 +168,23 @@ run = (q: var @event.Loop) {
 	empty(q);
 	'ok' >> out
 };
+independent = (a: var @event.Loop, b: var @event.Loop) {
+	expect(add(a,'ready',0,0.0,pollRead) == Int64(1));
+	expect(add(b,'ready',0,0.0,pollRead) == Int64(1));
+	expect(@event.cancel(a,Int64(1)));
+	expect(step(a,0) == Int64(1) && @event.flags(a) == @event.cancelled);
+	expect(step(b,0) == Int64(1) && @event.flags(b) > 0);
+	admission = get(b.admissions,0);
+	expect(admission != get(a.admissions,0));
+	expect(again(b) == Int64(2));
+	expect(step(b,0) == Int64(2) && get(b.admissions,0) == admission);
+	@event.release(a);
+	@event.release(b)
+};
 main {
+	@event.create(1,0) >> (a: own @event.Loop) {
+		@event.create(1,0) >> (b: own @event.Loop) { independent(a,b); done } | Error { expect(false) }; done
+	} | Error { expect(false) };
 	@event.create(0,10) >> (q: own @event.Loop) { @event.count(q) >> out } | InvalidRange { expect(true) };
 	@event.create(1,-1) >> (q: own @event.Loop) { @event.count(q) >> out } | InvalidRange { expect(true) };
 	@event.create(2,0) >> (q: own @event.Loop) { closed(q,true); done } | Error { 'create' >> out };

@@ -333,7 +333,7 @@ export function buildStdlibBundle(
 		const entry = loadLibraryEntry(entryPath);
 		Object.assign(baseTypes, collectTypes(entry.module));
 		for (const path of modulePaths) loadLibraryEntry(path);
-		const { symbols, state } = collectStdlibEntry(entry.module, true);
+		const { symbols, state } = collectStdlibEntry(entry.module, loadedModules, true);
 		Object.assign(baseSymbols, symbols);
 		loadLibraryEntry(testPath);
 		setTraceTypes(BaseTypes.Trace, baseTypes['Frame']?.type);
@@ -860,13 +860,21 @@ const privateStdlibNames = new Set([
 	'transferStatus',
 ]);
 
-function collectStdlibEntry(module: Module, includePrivate = false) {
+function collectStdlibEntry(module: Module, modules: Iterable<Pick<Module, 'root'>>, includePrivate = false) {
 	const { symbols, defs } = collectDefs(module);
 	const state = new Map<Symbol, Node>();
 	for (const node of defs) {
 		if (node.kind !== 'def' || !privateStdlibNames.has(node.symbol.name)) continue;
 		if (!includePrivate) delete symbols[node.symbol.name];
 		if (isHeapType(node.symbol.type)) state.set(node.symbol, node.value);
+	}
+	for (const dependency of modules) {
+		if (dependency.root === module.root) continue;
+		for (const node of dependency.root.children) {
+			if (node.kind !== 'def') continue;
+			const type = node.symbol.type;
+			if (type?.kind === 'type' && type.family === 'buffer') state.set(node.symbol, node.value);
+		}
 	}
 	return { symbols, state };
 }
@@ -949,7 +957,7 @@ function initializeStdlib(bytes: Uint8Array): void {
 	const test = testEntry ? modules.get(testEntry) : undefined;
 	if (!test) throw new Error('stdlib bundle has no test entry');
 	const indexExports = collectExports(index);
-	const { symbols, state } = collectStdlibEntry(index);
+	const { symbols, state } = collectStdlibEntry(index, modules.values());
 	const namespaces = collectModuleNamespaces(
 		modules,
 		new Set([entry, testEntry]),
