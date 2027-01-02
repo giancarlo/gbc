@@ -1771,6 +1771,76 @@ main {
 		}
 	});
 
+	s.test('calls and pipes project wider nested arguments before reading later fields', (a: TestApi) => {
+		for (const debug of [false, true]) for (const own of ['', 'own ']) for (const call of ['show(r)', 'r >> show', 'r >> { $ } >> show']) {
+			const types = 'type Inner=[x:Int32,y:Int32]; type Outer=[i:Inner,z:Int32];';
+			const show = `show=(p:${own}Outer){ p.i.x >> out; p.i.y >> out; p.z >> out };`;
+			const run = (extra: string, after = '') => runBorrowedCall(a,
+				`${types} ${show} main { r=[i=[x=42,y=7${extra}],z=3]; ${call}${after} }`, { debug });
+			a.equalValues(run(''), ['42', '7', '3']);
+			a.equalValues(run(',w=4'), ['42', '7', '3']);
+			if (!own)
+				a.equalValues(run(',w=4', '; r.i.w >> out; r.z >> out'), ['42', '7', '3', '4', '3']);
+		}
+	});
+
+	s.test('inline pipe parameters project wider nested arguments', (a: TestApi) => {
+		for (const debug of [false, true]) for (const own of ['', 'own ']) {
+			const src = `type Inner=[x:Int32,y:Int32]; type Outer=[i:Inner,z:Int32];
+				main { r=[i=[x=42,y=7,w=4],z=3]; r >> (p:${own}Outer){p.z >> out} }`;
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['3']);
+		}
+	});
+
+	s.test('multi-parameter pipes project nested record slots', (a: TestApi) => {
+		const types = 'type Inner=[x:Int32,y:Int32]; type Outer=[i:Inner,z:Int32];';
+		for (const debug of [false, true]) for (const own of ['', 'own ']) {
+			const stage = `(p:${own}Outer,n:Int32){ p.z >> out; n >> out }`;
+			const source = 'r=[p=[i=[x=42,y=7,w=4],z=3],n=5]';
+			for (const [def, call] of [[`show=${stage};`, 'show'], ['', stage]]) {
+				const src = `${types} ${def} main { ${source}; r >> ${call} }`;
+				a.equalValues(runBorrowedCall(a, src, { debug }), ['3', '5']);
+			}
+		}
+	});
+
+	s.test('generic calls use the specialized record layout', (a: TestApi) => {
+		for (const debug of [false, true]) for (const own of ['', 'own ']) {
+			const src = `type Inner=[x:Int32,y:Int32]; type Outer=[i:Inner,z:Int32];
+				show=<T>(p:${own}Outer,n:T):Int32 { p.z };
+				main { r=[i=[x=42,y=7,w=4],z=3]; show(r,0) >> out }`;
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['3']);
+		}
+	});
+
+	s.test('structural parameters retain named specialized layouts', (a: TestApi) => {
+		for (const debug of [false, true]) for (const own of ['', 'own ']) {
+			const src = `type Inner=[x:Int32,y:Int32]; type Wide<T> = [i:T,z:Int32];
+				make=<U>(i:U):own Wide<U> { [i=i,z=3] };
+				show=<T>(p:${own}[i:Inner,z:Int32],n:T):Int32 { p.z };
+				main { v=[x=42,y=7,w=4]; r=make(v); show(r,0) >> out }`;
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['3']);
+		}
+	});
+
+	s.test('returned functions use the specialized record layout', (a: TestApi) => {
+		const src = `type Inner=[x:Int32,y:Int32]; type Outer=[i:Inner,z:Int32];
+			show=():((Outer):Int32) { (p:Outer):Int32 { p.z } };
+			main { r=[i=[x=42,y=7,w=4],z=3]; show()(r) >> out }`;
+		for (const debug of [false, true])
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['3']);
+	});
+
+	s.test('owned self-tail arguments project wider nested fields on every iteration', (a: TestApi) => {
+		const value = '[i=[x=42,y=7,w=4],z=p.z+1]';
+		for (const debug of [false, true]) for (const call of [`step(${value})`, `${value} >> step`]) {
+			const src = `type Inner=[x:Int32,y:Int32]; type Outer=[i:Inner,z:Int32];
+				step=(p:own Outer):Int32 { p.z < 2 ? (${call}) : p.z };
+				main { step([i=[x=1,y=2],z=0]) >> out }`;
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['2']);
+		}
+	});
+
 	s.test('module records project wider nested fields before reading later fields', (a: TestApi) => {
 		for (const debug of [false, true]) for (const binding of ['p:Outer=[i=[x=1,z=2],y=42]', 'r=[i=[x=1,z=2],y=42]; p:Outer=r']) {
 			const src = `type Inner=[x:Int32]; type Outer=[i:Inner,y:Int32]; ${binding}; main { p.i.x >> out; p.y >> out }`;

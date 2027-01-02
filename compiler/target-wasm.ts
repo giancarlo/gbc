@@ -4732,7 +4732,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const declared = param?.type;
 			if (declared && isUnionType(actual) && isUnionType(declared) && hasHandle(declared))
 				argTypes[i] = declared;
-			const member = recordMember(declared, actual);
+			const specialized = !inferredTemplates.has(templateNode) && actual.kind === 'type' && actual.family === 'data' &&
+				!hasHandle(actual) && !hasHandle(declared) && reorderedArgument(actual, declared);
+			const member = specialized ? actual : recordMember(declared, actual);
 			if (!member) return;
 			(projections ??= new Map()).set(i, member);
 			argTypes[i] = member;
@@ -4866,10 +4868,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (callee.kind === 'call') {
 			const innerFn = returnedFnLiteral(callee);
 			if (!innerFn) throw new Error('Indirect call not yet supported');
-			const argTypes = collectArgTypes(args, fn, innerFn.symbol);
-			const idx = getOrCreateSpec(innerFn, argTypes);
-			compileCallArgs(args, innerFn.symbol, fn, () => emitFixedCall(fn, idx));
-			return specReturn.get(idx) ?? abiReturnType(innerFn.symbol) ?? BaseTypes.Void;
+			return compileTemplateCall(innerFn, args, fn);
 		}
 		if (callee.kind === '.') return compileMemberCall(callee, args, fn);
 		if (callee.kind !== 'ident')
@@ -5642,17 +5641,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Fn;
 	}
 
-	function reorderedArgument(actual: Type, target: Type | undefined, layout?: 'local' | 'inline'): boolean {
+	function reorderedArgument(actual: Type, target: Type | undefined, layout: 'root' | 'inline' | 'labels' = 'root'): boolean {
 		if (actual === target || target?.kind !== 'type' || target.family !== 'data' ||
 			actual.kind !== 'type' || actual.family !== 'data' || (namedData(actual) && namedData(target))) return false;
 		const keys = dataMemberKeys(actual.members);
 		const expected = dataMemberKeys(target.members);
-		if (layout === 'local' && hasHandle(actual)) layout = undefined;
+		if (layout === 'root' && hasHandle(actual)) layout = 'labels';
 		if (layout === 'inline' && keys.length > expected.length) return true;
 		return expected.some((key, i) => {
 			if (keys[i] !== key) return true;
 			const field = actual.members[key]?.type;
-			return !!field && reorderedArgument(field, target.members[key]?.type, layout && 'inline');
+			return !!field && reorderedArgument(field, target.members[key]?.type, layout === 'labels' ? 'labels' : 'inline');
 		});
 	}
 
@@ -5695,7 +5694,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	function compileRecordInitializer(node: Node, record: RecordType, fn: FuncBuilder, conditionalArm = false): Type {
 		const conditional = compileConditionalRecord(node, record, fn);
 		if (conditional) return conditional;
-		const layout = conditionalArm ? undefined : 'local';
+		const layout = conditionalArm ? 'labels' : 'root';
 		const actual = node.kind === 'data' && reorderedArgument(inferType(node, fn), record, layout)
 			? compileData(node, fn, undefined, record, true)
 			: compileExpr(node, fn);
@@ -5945,7 +5944,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (first?.kind !== 'ident') return;
 		const target = directFnTarget(first.symbol)?.fnSym;
 		if (!target || target.parameters?.length !== 1) return;
-		if (hasHandle(inferType(source, fn)) || needsRecordProjection(target, [source], fn))
+		const param = target.parameters[0]?.type;
+		if (hasHandle(inferType(source, fn)) ||
+			argumentNeedsProjection(source, param, fn))
 			return first.symbol;
 	}
 
@@ -6391,7 +6392,8 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return BaseTypes.Unknown;
 	}
 
-	function argumentNeedsProjection(arg: Node, target: RecordType, fn: FuncBuilder): boolean {
+	function argumentNeedsProjection(arg: Node, target: Type | undefined, fn: FuncBuilder): boolean {
+		if (target?.kind !== 'type' || target.family !== 'data') return false;
 		if (arg.kind === '?' && arg.children[2] && !hasHandle(target))
 			return argumentNeedsProjection(arg.children[1], target, fn) ||
 				argumentNeedsProjection(arg.children[2], target, fn);
@@ -6624,6 +6626,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		}
 		const pType = p ? typeOf(p.symbol) : inputType;
 		if (isUnionType(pType)) coerceFallbackValue(inputType, pType, fn);
+		else if (p) projectStageArgument(p, inputType, pType, fn);
 		const { localIdx, tagIdx } = bindStageLocal(p, pType, fn);
 		if (!p?.label) {
 			fn.dollarLocal = localIdx;
@@ -6932,33 +6935,47 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		paramSyms: GbcSymbol[],
 		fn: FuncBuilder,
 		mode: 'call' | 'locals',
+		stage?: Node,
+		drops?: ComparisonDrops,
 	): Type[] {
 		const ptr = allocLocal(fn, I32);
 		emitStoreLocal(ptr, fn);
 		return pipeArgFields(inputType, paramSyms).map(({ type, offset }, i) => {
 			if (isVoidType(type)) return type;
 			emitFieldRead(ptr, type, offset, fn);
-			return mode === 'call' ? coerceIntWidth(type, paramSyms[i]?.type, fn) : type;
+			const param = paramSyms[i];
+			if (stage && param) projectStageArgument(stage, type, param.type, fn, param.ownership === 'own', drops);
+			return mode === 'call' ? coerceIntWidth(type, param?.type, fn) : type;
 		});
 	}
 
-	function prepareStageArguments(params: GbcSymbol[], inputType: Type, fn: FuncBuilder) {
-		if (params.length === 1 && params[0]?.ownership === 'own') releaseLoopBuffer(fn, inputType);
+	function projectStageArgument(stage: Node, inputType: Type, target: Type | undefined, fn: FuncBuilder, own = false, drops?: ComparisonDrops) {
+		if (target?.kind === 'type' && target.family === 'data' && inputType.kind === 'type' && inputType.family === 'data' &&
+			!hasHandle(inputType) && !hasHandle(target) && reorderedArgument(inputType, target))
+			projectRecordArgument(stage, inputType, target, fn, own ? 'copy' : false, drops);
+	}
+
+	function prepareStageArguments(stage: Node | undefined, params: GbcSymbol[], inputType: Type, fn: FuncBuilder, drops?: ComparisonDrops) {
+		const param = params.length === 1 ? params[0] : undefined;
+		if (stage && param) projectStageArgument(stage, inputType, param.type, fn, param.ownership === 'own', drops);
+		if (param?.ownership === 'own') releaseLoopBuffer(fn, inputType);
 		if (params.length > 1 && inputType.kind === 'type' && inputType.family === 'data')
-			return spreadDataToStack(inputType, params, fn, 'call');
+			return spreadDataToStack(inputType, params, fn, 'call', stage, drops);
 	}
 
 	function driveDirectCallStage(
-		sym: GbcSymbol,
+		stage: NodeMap['ident'],
 		builderIdx: number,
 		inputType: Type,
 		rest: Node[],
 		fn: FuncBuilder,
 	): Type {
-		const fnSym = functionTypeOf(sym);
-		prepareStageArguments(fnSym?.parameters ?? [], inputType, fn);
-		emitFixedCall(fn, builderIdx);
+		const fnSym = functionTypeOf(stage.symbol);
 		const retType = (fnSym ? abiReturnType(fnSym) : undefined) ?? BaseTypes.Unknown;
+		const drops: ComparisonDrops = [];
+		prepareStageArguments(stage, fnSym?.parameters ?? [], inputType, fn, scalarOrVoidReturn(retType) ? drops : undefined);
+		emitFixedCall(fn, builderIdx);
+		for (const drop of drops) drop();
 		return driveStages(rest, retType, fn);
 	}
 
@@ -7118,7 +7135,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (inlined) return inlined;
 		const builderIdx = fnDefBuilderIdx.get(sym);
 		if (builderIdx !== undefined)
-			return driveDirectCallStage(sym, builderIdx, inputType, rest, fn);
+			return driveDirectCallStage(stage, builderIdx, inputType, rest, fn);
 		if (fnValue) return driveFnStage(fnValue, inputType, rest, fn);
 		const dispatched = driveOverloadDispatch(stage, inputType, rest, fn);
 		if (dispatched) return dispatched;
@@ -7175,8 +7192,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		if (defaulted) return defaulted;
 		if (arm.flags & Flags.Intrinsic)
 			return driveIntrinsicStage(stage, arm, inputType, rest, fn);
-		const argTypes = prepareStageArguments(arm.parameters ?? [], inputType, fn);
 		const tmpl = fnTemplates.get(arm);
+		const fixedLayout = !tmpl || inferredTemplates.has(tmpl);
+		const argTypes = prepareStageArguments(fixedLayout ? stage : undefined, arm.parameters ?? [], inputType, fn);
 		if (tmpl) {
 			const idx = getOrCreateSpec(tmpl, argTypes ?? inferStageArgumentTypes(inputType, arm));
 			emitFixedCall(fn, idx);
@@ -7703,7 +7721,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		actual: RecordType,
 		member: RecordType,
 		fn: FuncBuilder,
-		move: boolean,
+		move: boolean | 'copy',
 		drops: ComparisonDrops | undefined,
 		embedded?: { from: number; omitted: OmittedField[] },
 		viewOwner?: GbcSymbol,
@@ -7816,10 +7834,13 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			}
 		}
 		for (const { from, to, have, want } of fields) emitField(from, to, have, want);
-		if (move) {
-			if (!embedded) releaseRecordWrapper(node, actual, input, fn, omitted);
-			else for (const field of omitted) embedded.omitted.push({ ...field, from: embedded.from + field.from });
-		} else if (drops) {
+		function releaseInput() {
+			if (embedded) {
+				for (const field of omitted) embedded.omitted.push({ ...field, from: embedded.from + field.from });
+			} else if (move === true) releaseRecordWrapper(node, actual, input, fn, omitted);
+		}
+		if (move) releaseInput();
+		else if (drops) {
 			drops.push(() => {
 				for (const { type, to } of traces)
 					freeMemberAt(() => emitLoadLocal(view, fn), '__trace', type, to, fn);
@@ -7885,9 +7906,9 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				const at = compileArgument(a, fn, cleanup, p, record);
 				if (!cleanup)
 					trackCallArgOwned(a, at, takesOwnership(i), ownArgs, noArgFrees, fn);
-				if (record && at.kind === 'type' && at.family === 'data' && at.name === '__data')
-					projectRecordArgument(a, at, record, fn, !!takesOwnership(i), ownArgs ? drops : undefined);
-				else if (!takesOwnership(i)) projectBorrowedValue(a, at, p.type, fn, cleanup, 'argument');
+				if (record && at.kind === 'type' && at.family === 'data') {
+					if (at !== record) projectRecordArgument(a, at, record, fn, !!takesOwnership(i), ownArgs ? drops : undefined);
+				} else if (!takesOwnership(i)) projectBorrowedValue(a, at, p.type, fn, cleanup, 'argument');
 				else if (p.type && reorderedArgument(at, p.type) && !hasHandle(at) && !hasHandle(p.type))
 					projectOwnedValue(a, at, p.type, fn, true);
 				if (calleeSym.flags & Flags.External && p.type && isUnionType(p.type) && isNativeHandle(at))
@@ -8299,6 +8320,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const arg = facts.arguments[i];
 			if (!target || isUnknownType(target) || param === undefined || !arg) return false;
 			const owned = p.ownership === 'own' || !!ownedIn?.[i];
+			if (owned && !hasHandle(target) && argumentNeedsProjection(arg, target, fn)) return false;
 			const union = isUnionType(target);
 			if (unionTemplate && !union && !sameWasmShape(target, typeOf(p))) return false;
 			if (union || (unionTemplate && !scalarOrVoidReturn(target))) {
