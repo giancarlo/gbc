@@ -9308,6 +9308,26 @@ main {
 			});
 	});
 
+	s.test('generic record fields retain their types across source and GBM imports', (a: TestApi) => {
+		for (const bundled of [false, true])
+			for (const value of ['37', 'true']) {
+				const library = `export type Box<T> = [x:Array<T>,count:Int32];
+extend Box <T>():own Box<T> { [x=Array<T>(0),count=${value}] };`;
+				const files = { '/box.gb': library };
+				a.modules({
+					bundles: bundled ? { '/box.gbm': { entry: '/box.gb', files } } : undefined,
+					files: {
+						...(bundled ? {} : files),
+						'/main.gb': `#importmap { @lib = './${bundled ? 'box.gbm' : 'box.gb'}'; }
+(Box) = @lib;
+main { b=Box<Int32>(); b.count >> out }`,
+					},
+					entry: '/main.gb',
+					...(value === '37' ? { out: ['37'] } : { errors: 'not assignable to return type "Box"' }),
+				});
+			}
+	});
+
 	s.test('bound call facts survive source and GBM imports', (a: TestApi) => {
 		const library = `export sub = (left: Int32, right: Int32): Int32 { left - right };
 export pick = <T, U>(left: T, right: U): T { left };

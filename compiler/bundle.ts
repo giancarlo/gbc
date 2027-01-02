@@ -11,6 +11,8 @@ import type { Symbol, SymbolMap, Type } from './symbol-table.js';
 import { streamInlineCandidate } from './semantic.js';
 import type { LibraryObject } from './target-wasm.js';
 
+type ExternalPredicate = (name: string, variable?: object) => boolean;
+
 interface EncodedObjectInfo {
 	kind?: string;
 	name?: string;
@@ -96,7 +98,7 @@ function functionBodyRequired(fn: NodeMap['fn']): boolean {
 function graphOfModule(
 	m: { path: string; hash: string; root: Node },
 	owner: Map<object, string>,
-	isExternalName: (name: string) => boolean,
+	isExternalName: ExternalPredicate,
 	objectSymbols: Set<Symbol>,
 ): ModuleGraph {
 	const arms = new Set<object>();
@@ -135,7 +137,7 @@ function graphOfModule(
 			info.name &&
 			(!resolvedType || (info.family !== 'buffer' && info.family !== 'vector')) &&
 			!(info.kind === 'type' && !resolvedType && info.name === 'Buffer') &&
-			isExternalName(info.name)
+			isExternalName(info.name, info.kind === 'variable' ? o : undefined)
 		)
 			return {
 				t: resolvedType ? ModuleTag.TypeExt : ModuleTag.Ext,
@@ -182,7 +184,7 @@ function graphOfModule(
 export function encodeBundle(
 	entry: string,
 	modules: { path: string; hash: string; root: Node }[],
-	isExternalName: (name: string) => boolean,
+	isExternalName: ExternalPredicate,
 	objects: LibraryObject[] = [],
 	metadata: { test?: string } = {},
 ): Uint8Array {

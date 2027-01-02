@@ -1020,11 +1020,13 @@ export async function loadCompiler(
 ): Promise<Compiler> {
 	return createCompiler(await loadStdlib());
 }
+function externalValue(name: string): Symbol | undefined {
+	return stdlibEntrySymbols[name] ?? stdlibSymbols[name] ?? builtinSymbols.get(name);
+}
+
 function resolveExternalSymbol(name: string): Symbol {
 	const s =
-		stdlibEntrySymbols[name] ??
-		stdlibSymbols[name] ??
-		builtinSymbols.get(name) ??
+		externalValue(name) ??
 		stdlibEntryTypes[name] ??
 		builtinTypes.get(name);
 	if (!s) throw new Error(`bundle references unknown external "${name}"`);
@@ -1275,7 +1277,8 @@ export function Program(options?: ProgramOptions) {
 				hash: m.hash,
 				root: strip(m.root),
 			})),
-			name => externalNames.has(name),
+			(name, variable) => externalNames.has(name) &&
+				(!variable || Object.is(variable, externalValue(name))),
 			objects,
 		);
 		return { bundle, errors: [] };
