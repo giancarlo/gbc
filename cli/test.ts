@@ -1,3 +1,4 @@
+import { binaryBenchmark, binaryCases, binaryIterations, binaryLabels } from '../compiler/test-binary.js';
 import { integerBenchmark, integerCases, iterations, literals } from '../compiler/test-integer.js';
 import { throws } from 'node:assert/strict';
 import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from '../compiler/test-utf8.js';
@@ -115,12 +116,12 @@ long testwrite(int fd, const char *bytes, size_t size) {
 	}
 }
 
-function benchmarkInteger(a: TestApi, wasm: boolean) {
+function benchmark(a: TestApi, wasm: boolean, source: string, countPerRun: number, labels: string[], unit: string) {
 	const target = wasm ? 'llvm-wasm' : 'llvm';
-	const { errors, ir } = Program().compile(integerBenchmark, { target });
+	const { errors, ir } = Program().compile(source, { target });
 	a.equalValues(errors, []);
 	a.assert(ir);
-	const directory = mkdtempSync(join(process.cwd(), '.gbc-integer-'));
+	const directory = mkdtempSync(join(process.cwd(), '.gbc-benchmark-'));
 	const object = join(directory, 'case.o'), artifact = join(directory, 'case');
 	const results: [number, number][] = [];
 	let output = '';
@@ -179,10 +180,10 @@ long testwrite(int fd, const char *bytes, size_t size) {
 				return '';
 			});
 		}
-		a.equal(output, 'truetrue'.repeat(literals.length));
-		a.equal(results.length, literals.length);
+		a.equal(output, 'truetrue'.repeat(labels.length));
+		a.equal(results.length, labels.length);
 		results.forEach(([ms, count], i) => {
-			const report = `${target} ${literals[i]}: ${Math.round(iterations * 1000 / ms)} parses/s, ${count} allocations`;
+			const report = `${target} ${labels[i]}: ${Math.round(countPerRun * 1000 / ms)} ${unit}/s, ${count} allocations`;
 			console.log(report);
 			a.equal(count, 0, report);
 		});
@@ -879,11 +880,21 @@ long testwrite(int fd, const char *bytes, size_t size) {
 	});
 
 	s.test('native checked conversions recover from allocation failures', a => conversionTest(a, false));
-	s.test('parseInteger native benchmark', a => benchmarkInteger(a, false));
+	function benchmarks(wasm: boolean) {
+		const target = wasm ? 'LLVM Wasm' : 'native';
+		s.test(`parseInteger ${target} benchmark`, a => benchmark(a, wasm, integerBenchmark, iterations, literals, 'parses'));
+		s.test(`binary fields ${target} benchmark`, a => benchmark(a, wasm, binaryBenchmark, binaryIterations, binaryLabels, 'fields'));
+	}
+	benchmarks(false);
 	if (hasLinker) {
 		s.test('LLVM Wasm checked conversions recover from allocation failures', a => conversionTest(a, true));
-		s.test('parseInteger LLVM Wasm benchmark', a => benchmarkInteger(a, true));
+		benchmarks(true);
 	}
+
+	s.test('binary fields across targets', a => {
+		const { source, expected } = binaryCases();
+		checkTargets(a, source, expected);
+	});
 
 	function checkTargets(a: TestApi, source: string, expected: string, setup?: (directory: string) => void) {
 		const directory = mkdtempSync(join(process.cwd(), '.gbc-values-'));

@@ -3501,22 +3501,23 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 					OP_F64_COPYSIGN,
 					2,
 				);
-			case 'bitsFloat32': {
+			case 'bitsFloat32':
+			case 'bitsFloat64':
+			case 'bitsUint64': {
 				const values = bufArgList(args);
 				const value = values[0];
 				if (!value || values.length !== 1)
 					throw new Error('bits requires 1 argument');
 				compileExpr(value, fn);
-				fn.body.push(OP_I32_REINTERPRET_F32);
-				return BaseTypes.Uint32;
-			}
-			case 'bitsFloat64': {
-				const values = bufArgList(args);
-				const value = values[0];
-				if (!value || values.length !== 1)
-					throw new Error('bits requires 1 argument');
-				compileExpr(value, fn);
-				fn.body.push(OP_I64_REINTERPRET_F64);
+				if (name === 'bitsFloat32') {
+					bitcast(F32, I32, fn);
+					return BaseTypes.Uint32;
+				}
+				if (name === 'bitsUint64') {
+					bitcast(I64, F64, fn);
+					return BaseTypes.Float64;
+				}
+				bitcast(F64, I64, fn);
 				return BaseTypes.Uint64;
 			}
 		}

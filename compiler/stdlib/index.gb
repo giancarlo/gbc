@@ -155,6 +155,9 @@ type InvalidRange = Error;
 type IoError = Error;
 type NotFound = Error;
 
+export type TruncatedInput = Error;
+export type InsufficientSpace = Error;
+export type InvalidVarint = Error;
 export type InvalidInteger = Error;
 
 integerDigit = (c: Int32): Int32 {

@@ -1,3 +1,4 @@
+import { binaryBenchmark, binaryCases, binaryIterations, binaryLabels } from './test-binary.js';
 import { integerBenchmark, integerCases, iterations, literals } from './test-integer.js';
 import { reportUtf8, utf8Benchmark, utf8Cases, utf8Expected } from './test-utf8.js';
 import { conversionCases } from './test-conversions.js';
@@ -9492,8 +9493,40 @@ main {
 		a.equal(output, expected);
 	});
 
-	s.test('parseInteger direct Wasm benchmark', (a: TestApi) => {
-		const result = Program().compile(integerBenchmark);
+	s.test('binary fields preserve wire bytes and recover after errors', (a: TestApi) => {
+		const { source, expected } = binaryCases();
+		const result = Program().compile(source);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		let output = '';
+		runWasm(result.bytes, text => output += text);
+		a.equal(output, expected);
+	});
+
+	s.test('binary fields reject wrong types and shared writes', (a: TestApi) => {
+		for (const [body, message] of [
+			['@binary.writeByte(b,0,1.5)', 'Argument of type "Float64" is not assignable to parameter of type "Uint8".'],
+			['@binary.readFloat64(b,1.5)', 'Argument of type "Float64" is not assignable to parameter of type "Int32".'],
+			['@binary.writeFloat64(b,0,1.5)', 'cannot mutably borrow shared binding "b"'],
+			['0 >> { @binary.writeVarint(b,$,Uint64(1)) }', 'cannot mutably borrow shared binding "b"'],
+		] as const) {
+			const sys = {
+				readFile: (path: string) => path.endsWith('bad.gb')
+					? `export run = (b: Buffer<Uint8>) { ${body} >> out };`
+					: 'bad = @.bad; main { bad.run(Buffer<Uint8>(8)) }',
+				readBytes: () => new Uint8Array(),
+			};
+			a.throws(() => Program({ sys }).compileFile('/main.gb'), {
+				message: `module "/bad.gb" line 1: ${message}`,
+			});
+		}
+	});
+
+	([
+		['parseInteger', integerBenchmark, iterations, literals, 'parses'],
+		['binary fields', binaryBenchmark, binaryIterations, binaryLabels, 'fields'],
+	] as const).forEach(([name, source, count, labels, unit]) => s.test(`${name} direct Wasm benchmark`, (a: TestApi) => {
+		const result = Program().compile(source);
 		a.equalValues(result.errors, []);
 		a.assert(result.bytes);
 		let start = 0, index = 0, output = '';
@@ -9503,8 +9536,8 @@ main {
 				counters[1] = 0;
 				start = performance.now();
 			} else if (text === '>') {
-				const rate = Math.round(iterations * 1000 / (performance.now() - start));
-				const report = `wasm ${literals[index++]}: ${rate} parses/s, ${counters[1]} allocations`;
+				const rate = Math.round(count * 1000 / (performance.now() - start));
+				const report = `wasm ${labels[index++]}: ${rate} ${unit}/s, ${counters[1]} allocations`;
 				console.log(report);
 				a.equal(counters[1], 0, report);
 			}
@@ -9512,8 +9545,8 @@ main {
 		const counters = new Uint32Array(exports.memory.buffer, probeOffset, 4);
 		a.assert(typeof exports.main === 'function');
 		exports.main();
-		a.equal(output, 'true<>true'.repeat(literals.length));
-	});
+		a.equal(output, 'true<>true'.repeat(labels.length));
+	}));
 
 	h('Boolean Literals', ({ expr }) => {
 		expr({ src: 'true', ast: ':true' });

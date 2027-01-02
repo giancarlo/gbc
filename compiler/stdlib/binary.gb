@@ -1,0 +1,68 @@
+type WriteResult = Int32 | InvalidRange | InsufficientSpace;
+
+export readByte = (b: Buffer<Uint8>, i: Int32): own Uint8 | InvalidRange | TruncatedInput {
+	i < 0 || i > length(b) ? InvalidRange()
+		: i == length(b) ? TruncatedInput() : get(b,i)
+};
+
+put = (b: var Buffer<Uint8>, i: Int32, x: Uint8): Int32 {
+	set(b,i,x);
+	next i + 1
+};
+
+export writeByte = (b: var Buffer<Uint8>, i: Int32, x: Uint8): own WriteResult {
+	i < 0 || i > length(b) ? InvalidRange()
+		: i == length(b) ? InsufficientSpace() : put(b,i,x)
+};
+
+export varintSize = (x: Uint64): Int32 {
+	x < Uint64(128) ? 1 : 1 + varintSize(x :> 7)
+};
+
+putVarint = (b: var Buffer<Uint8>, i: Int32, x: Uint64): Int32 {
+	more = x >= Uint64(128);
+	set(b,i,Uint8((x & Uint64(127)) | (more ? Uint64(128) : Uint64(0))));
+	next more ? putVarint(b,i + 1,x :> 7) : i + 1
+};
+
+export writeVarint = (b: var Buffer<Uint8>, i: Int32, x: Uint64): own WriteResult {
+	i < 0 || i > length(b) ? InvalidRange()
+		: length(b) - i < 10 && varintSize(x) > length(b) - i ? InsufficientSpace() : putVarint(b,i,x)
+};
+
+type VarintResult = Uint64 | InvalidRange | TruncatedInput | InvalidVarint | NumericOverflow;
+
+decode = (b: Buffer<Uint8>, i: Int32, shift: Int32, acc: Uint64): own VarintResult {
+	x = i == length(b) ? Uint64(0) : Uint64(get(b,i));
+	next i == length(b) ? TruncatedInput()
+		: shift == 63 && x > Uint64(1) ? NumericOverflow([operation = 'readVarint'])
+		: x == Uint64(0) && shift != 0 ? InvalidVarint()
+		: x < Uint64(128) ? (acc | (x <: shift))
+		: decode(b,i + 1,shift + 7,acc | ((x & Uint64(127)) <: shift))
+};
+
+export readVarint = (b: Buffer<Uint8>, i: Int32): own VarintResult {
+	i < 0 || i > length(b) ? InvalidRange() : decode(b,i,0,Uint64(0))
+};
+
+storeBits = (b: var Buffer<Uint8>, i: Int32, raw: Uint64): Int32 {
+	loop >> (j: Int32) {
+		j == 8 ? break;
+		set(b,i + j,Uint8((raw :> (j * 8)) & Uint64(255)))
+	};
+	next i + 8
+};
+
+export writeFloat64 = (b: var Buffer<Uint8>, i: Int32, x: Float64): own WriteResult {
+	i < 0 || i > length(b) ? InvalidRange()
+		: length(b) - i < 8 ? InsufficientSpace() : storeBits(b,i,bits(x))
+};
+
+loadBits = (b: Buffer<Uint8>, i: Int32, n: Int32, acc: Uint64): Uint64 {
+	n == 0 ? acc : loadBits(b,i,n - 1,(acc <: 8) | Uint64(get(b,i + n - 1)))
+};
+
+export readFloat64 = (b: Buffer<Uint8>, i: Int32): own Float64 | InvalidRange | TruncatedInput {
+	i < 0 || i > length(b) ? InvalidRange()
+		: length(b) - i < 8 ? TruncatedInput() : bits(loadBits(b,i,8,Uint64(0)))
+};

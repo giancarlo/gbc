@@ -597,6 +597,13 @@ export function ProgramSymbolTable() {
 					parameters: [param('x', BaseTypes.Float64)],
 					returnType: BaseTypes.Uint64,
 				},
+				{
+					kind: 'function',
+					name: 'bitsUint64',
+					flags: Flags.Intrinsic,
+					parameters: [param('x', BaseTypes.Uint64)],
+					returnType: BaseTypes.Float64,
+				},
 			],
 		},
 		min: directScalar('min', 2, [...integerTypes, ...floatTypes]),
