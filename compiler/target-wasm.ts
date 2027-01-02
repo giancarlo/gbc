@@ -788,6 +788,7 @@ interface FuncBuilder extends ModuleType {
 		type?: Type;
 		temp?: boolean;
 		borrowedOrigins?: readonly BorrowOrigin[];
+		conditionalProjection?: boolean;
 		/** An owned-in param — every call site feeds it a fresh value, so
 		 * this body owns it like a temp, but by its real name (moves and
 		 * re-passes release it). Tail calls may free these too. */
@@ -5679,11 +5680,17 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		return projectBorrowedValue(node, compileExpr(node, fn), declared, fn);
 	}
 
-	function compileConditionalRecord(node: Node, record: RecordType | undefined, fn: FuncBuilder): Type | undefined {
-		if (node.kind === 'data' && !isTraceComposed(nominalOf(node))) {
+	function unwrapRecordInitializer(node: Node): Node {
+		while (node.kind === 'data' && !isTraceComposed(nominalOf(node))) {
 			const value = singletonValue(dataItems(node));
-			if (value) return compileConditionalRecord(value, record, fn);
+			if (!value) break;
+			node = value;
 		}
+		return node;
+	}
+
+	function compileConditionalRecord(node: Node, record: RecordType | undefined, fn: FuncBuilder): Type | undefined {
+		node = unwrapRecordInitializer(node);
 		if (node.kind === '?' && node.children[2]) {
 			const inferred = inferType(node, fn);
 			if (inferred.kind === 'type' && inferred.family === 'data' && !hasHandle(inferred))
@@ -5700,10 +5707,19 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			: compileExpr(node, fn);
 		if (actual.kind === 'type' && actual.family === 'data' &&
 			!hasHandle(actual) && (conditionalArm ? actual !== record : reorderedArgument(actual, record, layout))) {
-			projectRecordArgument(node, actual, record, fn, ownableExpr(node, fn), undefined, undefined, fn.bindingSym);
+			projectRecordArgument(node, actual, record, fn, ownableExpr(node, fn), undefined, undefined, fn.bindingSym, conditionalArm);
 			return record;
 		}
 		return projectBorrowedValue(node, actual, record, fn);
+	}
+
+	function trackConditionalAlias(node: NodeMap['def'], rt: Type, fn: FuncBuilder) {
+		if (!fn.owned?.length || rt.kind !== 'type' || rt.family !== 'data') return;
+		const value = unwrapRecordInitializer(node.value);
+		if (value.kind !== 'ident') return;
+		for (const owner of fn.owned)
+			if (owner.conditionalProjection && owner.borrowedOrigins?.includes(value.symbol))
+				owner.borrowedOrigins = [...owner.borrowedOrigins, node.symbol];
 	}
 
 	function compileLocalDef(node: NodeMap['def'], fn: FuncBuilder): Type {
@@ -5735,6 +5751,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			(declared.family === 'data' || declared.family === 'buffer')
 		)
 			rt = declared;
+		trackConditionalAlias(node, rt, fn);
 		if (isUnionType(rt)) {
 			const tagIdx = allocLocal(fn, I32);
 			const payIdx = allocLocal(fn, unionPayloadWasm(rt));
@@ -7725,6 +7742,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		drops: ComparisonDrops | undefined,
 		embedded?: { from: number; omitted: OmittedField[] },
 		viewOwner?: GbcSymbol,
+		conditionalArm = false,
 	) {
 		const fields: { from: number; to: number; have: Type; want: Type }[] = [];
 		const traces: { type: RecordType; to: number }[] = [];
@@ -7779,7 +7797,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const selected = isUnionType(want) ? projectedMember(want, have) : want;
 			if (have.kind === 'type' && have.family === 'data' &&
 				selected.kind === 'type' && selected.family === 'data')
-				projectRecordArgument(node, have, selected, fn, move, cleanup, from === undefined ? undefined : { from, omitted }, viewOwner);
+				projectRecordArgument(node, have, selected, fn, move, cleanup, from === undefined ? undefined : { from, omitted }, viewOwner, conditionalArm);
 			if (isUnionType(want)) {
 				coerceToUnion(selected, want, fn);
 				storeUnionField(want, to, view, fn);
@@ -7852,6 +7870,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				sym: fn.bindingSym ?? { kind: 'variable' as const, name: '', flags: 0 },
 				temp: !fn.bindingSym,
 				borrowedOrigins: viewOwner ? [viewOwner] : preparation.borrowOrigins(node, expressionContext(fn)),
+				conditionalProjection: conditionalArm && !!viewOwner,
 				conditionalMove: true,
 			};
 			(fn.owned ??= []).push({ ...owner, localIdx: view });

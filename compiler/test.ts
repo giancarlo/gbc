@@ -2123,6 +2123,8 @@ main {test(true); test(false)}`;
 			const value = `flag ? ${arms}`;
 			for (const binding of [
 				`p=${value}`,
+				`t=${value}; p:Point=t`,
+				`t=${value}; p:Point=[t]`,
 				`p:Point=${value}`,
 				`p:[x:Int32,y:Int32]=${value}`,
 				`p:Point=[${value}]`,
@@ -2133,6 +2135,16 @@ main {test(true); test(false)}`;
 				a.equalValues(runBorrowedCall(a, src, { debug }), [...expected]);
 			}
 		}
+	});
+
+	s.test('conditional record projections release before forwarding borrowed parameters', (a: TestApi) => {
+		const src = `
+			spin=(i:Int32,total:Int32,a:[x:Int32,y:Int32],b:[y:Int32,x:Int32]):Int32 {
+				t=i==0 ? a : b; n=total+t.y;
+				next i>=100000 ? n : spin(i+1,n,a,b)
+			}; main { spin(0,0,[x=8,y=9],[y=1,x=42]) >> out }`;
+		for (const debug of [false, true])
+			a.equalValues(runBorrowedCall(a, src, { debug }), ['100009']);
 	});
 
 	s.test('conditional constructors project composed records to the requested fields', (a: TestApi) => {
