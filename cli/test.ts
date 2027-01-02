@@ -1363,7 +1363,7 @@ export ok = (n: Int32): Int32 { n };`);
 					a.assert(result.ir);
 					if (process.arch !== 'x64') compileObject(result.ir, '-mtriple=x86_64-linux-gnu', artifact + '.x64.o');
 					compileObject(result.ir, '-mtriple=' + host.target, artifact + '.o');
-					const fallback = ['-DFALLBACK', '-Wl,--wrap=syscall'];
+					const fallback = ['-DFALLBACK', '-Wl,--wrap=syscall,--wrap=poll'];
 					for (const flags of [[], fallback, [...fallback, '-DNO_GROUP'], [...fallback, '-DNO_PIDFD'], ['-DNO_SOCKET', '-Wl,--wrap=socketpair']]) {
 						execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc', ...flags, '-o', artifact]);
 						const env = { ...process.env, VALUE: 'parent' };
@@ -1394,6 +1394,8 @@ export ok = (n: Int32): Int32 { n };`);
 						@process.spawn([managedGroup=false,path='/bin/true',args=Buffer<String>(0),cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
 							>> (child: own Child) {
 								${missing === 'NO_PIDFD' ? `
+									@process.stop(child,10) >> (r: @process.Exited) { 'exit' >> out } | (r: @process.Signaled) { 'signal' >> out }
+									| Unsupported { 'missing' >> out } | InvalidRange { 'invalid' >> out } | IoError { 'io' >> out } | OutOfMemory { 'oom' >> out } | Closed { 'closed' >> out };
 									@process.watch(child) >> NativeHandle { 'watch' >> out } | Unsupported { 'missing' >> out } | IoError { 'io' >> out } | OutOfMemory { 'oom' >> out };
 									@process.signal(child,15) >> Int32 { 'sent' >> out } | Unsupported { 'missing' >> out } | Closed { 'closed' >> out } | InvalidRange { 'invalid' >> out } | IoError { 'io' >> out };
 								` : ''}
@@ -1408,7 +1410,7 @@ export ok = (n: Int32): Int32 { n };`);
 					execFileSync(host.command, [...host.args, helper, artifact + '.o', '-Wl,--wrap=flock,--wrap=calloc,--wrap=syscall', '-DFALLBACK', '-DLIMITED', '-D' + missing, '-o', artifact]);
 					const env = { ...process.env, VALUE: 'parent' };
 					a.equal(execFileSync(artifact, [], { cwd, env, encoding: 'utf8', timeout: 10000 }),
-						missing === 'NO_PIDFD' ? 'unsupportedmissingmissing0' : 'unsupported0');
+						missing === 'NO_PIDFD' ? 'unsupportedmissingmissingmissing0' : 'unsupported0');
 					a.ok(!existsSync(join(cwd, 'marker')));
 				}
 			} finally {
@@ -1423,6 +1425,7 @@ export ok = (n: Int32): Int32 { n };`);
 				>> (c: own Child) {
 					@process.watch(c) >> NativeHandle { 'watch' >> out } | Error { 'error' >> out };
 					@process.signal(c,15) >> Int32 { 'sent' >> out } | Error { 'error' >> out };
+					@process.stop(c,10) >> (r: @process.Exited) { 'exit' >> out } | (r: @process.Signaled) { 'signal' >> out } | Error { 'error' >> out };
 					@process.signalGroup(c,15) >> Int32 { 'sent' >> out } | Error { 'error' >> out };
 					@process.status(c) >> (r: @process.Running) { 'running' >> out }
 					| (r: @process.Exited) { 'exit' >> out } | (r: @process.Signaled) { 'signal' >> out } | Error { 'error' >> out };

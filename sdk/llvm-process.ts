@@ -67,9 +67,11 @@ gone:
 io:
   ret i32 -3
 }
-define internal i32 @gb.signal(ptr %slot, i32 %number, i32 %group) {
+define internal i32 @gb.signal(ptr %slot, i32 %number, i32 %target) {
   %mode = getelementptr i32, ptr %slot, i32 3
   %managed = load i32, ptr %mode
+  %automatic = icmp eq i32 %target, 2
+  %group = select i1 %automatic, i32 %managed, i32 %target
   %allowed = icmp sle i32 %group, %managed
   %positive = icmp sgt i32 %number, 0
   %valid = and i1 %allowed, %positive
@@ -94,7 +96,10 @@ missing:
 send:
   %flags = select i1 %single, i32 0, i32 4
   %rc = call i32 @gb.send.signal(i32 %fd, i32 %number, i32 %flags)
-  ret i32 %rc
+  %ok = icmp eq i32 %rc, 0
+  %report = and i1 %automatic, %ok
+  %result = select i1 %report, i32 %group, i32 %rc
+  ret i32 %result
 }
 define internal void @gb.cleanup.child(ptr %slot, i1 %terminate) {
 entry:

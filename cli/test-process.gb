@@ -108,6 +108,41 @@ trees = (q: var @event.Loop) {
 	}
 };
 
+now = (): Float64 { @time.monotonicMilliseconds() >> Float64 { $ } | Error { -1.0 } };
+
+stopped = (child: Child, ms: Int32, expected: Int32) {
+	check(@process.stop(child,ms) >> (r: @process.Exited) { r.code == expected }
+		| (r: @process.Signaled) { 0 - r.signal == expected } | Error { false })
+};
+
+shutdown = (q: var @event.Loop, mode: String, cancel: Bool, expected: Int32) {
+	args = Buffer<String>(1);
+	set(args,0,'${mode}');
+	subscribe(q);
+	@process.spawn([managedGroup=mode == 'member',path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0)])
+		>> (child: own Child) {
+			notification(q);
+			mode == 'member' ? finished(child,31);
+			check(@process.stop(child,-1) >> (r: @process.Exited) { false } | (r: @process.Signaled) { false }
+				| InvalidRange { true } | IoError { false } | Closed { false } | Unsupported { false } | OutOfMemory { false });
+			id = @process.watch(child) >> (h: own NativeHandle) {
+				@event.submit(q,h,PollRead,cancel ? 0.0 : now(),0) >> Int64 { $ } | Error { Int64(-1) }
+			} | Error { Int64(-2) };
+			check(id > Int64(0));
+			check(cancel ? @event.cancel(q,id) : true);
+			check(@event.step(q,2000) >> Int64 { $ == id } | Error { false });
+			trigger = @event.flags(q);
+			check(trigger == (cancel ? @event.Cancelled : @event.Timeout));
+			@event.release(q);
+			start = now();
+			trigger == @event.Cancelled || trigger == @event.Timeout ? stopped(child,100,expected);
+			elapsed = now() - start;
+			check(elapsed < 1500.0 && (expected == 23 || elapsed >= 99.0));
+			stopped(child,0,expected);
+			finished(child,expected)
+		} | Error { 'shutdown' >> out }
+};
+
 supervise = (q: var @event.Loop) {
 	sleep = Buffer<String>(1);
 	set(sleep,0,'pause');
@@ -117,6 +152,14 @@ supervise = (q: var @event.Loop) {
 			check(@process.signalGroup(child,9) >> Int32 { false } | InvalidRange { true } | Closed { false } | IoError { false } | Unsupported { false });
 			check(@process.signal(child,0) >> Int32 { false } | InvalidRange { true } | Closed { false } | IoError { false } | Unsupported { false });
 			trees(q);
+			shutdown(q,'exit',false,23);
+			shutdown(q,'exit',true,23);
+			shutdown(q,'ignore',false,-9);
+			shutdown(q,'ignore',true,-9);
+			available('TEST_GROUP') ? shutdown(q,'member',true,31);
+			available('TEST_GROUP') ? shutdown(q,'member',false,31);
+			check(@process.status(child) >> (r: @process.Running) { r.running } | (r: @process.Exited) { false }
+				| (r: @process.Signaled) { false } | Error { false });
 			check(@process.signal(child,15) >> Int32 { $ == 0 } | Error { false });
 			observe(q,child,false);
 			finished(child,-15)

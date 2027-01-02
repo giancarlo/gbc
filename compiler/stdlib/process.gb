@@ -1,3 +1,6 @@
+(monotonicMilliseconds) = @.time;
+(poll, PollRead) = @.index;
+
 export SIGINT = 2;
 export SIGTERM = 15;
 
@@ -89,9 +92,63 @@ export watch = (child: Child): own WatchResult { watchHost(child) };
 
 deliver = (child: Child, number: Int32, group: Int32): own Delivery {
 	signalHost(child,number > 0 && number <= 64 ? number : -1,group) >> (n: Int32): own Delivery {
-		n == 0 ? n : n == -1 ? Unsupported() : n == -2 ? Closed() : n == -4 ? InvalidRange() : IoError()
+		n >= 0 ? n : n == -1 ? Unsupported() : n == -2 ? Closed() : n == -4 ? InvalidRange() : IoError()
 	}
 };
 
 export signal = (child: Child, number: Int32): own Delivery { deliver(child,number,0) };
 export signalGroup = (child: Child, number: Int32): own Delivery { deliver(child,number,1) };
+
+Automatic = 2;
+SIGKILL = 9;
+type StopResult = Result | InvalidRange | OutOfMemory | Closed;
+
+force = (child: Child): own StopResult {
+	deliver(child,SIGKILL,Automatic) >> Int32 { wait(child) }
+		| Closed { wait(child) } | Unsupported { Unsupported() }
+		| InvalidRange { InvalidRange() } | IoError { IoError() }
+};
+
+remaining = (ms: Float64): Int32 {
+	ms <= 0.0 ? 0 : (Int32(ms) >> Int32 { Float64($) < ms ? $ + 1 : $ } | Error { 2147483647 })
+};
+
+pauseUntil = (entries: var Buffer<PollEntry>, deadline: Float64): Int32 {
+	monotonicMilliseconds() >> Float64 {
+		remaining(deadline - $) >> (ms: Int32) {
+			ms == 0 ? 0 : (poll(entries,ms) >> Int32 {
+				$ == 0 ? 0 : (get(entries,0).ready & PollRead) != 0 ? 1 : -3
+			}
+				| Interrupted { -6 } | Unsupported { -1 } | Closed { -2 }
+				| InvalidRange { -4 } | OutOfMemory { -7 } | IoError { -3 })
+		}
+	} | Unsupported { -1 } | IoError { -3 }
+};
+
+grace = (child: Child, entries: var Buffer<PollEntry>, deadline: Float64): own StopResult {
+	state = Buffer<Int32>(1);
+	loop >> (i: Int32) {
+		n = pauseUntil(entries,deadline);
+		set(state,0,n);
+		n != -6 ? break
+	};
+	next get(state,0) >> (n: Int32): own StopResult {
+		n == 0 ? force(child) : n > 0 ? wait(child) : n == -1 ? Unsupported() : n == -2 ? Closed()
+			: n == -4 ? InvalidRange() : n == -7 ? OutOfMemory() : IoError()
+	}
+};
+
+observeStop = (child: Child, group: Int32, deadline: Float64): own StopResult {
+	entries = Buffer<PollEntry>(1 - group);
+	next group == 1 ? grace(child,entries,deadline) : (watch(child) >> (h: own NativeHandle): own StopResult {
+		set(entries,0,[handle=h,events=PollRead,ready=0]);
+		next grace(child,entries,deadline)
+	} | Unsupported { Unsupported() } | IoError { IoError() } | OutOfMemory { OutOfMemory() })
+};
+
+export stop = (child: Child, graceMs: Int32): own StopResult {
+	graceMs < 0 ? InvalidRange() : (deliver(child,SIGTERM,Automatic) >> (group: Int32): own StopResult {
+		graceMs == 0 ? force(child) : (monotonicMilliseconds() >> Float64 { observeStop(child,group,$ + Float64(graceMs)) }
+			| Unsupported { Unsupported() } | IoError { IoError() })
+	} | Closed { wait(child) } | Unsupported { Unsupported() } | InvalidRange { InvalidRange() } | IoError { IoError() })
+};
