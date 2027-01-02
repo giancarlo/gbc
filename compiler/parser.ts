@@ -138,6 +138,7 @@ export function parse(
 	function addDataMembers(
 		n: Node,
 		out: Record<string, SymbolMap['variable']>,
+		positional = false,
 	): void {
 		if (n.kind === 'typeident') {
 			const s = n.symbol.type;
@@ -153,11 +154,14 @@ export function parse(
 					: inner
 						? [inner]
 						: [];
-			for (const it of items) {
-				if (it.kind !== 'propdef' || !it.label) continue;
-				const sym = it.symbol;
-				if (sym.name) out[sym.name] = sym;
-			}
+			items.forEach((it, index) => {
+				if (it.kind !== 'propdef') return;
+				if (it.label) out[it.symbol.name] = it.symbol;
+				else if (positional) {
+					const name = String(index);
+					out[name] = { ...it.symbol, name };
+				}
+			});
 			return;
 		}
 		if (n.kind === '&') {
@@ -180,6 +184,7 @@ export function parse(
 	function buildTypeSymbol(
 		def: Node,
 		name: string,
+		positional = false,
 	): Type | undefined {
 		if (def.kind === 'typeident')
 			return { ...def.symbol.type, name, components: [def.symbol.type] };
@@ -195,7 +200,7 @@ export function parse(
 			};
 		if (def.kind === 'data') {
 			const members: Record<string, SymbolMap['variable']> = {};
-			addDataMembers(def, members);
+			addDataMembers(def, members, positional);
 			return {
 				kind: 'type',
 				flags: 0,

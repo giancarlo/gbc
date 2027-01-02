@@ -28,7 +28,7 @@ export function parseType(
 	api: ParserApi<ScannerToken>,
 	symbolTable: TypesSymbolTable,
 	valueSymbols: SymbolTable,
-	buildTypeSymbol: (node: Node, name: string) => Type | undefined,
+	buildTypeSymbol: (node: Node, name: string, positional?: boolean) => Type | undefined,
 	loader?: ModuleLoader,
 ) {
 	const { current, optional } = api;
@@ -104,9 +104,8 @@ export function parseType(
 	}
 
 	function collectUnionMembers(n: Node, out: Type[]) {
-		if (n.kind !== 'typeident') return;
-		const s = n.symbol.type;
-		if (s.kind !== 'type') return;
+		const s = typeArgument(n, true);
+		if (s?.kind !== 'type') return;
 		if (s.family === 'union') for (const m of s.members) out.push(m);
 		else out.push(s);
 	}
@@ -433,8 +432,8 @@ export function parseType(
 		return t;
 	}
 
-	function typeArgument(node: Node | undefined) {
-		if (node?.kind === 'data') return buildTypeSymbol(node, '__data');
+	function typeArgument(node: Node | undefined, positional = false) {
+		if (node?.kind === 'data') return buildTypeSymbol(node, '__data', positional);
 		if (node?.kind === 'typeident') return node.symbol.type;
 	}
 

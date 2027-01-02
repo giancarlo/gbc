@@ -3821,6 +3821,55 @@ main { ${expressions.map(expr => `(${expr}) >> out`).join('; ')} }`);
 			}
 		}
 	});
+	s.test('Union parameters retain anonymous tuple positions', (a: TestApi) => {
+		const program = Program();
+		const tuple = '[Buffer<Int32>,Int32]';
+		const row = '[Buffer<Int32>(1),2]';
+		const accept = (type: string) => `acceptRow = (x:${type}):Void {}`;
+		const fn = accept(`String | ${tuple}`);
+		const check = program.compile(`${fn}; main { acceptRow(${row}) }`);
+		a.equalValues(check.errors, []);
+		const def = check.ast.children.find(node => node.kind === 'def');
+		a.assert(def?.kind === 'def' && def.value.kind === 'fn');
+		const type = def.value.symbol.parameters?.[0]?.type;
+		a.assert(type?.kind === 'type' && type.family === 'union');
+		a.equalValues(type.members.map(member => member.name), ['String', '__data']);
+		const data = type.members[1];
+		a.assert(data?.kind === 'type' && data.family === 'data');
+		const buffer = data.members[0]?.type;
+		a.assert(buffer?.kind === 'type' && buffer.family === 'buffer');
+		a.equal(buffer.elem, BaseTypes.Int32);
+		a.equal(data.members[1]?.type, BaseTypes.Int32);
+
+		for (const target of ['wasm', 'llvm', 'llvm-wasm'] as const) {
+			const imported = (arg: string) => Program({ sys: {
+				readFile: path => path === '/row.gb' ? `export ${fn}` :
+					`m = @.row; main { m.acceptRow(${arg}) }`,
+				readBytes: () => new Uint8Array(),
+			} }).compileFile('/main.gb', { target });
+			for (const arg of ['[2,2]', "[Buffer<Int32>(1),'x']"]) {
+				const bad = program.compile(`${fn}; main { acceptRow(${arg}) }`, { target });
+				for (const result of [bad, imported(arg)])
+					a.ok(result.errors.some(error => error.message.includes('not assignable to parameter')));
+			}
+			const main = `main { acceptRow(${row}); acceptRow('abc'); ${row} >> acceptRow }`;
+			for (const good of [
+				program.compile(`${fn}; ${main}`, { target }),
+				program.compile(`${accept(`${tuple} | String`)}; ${main}`, { target }),
+				imported(row),
+			]) {
+				a.equalValues(good.errors, []);
+				if (target === 'wasm') {
+					a.assert(good.bytes);
+					a.ok(WebAssembly.validate(good.bytes));
+				} else a.assert(good.ir);
+			}
+		}
+		const chain = program.compile(`${accept('String | Bool | Int32')}; main { acceptRow(${row}) }`);
+		a.ok(chain.errors.some(error => error.message.includes('String | Bool | Int32')));
+		const redundant = program.compile(accept('Void | Bool'));
+		a.ok(redundant.errors.some(error => error.message.includes('Void is the union identity')));
+	});
 	s.test('Generic record parameters preserve labels and specialize each field', (a: TestApi) => {
 		const box = 'type Box<T> = [x:T,y:Int32]; read = <T>(b:Box<T>):T { b.x };';
 		const anonymous = 'read = <T>(b:[x:T,y:Int32]):T { b.x };';
