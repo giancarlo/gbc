@@ -1,7 +1,7 @@
 import { ParserApi, type Token, text } from '@cxl/gbc.sdk';
 
 import { parseExpression } from './parser-expression.js';
-import { parseType, typeParameters } from './parser-type.js';
+import { parseType, typeParameters, valueName } from './parser-type.js';
 import { Flags, SymbolTable, TypesSymbolTable } from './symbol-table.js';
 import { childNodes } from './node.js';
 
@@ -340,6 +340,7 @@ export function parse(
 	function externalDecl(token: Token<'external'>): NodeMap['external'] {
 		next();
 		const ident = consume('ident');
+		const name = valueName(api, ident);
 		consume(':');
 		const type = expectNode(typeParser(), 'Expected type');
 		if (type.kind !== 'fn')
@@ -354,7 +355,6 @@ export function parse(
 			type.symbol.returnVariants
 		)
 			throw api.error('The host ABI cannot emit multiple values', type);
-		const name = text(ident);
 		const symbol: SymbolMap['function'] = symbolTable.set(name, {
 			name,
 			kind: 'function',

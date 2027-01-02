@@ -328,10 +328,10 @@ export writeFrom = (h: NativeHandle, bytes: Buffer<Uint8>, offset: Int32, count:
 };
 
 export type PollEntry = [handle: PollHandle, events: Int32, ready: Int32];
-export PollRead = 1;
-export PollWrite = 4;
-export PollError = 8;
-export PollHangup = 16;
+export pollRead = 1;
+export pollWrite = 4;
+export pollError = 8;
+export pollHangup = 16;
 
 external pollHost: (entries: var Buffer<PollEntry>, timeoutMs: Int32): Int32;
 
@@ -468,17 +468,17 @@ collectDecimal = (s: String, i: Int32, a: var Buffer<Int32>, remaining: Int32): 
 		: collectDigit(s,i,a,remaining,c - 48)
 };
 
-MidpointDigits = 800;
-ParseLimbCapacity = 128;
-PrintLimbCapacity = 42;
-ExactPowerLimit = 22;
-ShortDecimalLimit = 1000000000000000.0;
+midpointDigits = 800;
+parseLimbCapacity = 128;
+printLimbCapacity = 42;
+exactPowerLimit = 22;
+shortDecimalLimit = 1000000000000000.0;
 
 exactDecimal = (s: String, first: Int32, digits: Int32, order: Int32): Float64 {
-	a = limbs(Uint64(0),ParseLimbCapacity);
-	b = limbs(Uint64(1),ParseLimbCapacity);
-	sticky = collectDecimal(s,first,a,MidpointDigits);
-	k = order + 1 - min(MidpointDigits,digits);
+	a = limbs(Uint64(0),parseLimbCapacity);
+	b = limbs(Uint64(1),parseLimbCapacity);
+	sticky = collectDecimal(s,first,a,midpointDigits);
+	k = order + 1 - min(midpointDigits,digits);
 	e = max(-1022,(order * 3322) / 1000 + 5);
 	scaleLimbs(a,k - e,k);
 	scaleLimbs(b,e - k,0 - k);
@@ -488,7 +488,7 @@ exactDecimal = (s: String, first: Int32, digits: Int32, order: Int32): Float64 {
 decimalValue = (s: String, first: Int32, digits: Int32, value: Float64, scale: Int64): Float64 {
 	order = scale + Int64(digits) - 1;
 	next digits == 0 || order < -324 ? 0.0 : order > 308 ? infinity
-		: digits <= 15 && scale >= 0 - ExactPowerLimit && scale <= ExactPowerLimit ?
+		: digits <= 15 && scale >= 0 - exactPowerLimit && scale <= exactPowerLimit ?
 			(scale < 0 ? value / smallPower(10,Int32(0 - scale),1.0) : value * smallPower(10,Int32(scale),1.0))
 		: exactDecimal(s,first,digits,Int32(order))
 };
@@ -596,10 +596,10 @@ binaryOrder = (n: Uint64, e: Int32): Int32 {
 
 intervalText = (m: Uint64, e: Int32, asymmetric: Bool, negative: Bool): own String {
 	power = binaryOrder(m,e) * 30103 / 100000 + 1;
-	a = limbs(m <: 2,PrintLimbCapacity);
-	b = limbs(Uint64(1),PrintLimbCapacity);
-	margin = limbs(Uint64(asymmetric ? 1 : 2),PrintLimbCapacity);
-	gap = Buffer<Int32>(PrintLimbCapacity);
+	a = limbs(m <: 2,printLimbCapacity);
+	b = limbs(Uint64(1),printLimbCapacity);
+	margin = limbs(Uint64(asymmetric ? 1 : 2),printLimbCapacity);
+	gap = Buffer<Int32>(printLimbCapacity);
 	scaleLimbs(a,e - 2 - power,0 - power);
 	scaleLimbs(margin,e - 2 - power,0 - power);
 	scaleLimbs(b,2 + power - e,power);
@@ -619,9 +619,9 @@ integralDigits = (raw: Uint64): Uint64 {
 
 shortText = (x: Float64, negative: Bool, scale: Float64, places: Int32): own String {
 	n = nearest(x * scale);
-	next n >= ShortDecimalLimit ? finiteText(bits(x),negative)
+	next n >= shortDecimalLimit ? finiteText(bits(x),negative)
 		: n / scale == x ? decimalText(integralDigits(bits(n)),0 - places,negative)
-		: places == ExactPowerLimit ? finiteText(bits(x),negative) : shortText(x,negative,scale * 10.0,places + 1)
+		: places == exactPowerLimit ? finiteText(bits(x),negative) : shortText(x,negative,scale * 10.0,places + 1)
 };
 
 extend String (f: Float64): own String {
@@ -629,5 +629,5 @@ extend String (f: Float64): own String {
 	negative = (raw :> 63) != 0;
 	next f != f ? 'nan' : f == infinity ? 'infinity' : f == -infinity ? '-infinity'
 		: f == 0.0 ? (negative ? '-0.0' : '0.0')
-		: abs(f) >= 0.000001 && abs(f) < ShortDecimalLimit ? shortText(abs(f),negative,1.0,0) : finiteText(raw,negative)
+		: abs(f) >= 0.000001 && abs(f) < shortDecimalLimit ? shortText(abs(f),negative,1.0,0) : finiteText(raw,negative)
 };

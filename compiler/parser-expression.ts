@@ -18,7 +18,7 @@ import {
 	Flags,
 } from './symbol-table.js';
 import { type Node, type NodeMap, syntheticNext } from './node.js';
-import { typeParameters } from './parser-type.js';
+import { typeParameters, valueName } from './parser-type.js';
 import type { ScannerToken } from './scanner.js';
 import type { ModuleLoader, ModuleRef } from './parser.js';
 
@@ -99,7 +99,7 @@ export function parseExpression(
 			const type = types[name];
 			if (!sym && !type)
 				throw error(`module does not export "${name}"`, nameTk);
-			if (sym) symbolTable.set(name, sym);
+			if (sym) symbolTable.set(valueName(api, nameTk), sym);
 			if (type) typesTable.set(name, type);
 		}
 		return { ...open, kind: 'import', children: [], end: ref.end };
@@ -362,7 +362,7 @@ export function parseExpression(
 		bindAfter?: boolean,
 		mode: 'field' | 'local' | 'parameter' = 'field',
 	): N {
-		const name = text(ident);
+		const name = mode === 'field' ? text(ident) : valueName(api, ident);
 		const symbol: SymbolMap['variable'] = bindAfter
 			? { name, kind: 'variable', flags: 0 }
 			: symbolTable.set(name, {

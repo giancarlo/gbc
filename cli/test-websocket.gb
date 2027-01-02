@@ -1,5 +1,5 @@
 fail = (): Void { runtime.exit(1) };
-Size = 1024;
+size = 1024;
 type Accepted = NativeHandle | Closed | WouldBlock | Interrupted | IoError | OutOfMemory | Unsupported;
 accept = (h: PollHandle): own Accepted {
 	h >> (l: Listener): own Accepted { @socket.accept(l) } | NativeHandle { Closed() } | Pending { Closed() }
@@ -9,14 +9,14 @@ listen = (s: @http.Server, q: var @event.Loop) {
 		@http.admit(s,q,peer) >> Int64 { 'admit:' >> out } | Busy { 'full:' >> out }
 			| Closed { fail() } | Unsupported { fail() } | IoError { fail() } | InvalidRange { fail() }; done
 	} | Error { fail() };
-	@event.rearm(q,PollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
+	@event.rearm(q,pollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
 };
 send = (w: var @websocket.Sessions, q: @event.Loop, binary: Bool, b: Buffer<Uint8>) {
 	@websocket.send(w,q,binary,b) >> Int32 { $ != length(b) ? fail() } | Error { fail() };
 	@websocket.send(w,q,binary,b) >> Busy { '' >> out } | Int32 { fail() } | Closed { fail() } | InvalidRange { fail() }
 };
 drive = (stage: var Buffer<Int32>, w: var @websocket.Sessions, q: var @event.Loop) {
-	(@event.flags(q) == @event.Timeout ? 'timeout:' : @event.flags(q) == @event.Cancelled ? 'cancel:' : '') >> out;
+	(@event.flags(q) == @event.timeout ? 'timeout:' : @event.flags(q) == @event.cancelled ? 'cancel:' : '') >> out;
 	loop >> {
 		@event.slot(q) < 0 ? break;
 		@websocket.step(w,q) >> (o: @websocket.Open) {
@@ -69,7 +69,7 @@ report = (q: @event.Loop) {
 	stdout(line) >> Int32 { $ != 1 ? fail() } | Error { fail() }
 };
 serve = (w: var @websocket.Sessions, tiny: var @websocket.Sessions, s: var @http.Server, q: var @event.Loop, listener: own Listener, port: Int32) {
-	@event.submit(q,listener,PollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
+	@event.submit(q,listener,pollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
 	stage = Buffer<Int32>(1);
 	port >> out;
 	':' >> out;
@@ -87,10 +87,10 @@ main {
 	@tcp.listen('127.0.0.1',0,8) >> (listener: own Listener) {
 		port = @tcp.localPort(listener) >> Int32 { $ } | Error { -1 };
 		port < 1 ? fail();
-		@event.create(4,Size * 2) >> (q: own @event.Loop) {
-			@http.create(4,Size,Size,1000) >> (s: own @http.Server) {
-				@websocket.create(4,Size,4194304,4194304,1500) >> (w: own @websocket.Sessions) {
-					@websocket.create(4,Size,1,1,1500) >> (tiny: own @websocket.Sessions) {
+		@event.create(4,size * 2) >> (q: own @event.Loop) {
+			@http.create(4,size,size,1000) >> (s: own @http.Server) {
+				@websocket.create(4,size,4194304,4194304,1500) >> (w: own @websocket.Sessions) {
+					@websocket.create(4,size,1,1,1500) >> (tiny: own @websocket.Sessions) {
 						serve(w,tiny,s,q,listener,port); done
 					} | Error { fail() }; done
 				} | Error { fail() }; done

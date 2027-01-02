@@ -29,7 +29,7 @@ pressure = (l: Listener, client: own NativeHandle, peer: NativeHandle) {
 	expect(connect('service') == 0);
 	expect(accept(l) == 0);
 	w = Buffer<PollEntry>(1);
-	set(w,0,[handle=client,events=PollWrite,ready=0]);
+	set(w,0,[handle=client,events=pollWrite,ready=0]);
 	bytes = Buffer<Uint8>(1048576);
 	expect(readInto(peer,bytes,2,1048574) >> Int32 { $ == sent } | Error { false });
 	expect(get(bytes,2) == Uint8(251) && get(bytes,3) == Uint8(0) && get(bytes,4) == Uint8(42));

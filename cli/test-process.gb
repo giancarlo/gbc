@@ -105,13 +105,13 @@ exchange = (q: var @event.Loop, totals: var Buffer<Int32>, buf: var Buffer<Uint8
 	check(n >= -1);
 	set(totals,i,n > 0 ? offset + n : offset);
 	n < 0 || (i == 0 && offset + n == 2097152) ? @event.release(q)
-		: check(@event.rearm(q,i == 0 ? PollWrite : PollRead,0.0) >> Int64 { true } | Error { false })
+		: check(@event.rearm(q,i == 0 ? pollWrite : pollRead,0.0) >> Int64 { true } | Error { false })
 };
 
 duplex = (child: Child, q: var @event.Loop) {
-	check(@process.takeStdin(child) >> (h: own NativeHandle) { submit(q,h,PollWrite,0) } | Error { false });
-	check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,PollRead,1) } | Error { false });
-	check(@process.takeStderr(child) >> (h: own NativeHandle) { submit(q,h,PollRead,2) } | Error { false });
+	check(@process.takeStdin(child) >> (h: own NativeHandle) { submit(q,h,pollWrite,0) } | Error { false });
+	check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,pollRead,1) } | Error { false });
+	check(@process.takeStderr(child) >> (h: own NativeHandle) { submit(q,h,pollRead,2) } | Error { false });
 	taken(child);
 	totals = Buffer<Int32>(3);
 	buf = Buffer<Uint8>(16384);
@@ -142,7 +142,7 @@ saveOutput = (q: var @event.Loop) {
 					| Closed { false } | Unsupported { false });
 				check(close(lock) >> Int32 { true } | Error { false }); done
 			} | Error { 'lock' >> out };
-			check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,PollRead,0) } | Error { false });
+			check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,pollRead,0) } | Error { false });
 			taken(child)
 		} | Error { 'mixed' >> out }
 };
@@ -207,12 +207,12 @@ redirect = () {
 
 observe = (q: var @event.Loop, child: Child, cancel: Bool) {
 	id = @process.watch(child) >> (h: own NativeHandle) {
-		@event.submit(q,h,PollRead,0.0,0) >> Int64 { $ } | Error { Int64(-1) }
+		@event.submit(q,h,pollRead,0.0,0) >> Int64 { $ } | Error { Int64(-1) }
 	} | Error { Int64(-2) };
 	check(id > Int64(0));
 	check(cancel ? @event.cancel(q,id) : true);
 	check(@event.step(q,2000) >> Int64 { $ == id } | Error { false });
-	check(cancel ? @event.flags(q) == @event.Cancelled : (@event.flags(q) & PollRead) != 0);
+	check(cancel ? @event.flags(q) == @event.cancelled : (@event.flags(q) & pollRead) != 0);
 	@event.release(q)
 };
 
@@ -226,7 +226,7 @@ notification = (q: var @event.Loop, expected: Int32) {
 
 subscribe = (q: var @event.Loop) {
 	@process.signals() >> (h: own NativeHandle) {
-		check(@event.submit(q,h,PollRead,0.0,0) >> Int64 { $ > Int64(0) } | Error { false }); done
+		check(@event.submit(q,h,pollRead,0.0,0) >> Int64 { $ > Int64(0) } | Error { false }); done
 	} | Error { 'subscribe' >> out }
 };
 
@@ -235,7 +235,7 @@ tree = (q: var @event.Loop, args: Buffer<String>, explicit: Bool) {
 	@process.spawn([managedGroup=true,path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
 		stdin=@process.inherit(),stdout=@process.inherit(),stderr=@process.inherit()])
 		>> (child: own Child) {
-			notification(q,@process.SIGTERM);
+			notification(q,@process.sigterm);
 			check(@process.signal(child,15) >> Int32 { $ == 0 } | Error { false });
 			observe(q,child,false);
 			finished(child,-15);
@@ -244,7 +244,7 @@ tree = (q: var @event.Loop, args: Buffer<String>, explicit: Bool) {
 			check(@process.signalGroup(child,65) >> Int32 { false } | InvalidRange { true } | Closed { false } | IoError { false } | Unsupported { false });
 			subscribe(q);
 			check(@process.signalGroup(child,available('TEST_DARWIN') ? 30 : 10) >> Int32 { $ == 0 } | Error { false });
-			notification(q,@process.SIGTERM);
+			notification(q,@process.sigterm);
 			check(explicit ? (@process.signalGroup(child,9) >> Int32 { $ == 0 } | Error { false }) : true);
 			finished(child,-15)
 		} | Error { 'tree' >> out }
@@ -278,25 +278,25 @@ shutdown = (q: var @event.Loop, mode: String, cancel: Bool, expected: Int32) {
 	@process.spawn([managedGroup=mode == 'member',path='./probe',args=args,cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
 		stdin=@process.pipe(),stdout=@process.pipe(),stderr=@process.inherit()])
 		>> (child: own Child) {
-			notification(q,@process.SIGTERM);
+			notification(q,@process.sigterm);
 			mode == 'member' ? finished(child,31);
 			check(@process.stop(child,-1) >> (r: @process.Exited) { false } | (r: @process.Signaled) { false }
 				| InvalidRange { true } | IoError { false } | Closed { false } | Unsupported { false } | OutOfMemory { false });
 			id = @process.watch(child) >> (h: own NativeHandle) {
-				@event.submit(q,h,PollRead,cancel ? 0.0 : now(),0) >> Int64 { $ } | Error { Int64(-1) }
+				@event.submit(q,h,pollRead,cancel ? 0.0 : now(),0) >> Int64 { $ } | Error { Int64(-1) }
 			} | Error { Int64(-2) };
 			check(id > Int64(0));
 			check(cancel ? @event.cancel(q,id) : true);
 			check(@event.step(q,2000) >> Int64 { $ == id } | Error { false });
 			trigger = @event.flags(q);
-			check(trigger == (cancel ? @event.Cancelled : @event.Timeout));
+			check(trigger == (cancel ? @event.cancelled : @event.timeout));
 			@event.release(q);
 			start = now();
-			trigger == @event.Cancelled || trigger == @event.Timeout ? stopped(child,100,expected);
+			trigger == @event.cancelled || trigger == @event.timeout ? stopped(child,100,expected);
 			elapsed = now() - start;
 			check(elapsed < 1500.0 && (expected == 23 || elapsed >= 99.0));
 			stopped(child,0,expected);
-			check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,PollRead,0) } | Error { false });
+			check(@process.takeStdout(child) >> (h: own NativeHandle) { submit(q,h,pollRead,0) } | Error { false });
 			check(@event.step(q,1000) >> Int64 { $ > Int64(0) } | Error { false });
 			@event.release(q);
 			finished(child,expected)
@@ -308,7 +308,7 @@ immediate = (q: var @event.Loop) {
 	@process.spawn([managedGroup=false,path='./probe',args=probeArgs('interrupt'),cwd='',inheritEnvironment=true,environment=Buffer<String>(0),
 		stdin=@process.inherit(),stdout=@process.inherit(),stderr=@process.inherit()])
 		>> (child: own Child) {
-			notification(q,@process.SIGINT);
+			notification(q,@process.sigint);
 			observe(q,child,false);
 			finished(child,255);
 			observe(q,child,false);

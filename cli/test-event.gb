@@ -11,19 +11,19 @@ step = (q: var @event.Loop, ms: Int32): Int64 {
 		| Closed { Int64(-6) } | OutOfMemory { Int64(-7) }
 };
 again = (q: var @event.Loop): Int64 {
-	@event.rearm(q,PollRead,0.0) >> Int64 { $ } | Error { Int64(-1) }
+	@event.rearm(q,pollRead,0.0) >> Int64 { $ } | Error { Int64(-1) }
 };
 empty = (q: @event.Loop) {
 	expect(@event.count(q) == 0 && @event.bytes(q) == 0 && @event.slot(q) == -1)
 };
 cycle = (q: var @event.Loop) {
-	id = add(q,'clock',10,0.0,PollRead);
+	id = add(q,'clock',10,0.0,pollRead);
 	expect(id > Int64(0));
 	expect(step(q,99) == Int64(-3));
 	expect(step(q,81) == Int64(-3));
 	expect(@event.cancel(q,id));
 	expect(!@event.cancel(q,id));
-	expect(step(q,99) == id && @event.flags(q) == @event.Cancelled);
+	expect(step(q,99) == id && @event.flags(q) == @event.cancelled);
 	expect(again(q) == Int64(-1));
 	@event.release(q);
 	empty(q)
@@ -31,29 +31,29 @@ cycle = (q: var @event.Loop) {
 closed = (q: var @event.Loop, cancel: Bool) {
 	terminal = @fs.tryLock('ready') >> (h: own NativeHandle) {
 		expect(close(h) >> Int32 { true } | Error { false });
-		next @event.submit(q,h,PollRead,cancel ? 0.0 : 1000.0,0) >> Int64 { $ } | Error { Int64(-1) }
+		next @event.submit(q,h,pollRead,cancel ? 0.0 : 1000.0,0) >> Int64 { $ } | Error { Int64(-1) }
 	} | Error { Int64(-1) };
-	ready = add(q,'ready',0,0.0,PollRead);
+	ready = add(q,'ready',0,0.0,pollRead);
 	expect(!cancel || @event.cancel(q,terminal));
 	expect(step(q,99) == Int64(-6));
 	expect(step(q,99) == terminal);
-	expect(@event.flags(q) == (cancel ? @event.Cancelled : @event.Timeout));
+	expect(@event.flags(q) == (cancel ? @event.cancelled : @event.timeout));
 	@event.release(q);
-	expect(step(q,0) == ready && (@event.flags(q) & PollRead) != 0);
+	expect(step(q,0) == ready && (@event.flags(q) & pollRead) != 0);
 	@event.release(q);
 	empty(q)
 };
 fair = (q: var @event.Loop, cancel: Bool) {
 	deadline = cancel ? 0.0 : 1000.0;
-	terminal = add(q,'stall',0,deadline,PollRead);
-	ready = add(q,'ready',0,0.0,PollRead);
+	terminal = add(q,'stall',0,deadline,pollRead);
+	ready = add(q,'ready',0,0.0,pollRead);
 	expect(!cancel || @event.cancel(q,terminal));
 	expect(step(q,99) == terminal);
-	expect(@event.flags(q) == (cancel ? @event.Cancelled : @event.Timeout));
+	expect(@event.flags(q) == (cancel ? @event.cancelled : @event.timeout));
 	@event.release(q);
-	replacement = add(q,'stall',0,deadline,PollRead);
+	replacement = add(q,'stall',0,deadline,pollRead);
 	expect(!cancel || @event.cancel(q,replacement));
-	expect(step(q,99) == ready && (@event.flags(q) & PollRead) != 0);
+	expect(step(q,99) == ready && (@event.flags(q) & pollRead) != 0);
 	@event.release(q);
 	expect(step(q,99) == replacement);
 	@event.release(q);
@@ -63,39 +63,39 @@ invalid = (q: var @event.Loop, mask: Int32, deadline: Float64): Bool {
 	@event.rearm(q,mask,deadline) >> InvalidRange { true } | Int64 { false } | Busy { false } | Closed { false }
 };
 retry = (q: var @event.Loop) {
-	expect(invalid(q,PollRead,0.0));
-	id = add(q,'ready',1,1001.0,PollRead);
+	expect(invalid(q,pollRead,0.0));
+	id = add(q,'ready',1,1001.0,pollRead);
 	expect(step(q,0) == id);
-	expect(invalid(q,0,0.0) && invalid(q,-1,0.0) && invalid(q,PollRead | PollError,0.0));
-	expect(invalid(q,PollWrite,-1.0));
-	expect(step(q,0) == Int64(-1) && @event.slot(q) == 0 && @event.flags(q) == (PollRead | PollHangup));
-	expect(get(q.entries,0).events == PollRead);
+	expect(invalid(q,0,0.0) && invalid(q,-1,0.0) && invalid(q,pollRead | pollError,0.0));
+	expect(invalid(q,pollWrite,-1.0));
+	expect(step(q,0) == Int64(-1) && @event.slot(q) == 0 && @event.flags(q) == (pollRead | pollHangup));
+	expect(get(q.entries,0).events == pollRead);
 	renewed = again(q);
 	expect(renewed == id + Int64(1) && @event.count(q) == 1 && @event.bytes(q) == 1);
-	expect(add(q,'ready',0,0.0,PollRead) == Int64(-1));
+	expect(add(q,'ready',0,0.0,pollRead) == Int64(-1));
 	expect(step(q,2) == Int64(-4));
 	expect(step(q,0) == renewed);
 	@event.shutdown(q);
-	expect(@event.rearm(q,PollWrite,0.0) >> Closed { true } | Int64 { false } | InvalidRange { false } | Busy { false });
+	expect(@event.rearm(q,pollWrite,0.0) >> Closed { true } | Int64 { false } | InvalidRange { false } | Busy { false });
 	@event.release(q);
 	empty(q)
 };
 timers = (q: var @event.Loop) {
-	id = add(q,'ready',1,0.0,PollRead);
+	id = add(q,'ready',1,0.0,pollRead);
 	expect(step(q,0) == id);
-	nextId = @event.rearm(q,PollWrite,1000.0) >> Int64 { $ } | Error { Int64(-1) };
+	nextId = @event.rearm(q,pollWrite,1000.0) >> Int64 { $ } | Error { Int64(-1) };
 	expect(nextId > id);
-	expect(step(q,99) == nextId && @event.flags(q) == @event.Timeout);
-	expect(invalid(q,PollRead,0.0));
+	expect(step(q,99) == nextId && @event.flags(q) == @event.timeout);
+	expect(invalid(q,pollRead,0.0));
 	@event.release(q);
 	empty(q)
 };
 rotate = (q: var @event.Loop) {
-	a = add(q,'ready',3,0.0,PollRead);
-	b = add(q,'ready',3,0.0,PollRead);
-	c = add(q,'ready',4,0.0,PollRead);
+	a = add(q,'ready',3,0.0,pollRead);
+	b = add(q,'ready',3,0.0,pollRead);
+	c = add(q,'ready',4,0.0,pollRead);
 	expect(step(q,0) == a);
-	expect(add(q,'ready',0,0.0,PollRead) == Int64(-1));
+	expect(add(q,'ready',0,0.0,pollRead) == Int64(-1));
 	d = again(q);
 	expect(step(q,99) == b);
 	e = again(q);
@@ -103,7 +103,7 @@ rotate = (q: var @event.Loop) {
 	f = again(q);
 	expect(step(q,0) == e);
 	@event.release(q);
-	g = add(q,'stall',3,0.0,PollRead);
+	g = add(q,'stall',3,0.0,pollRead);
 	expect(!@event.cancel(q,e));
 	expect(step(q,99) == f);
 	@event.release(q);
@@ -111,58 +111,58 @@ rotate = (q: var @event.Loop) {
 	@event.release(q);
 	expect(step(q,0) == Int64(0));
 	expect(@event.cancel(q,g));
-	expect(step(q,99) == g && @event.flags(q) == @event.Cancelled);
+	expect(step(q,99) == g && @event.flags(q) == @event.cancelled);
 	@event.release(q);
 	empty(q)
 };
 run = (q: var @event.Loop) {
 	expect(step(q,-1) == Int64(-2));
-	expect(add(q,'ready',-1,0.0,PollRead) == Int64(-2));
-	expect(add(q,'ready',0,-1.0,PollRead) == Int64(-2));
+	expect(add(q,'ready',-1,0.0,pollRead) == Int64(-2));
+	expect(add(q,'ready',0,-1.0,pollRead) == Int64(-2));
 	expect(add(q,'ready',0,0.0,8) == Int64(-2));
 	empty(q);
-	a = add(q,'stall',3,0.0,PollRead);
+	a = add(q,'stall',3,0.0,pollRead);
 	expect(step(q,0) == Int64(0));
-	b = add(q,'ready',7,0.0,PollRead);
-	expect(add(q,'ready',1,0.0,PollRead) == Int64(-1));
-	expect(add(q,'ready',2147483647,0.0,PollRead) == Int64(-2));
-	c = add(q,'ready',0,1010.0,PollRead);
-	expect(add(q,'ready',0,0.0,PollRead) == Int64(-1));
+	b = add(q,'ready',7,0.0,pollRead);
+	expect(add(q,'ready',1,0.0,pollRead) == Int64(-1));
+	expect(add(q,'ready',2147483647,0.0,pollRead) == Int64(-2));
+	c = add(q,'ready',0,1010.0,pollRead);
+	expect(add(q,'ready',0,0.0,pollRead) == Int64(-1));
 	expect(step(q,2) == Int64(-4));
 	expect(step(q,3) == Int64(-3));
 	expect(step(q,99) == b);
-	expect(@event.flags(q) == (PollRead | PollHangup));
+	expect(@event.flags(q) == (pollRead | pollHangup));
 	expect(step(q,99) == Int64(-1));
 	expect(@event.count(q) == 3 && @event.bytes(q) == 10);
 	d = again(q);
 	expect(d > c && !@event.cancel(q,b));
-	expect(add(q,'expire',0,0.0,PollRead) == Int64(-1));
-	expect(step(q,99) == c && @event.flags(q) == @event.Timeout);
+	expect(add(q,'expire',0,0.0,pollRead) == Int64(-1));
+	expect(step(q,99) == c && @event.flags(q) == @event.timeout);
 	@event.release(q);
-	e = add(q,'ready',0,0.0,PollRead);
+	e = add(q,'ready',0,0.0,pollRead);
 	expect(step(q,0) == e);
 	expect(@event.cancel(q,d));
 	@event.release(q);
-	f = add(q,'stall',0,1015.0,PollRead);
-	expect(step(q,99) == d && @event.flags(q) == @event.Cancelled);
+	f = add(q,'stall',0,1015.0,pollRead);
+	expect(step(q,99) == d && @event.flags(q) == @event.cancelled);
 	@event.release(q);
-	expect(step(q,99) == f && @event.flags(q) == @event.Timeout);
+	expect(step(q,99) == f && @event.flags(q) == @event.timeout);
 	@event.release(q);
 	expect(@event.cancel(q,a));
 	expect(step(q,99) == a);
 	@event.release(q);
 	empty(q);
 	loop >> (i: Int32) { i >= 100 ? break; cycle(q) };
-	g = add(q,'stall',10,0.0,PollRead);
-	h = add(q,'stall',0,0.0,PollRead);
+	g = add(q,'stall',10,0.0,pollRead);
+	h = add(q,'stall',0,0.0,pollRead);
 	@event.shutdown(q);
-	expect(add(q,'ready',0,0.0,PollRead) == Int64(-3));
+	expect(add(q,'ready',0,0.0,pollRead) == Int64(-3));
 	first = step(q,99);
-	expect(@event.flags(q) == @event.Cancelled);
+	expect(@event.flags(q) == @event.cancelled);
 	@event.release(q);
 	second = step(q,99);
 	expect((first == g && second == h) || (first == h && second == g));
-	expect(@event.flags(q) == @event.Cancelled);
+	expect(@event.flags(q) == @event.cancelled);
 	@event.release(q);
 	expect(step(q,99) == Int64(0));
 	empty(q);

@@ -1,6 +1,6 @@
 (monotonicMilliseconds) = @.time;
-(Loop, slot, flags, submit, release, rearm, Timeout, Cancelled) = @.event;
-(readInto, writeFrom, PollRead, PollWrite) = @.index;
+(Loop, slot, flags, submit, release, rearm, timeout, cancelled) = @.event;
+(readInto, writeFrom, pollRead, pollWrite) = @.index;
 
 export type Server = [
 	data: Buffer<Uint8>, used: Buffer<Int32>, phase: Buffer<Int32>, owners: Buffer<Int64>,
@@ -22,7 +22,7 @@ export create = (slots: Int32, maxHeader: Int32, maxResponse: Int32, timeoutMs: 
 type Admission = Int64 | InvalidRange | Busy | Closed | Unsupported | IoError;
 export admit = (s: Server, q: var Loop, peer: own NativeHandle): own Admission {
 	capacity(q.entries) > capacity(s.used) ? InvalidRange() :
-		(monotonicMilliseconds() >> Float64 { submit(q,peer,PollRead,$ + Float64(s.timeout),s.stride) }
+		(monotonicMilliseconds() >> Float64 { submit(q,peer,pollRead,$ + Float64(s.timeout),s.stride) }
 			| Unsupported { Unsupported() } | IoError { IoError() })
 };
 
@@ -196,7 +196,7 @@ parse = (s: var Server, q: var Loop, i: Int32, base: Int32, end: Int32): own Req
 received = (s: var Server, q: var Loop, i: Int32, base: Int32, old: Int32, n: Int32): own Result {
 	end = boundary(s.data,base + (old < 3 ? 3 : old),base + old + n);
 	set(s.used,i,old + n);
-	next end != 0 ? parse(s,q,i,base,end) : old + n >= s.limit ? reject(s,q,InvalidRange()) : again(s,q,PollRead)
+	next end != 0 ? parse(s,q,i,base,end) : old + n >= s.limit ? reject(s,q,InvalidRange()) : again(s,q,pollRead)
 };
 complete = (s: var Server, q: var Loop, n: Int32): own Complete {
 	finish(s,q);
@@ -205,7 +205,7 @@ complete = (s: var Server, q: var Loop, n: Int32): own Complete {
 sent = (s: var Server, q: var Loop, offset: Int32, n: Int32): own Result {
 	set(s.phase,slot(q),offset + n + 1);
 	next offset + n == get(s.used,slot(q)) ? complete(s,q,offset + n)
-		: n == 0 ? reject(s,q,IoError()) : again(s,q,PollWrite)
+		: n == 0 ? reject(s,q,IoError()) : again(s,q,pollWrite)
 };
 transferBytes = (h: PollHandle, b: var Buffer<Uint8>, base: Int32, used: Int32, phase: Int32, limit: Int32): own Int32 | EndOfFile | WouldBlock | Interrupted | Closed | IoError | InvalidRange | Unsupported {
 	h >> NativeHandle { phase == 0 ? readInto($,b,base + used,limit - used) : writeFrom($,b,base + phase - 1,used - phase + 1) }
@@ -214,8 +214,8 @@ transferBytes = (h: PollHandle, b: var Buffer<Uint8>, base: Int32, used: Int32, 
 drive = (s: var Server, q: var Loop, i: Int32, base: Int32, used: Int32, phase: Int32): own Result {
 	transferBytes(get(q.entries,i).handle,s.data,base,used,phase,s.limit)
 		>> Int32 { phase == 0 ? received(s,q,i,base,used,$) : sent(s,q,phase - 1,$) }
-		| WouldBlock { again(s,q,phase == 0 ? PollRead : PollWrite) }
-		| Interrupted { again(s,q,phase == 0 ? PollRead : PollWrite) }
+		| WouldBlock { again(s,q,phase == 0 ? pollRead : pollWrite) }
+		| Interrupted { again(s,q,phase == 0 ? pollRead : pollWrite) }
 		| EndOfFile { reject(s,q,Closed()) } | Closed { reject(s,q,Closed()) }
 		| InvalidRange { reject(s,q,InvalidRange()) } | Unsupported { reject(s,q,Unsupported()) }
 		| IoError { reject(s,q,IoError()) }
@@ -229,7 +229,7 @@ advance = (s: var Server, q: var Loop, i: Int32): own Result {
 };
 export step = (s: var Server, q: var Loop): own Result {
 	slot(q) >> (i: Int32): own Result {
-		i < 0 || i >= capacity(s.used) ? InvalidRange() : flags(q) == Timeout || flags(q) == Cancelled ? reject(s,q,Closed())
+		i < 0 || i >= capacity(s.used) ? InvalidRange() : flags(q) == timeout || flags(q) == cancelled ? reject(s,q,Closed())
 			: advance(s,q,i)
 	}
 };
@@ -272,7 +272,7 @@ ready = (s: Server, q: Loop, i: Int32): Bool {
 
 send = (s: var Server, q: var Loop, i: Int32, status: Int32, contentType: Buffer<Uint8>, body: Buffer<Uint8>, now: Float64): own Progress {
 	frame(s,i,status,contentType,body);
-	next resume(s,q,PollWrite,now + Float64(s.timeout))
+	next resume(s,q,pollWrite,now + Float64(s.timeout))
 };
 export respond = (s: var Server, q: var Loop, status: Int32, contentType: Buffer<Uint8>, body: Buffer<Uint8>): own Progress {
 	!ready(s,q,slot(q)) ? InvalidRange() :

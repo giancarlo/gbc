@@ -25,24 +25,24 @@ ready = (q: var @event.Loop): Int64 {
 };
 duplex = (q: var @event.Loop, input: Int64) {
 	i = @event.slot(q);
-	w = renew(q,PollWrite);
+	w = renew(q,pollWrite);
 	expect(w > input && !@event.cancel(q,input));
 	expect(@event.slot(q) == -1 && @event.flags(q) == 0);
-	expect(ready(q) == w && @event.slot(q) == i && @event.flags(q) == PollWrite);
-	r = renew(q,PollRead);
+	expect(ready(q) == w && @event.slot(q) == i && @event.flags(q) == pollWrite);
+	r = renew(q,pollRead);
 	expect(r > w && !@event.cancel(q,w));
 	expect(ready(q) == Int64(0));
 	get(q.entries,i).handle >> NativeHandle {
 		expect(writeFrom($,Buffer<Uint8>(1),0,1) >> Int32 { $ == 1 } | Error { false }); done
 	} | Listener { 'listener' >> out } | Pending { 'pending' >> out };
-	expect(ready(q) == r && @event.slot(q) == i && @event.flags(q) == PollRead);
-	both = renew(q,PollRead | PollWrite);
-	expect(both > r && ready(q) == both && @event.flags(q) == (PollRead | PollWrite))
+	expect(ready(q) == r && @event.slot(q) == i && @event.flags(q) == pollRead);
+	both = renew(q,pollRead | pollWrite);
+	expect(both > r && ready(q) == both && @event.flags(q) == (pollRead | pollWrite))
 };
 run = (q: var @event.Loop, l: own Listener, p: Int32) {
-	server = submit(q,l,PollRead);
-	client = @tcp.connect('127.0.0.1',p) >> (h: own Pending) { submit(q,h,PollWrite) } | Error { Int64(-1) };
-	input = @fs.tryLock('input') >> (h: own NativeHandle) { submit(q,h,PollRead) } | Error { Int64(-1) };
+	server = submit(q,l,pollRead);
+	client = @tcp.connect('127.0.0.1',p) >> (h: own Pending) { submit(q,h,pollWrite) } | Error { Int64(-1) };
+	input = @fs.tryLock('input') >> (h: own NativeHandle) { submit(q,h,pollRead) } | Error { Int64(-1) };
 	loop >> (i: Int32) {
 		i >= 3 ? break;
 		@event.step(q,2000) >> Int64 {

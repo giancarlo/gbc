@@ -24,6 +24,16 @@ import type {
 } from './symbol-table.js';
 import type { ModuleLoader } from './parser.js';
 
+export function valueName(api: ParserApi<ScannerToken>, ident: Token<'ident'>) {
+	const name = text(ident);
+	if (!/^[a-z]/.test(name))
+		throw api.error(
+			`Value name "${name}" must start with a lowercase letter`,
+			ident,
+		);
+	return name;
+}
+
 export function parseType(
 	api: ParserApi<ScannerToken>,
 	symbolTable: TypesSymbolTable,
@@ -376,7 +386,7 @@ export function parseType(
 				label,
 				symbol: {
 					kind: 'variable',
-					name: labelTok ? text(labelTok) : '',
+					name: labelTok ? valueName(api, labelTok) : '',
 					flags: 0,
 					ownership,
 					type: nodeType(type),

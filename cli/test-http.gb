@@ -1,5 +1,5 @@
 fail = (): Void { runtime.exit(1) };
-Size = 4194560;
+size = 4194560;
 type Accepted = NativeHandle | Closed | WouldBlock | Interrupted | IoError | OutOfMemory | Unsupported;
 accept = (h: PollHandle): own Accepted {
 	h >> (l: Listener): own Accepted { @socket.accept(l) } | NativeHandle { Closed() } | Pending { Closed() }
@@ -9,7 +9,7 @@ listen = (s: @http.Server, q: var @event.Loop) {
 		@http.admit(s,q,peer) >> Int64 { 'admit:' >> out } | Busy { 'full:' >> out }
 			| Closed { fail() } | Unsupported { fail() } | IoError { fail() } | InvalidRange { fail() }; done
 	} | Error { fail() };
-	@event.rearm(q,PollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
+	@event.rearm(q,pollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
 };
 respond = (s: var @http.Server, q: var @event.Loop, size: Int32, cancel: Bool) {
 	mime = Buffer<Uint8>(10);
@@ -33,7 +33,7 @@ upgrade = (s: var @http.Server, q: var @event.Loop) {
 	@event.release(q)
 };
 dispatch = (s: var @http.Server, q: var @event.Loop) {
-	(@event.flags(q) == @event.Timeout ? 'timeout:' : @event.flags(q) == @event.Cancelled ? 'cancel:' : '') >> out;
+	(@event.flags(q) == @event.timeout ? 'timeout:' : @event.flags(q) == @event.cancelled ? 'cancel:' : '') >> out;
 	probe = Buffer<Uint8>(1);
 	set(probe,0,Uint8(65));
 	@http.respond(s,q,200,probe,probe) >> InvalidRange { '' >> out } | (p: @http.InProgress) { p.id >> out; fail() }
@@ -57,7 +57,7 @@ report = (q: @event.Loop) {
 	stdout(line) >> Int32 { $ != 1 ? fail() } | Error { fail() }
 };
 serve = (s: var @http.Server, q: var @event.Loop, listener: own Listener, port: Int32) {
-	@event.submit(q,listener,PollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
+	@event.submit(q,listener,pollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
 	port >> out;
 	':' >> out;
 	report(q);
@@ -76,8 +76,8 @@ main {
 	@tcp.listen('127.0.0.1',0,8) >> (listener: own Listener) {
 		port = @tcp.localPort(listener) >> Int32 { $ } | Error { -1 };
 		port < 1 ? fail();
-		@event.create(4,Size * 2) >> (q: own @event.Loop) {
-			@http.create(4,256,Size,1000) >> (s: own @http.Server) { serve(s,q,listener,port); done } | Error { fail() }; done
+		@event.create(4,size * 2) >> (q: own @event.Loop) {
+			@http.create(4,256,size,1000) >> (s: own @http.Server) { serve(s,q,listener,port); done } | Error { fail() }; done
 		} | Error { fail() }; done
 	} | Unsupported { 'Unsupported' >> out } | IoError { fail() }
 		| InvalidRange { fail() } | OutOfMemory { fail() }

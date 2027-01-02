@@ -17,7 +17,7 @@ wait = (b: var Buffer<PollEntry>): Int32 {
 };
 start = (b: var Buffer<PollEntry>, p: Int32) {
 	@tcp.connect('127.0.0.1',p) >> (h: own Pending) {
-		set(b,1,[handle=h,events=PollWrite,ready=0]); done
+		set(b,1,[handle=h,events=pollWrite,ready=0]); done
 	} | Error { 'start' >> out }
 };
 declined = (p: Int32) {
@@ -63,15 +63,15 @@ pressure = (b: var Buffer<PollEntry>, client: own NativeHandle) {
 	sent = send(client);
 	expect(sent > 4 && sent < 1048576);
 	w = Buffer<PollEntry>(1);
-	set(w,0,[handle=client,events=PollWrite,ready=0]);
+	set(w,0,[handle=client,events=pollWrite,ready=0]);
 	start(b,get(b,0).handle >> Listener { port($) } | Pending { 0 } | NativeHandle { 0 });
 	get(b,0).handle >> Listener {
 		@socket.accept($) >> (h: own NativeHandle) {
-			set(b,3,[handle=h,events=PollRead,ready=0]); done
+			set(b,3,[handle=h,events=pollRead,ready=0]); done
 		} | Error { 'stalled' >> out }
 	} | Pending { 'wrong' >> out } | NativeHandle { 'wrong' >> out };
 	expect(wait(b) >= 2);
-	expect((get(b,3).ready & PollRead) != 0);
+	expect((get(b,3).ready & pollRead) != 0);
 	get(b,2).handle >> NativeHandle { byte = Buffer<Uint8>(1); expect(readInto($,byte,0,1) >> Int32 { $ == 1 } | Error { false }); done }
 		| Listener { 'wrong' >> out } | Pending { 'wrong' >> out };
 	get(b,1).handle >> Pending {
@@ -91,9 +91,9 @@ mixed = (l: own Listener) {
 	expect(accept(l) == -6);
 	expect(accept(l) == -5);
 	start(b,port(l));
-	set(b,0,[handle=l,events=PollRead,ready=0]);
+	set(b,0,[handle=l,events=pollRead,ready=0]);
 	@fs.tryLock('pipe') >> (pipe: own NativeHandle) {
-		set(b,2,[handle=pipe,events=PollRead,ready=0]); done
+		set(b,2,[handle=pipe,events=pollRead,ready=0]); done
 	} | Error { 'pipe' >> out };
 	get(b,1).handle >> Pending { expect(finish($) == -5); done } | Listener { 'wrong' >> out } | NativeHandle { 'wrong' >> out };
 	expect(wait(b) == 3);

@@ -1,7 +1,7 @@
 (Server, Request, header, headerCount, upgrade) = @.http;
 (Loop, slot, flags, rearm, release) = @.event;
 (monotonicMilliseconds) = @.time;
-(utf8PrefixEnd, readInto, writeFrom, PollRead, PollWrite) = @.index;
+(utf8PrefixEnd, readInto, writeFrom, pollRead, pollWrite) = @.index;
 
 alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 code = (s: String, i: Int32): Int32 { Int32(get(s,i)) };
@@ -86,40 +86,40 @@ type Failure = InvalidRange | Closed | IoError | Unsupported | Busy;
 export type Ready = [index: Int32];
 type Result = Ready | Open | Message | Progress | Complete | Failure;
 
-Phase = 0;
-Start = 1;
-End = 2;
-Offset = 3;
-Size = 4;
-Kind = 5;
-Used = 6;
-Status = 7;
-Validated = 8;
-Fields = 9;
+phaseIndex = 0;
+startIndex = 1;
+endIndex = 2;
+offsetIndex = 3;
+sizeIndex = 4;
+kindIndex = 5;
+usedIndex = 6;
+statusIndex = 7;
+validatedIndex = 8;
+fieldsIndex = 9;
 
-Handshake = 1;
-Connected = 2;
-Closing = 3;
-Finishing = 4;
+handshakePhase = 1;
+connectedPhase = 2;
+closingPhase = 3;
+finishingPhase = 4;
 
 make = (slots: Int32, input: Int32, frame: Int32, message: Int32, timeout: Int32): own Sessions | InvalidRange {
 	(Int64(input) + Int64(message) + Int64(max(frame + 10,129))) >> (size: Int64): own Sessions | InvalidRange {
 	size * Int64(slots) > Int64(2147483639) ? InvalidRange() :
-		Sessions([data=Buffer<Uint8>(Int32(size) * slots),state=Buffer<Int32>(slots * Fields),
+		Sessions([data=Buffer<Uint8>(Int32(size) * slots),state=Buffer<Int32>(slots * fieldsIndex),
 			deadlines=Buffer<Float64>(slots),owners=Buffer<Int64>(slots),stride=Int32(size),input=input,frame=frame,message=message,timeout=timeout]) }
 };
 export create = (slots: Int32, maxHeader: Int32, maxFrame: Int32, maxMessage: Int32, timeoutMs: Int32): own Sessions | InvalidRange {
-	slots <= 0 || slots > 536870909 / Fields || maxHeader <= 0 || maxFrame <= 0 || maxFrame > 2147483633 || maxMessage <= 0 || timeoutMs <= 0
+	slots <= 0 || slots > 536870909 / fieldsIndex || maxHeader <= 0 || maxFrame <= 0 || maxFrame > 2147483633 || maxMessage <= 0 || timeoutMs <= 0
 		? InvalidRange() : make(slots,max(maxHeader,max(139,maxFrame + 14)),maxFrame,maxMessage,timeoutMs)
 };
-read = (s: Sessions, i: Int32, field: Int32): Int32 { get(s.state,i * Fields + field) };
-save = (s: var Sessions, i: Int32, field: Int32, value: Int32) { set(s.state,i * Fields + field,value) };
+read = (s: Sessions, i: Int32, field: Int32): Int32 { get(s.state,i * fieldsIndex + field) };
+save = (s: var Sessions, i: Int32, field: Int32, value: Int32) { set(s.state,i * fieldsIndex + field,value) };
 output = (s: Sessions, i: Int32): Int32 { i * s.stride + s.input + s.message };
 export active = (s: Sessions, q: Loop): Bool {
-	slot(q) >= 0 && slot(q) < capacity(s.deadlines) && get(s.owners,slot(q)) == get(q.admissions,slot(q)) && read(s,slot(q),Phase) != 0
+	slot(q) >= 0 && slot(q) < capacity(s.deadlines) && get(s.owners,slot(q)) == get(q.admissions,slot(q)) && read(s,slot(q),phaseIndex) != 0
 };
 reset = (s: var Sessions, i: Int32) {
-	loop >> (j: Int32) { j >= Fields ? break; save(s,i,j,0) }
+	loop >> (j: Int32) { j >= fieldsIndex ? break; save(s,i,j,0) }
 };
 clear = (s: var Sessions, q: var Loop) {
 	set(s.owners,slot(q),Int64(0));
@@ -139,11 +139,11 @@ begin = (s: var Sessions, q: var Loop, nonce: String, tail: Buffer<Uint8>, i: In
 	loop >> (j: Int32) { j >= length(tail) ? break; set(s.data,base + j,get(tail,j)) };
 	reset(s,i);
 	set(s.owners,i,get(q.admissions,i));
-	save(s,i,Phase,Handshake);
-	save(s,i,End,length(tail));
+	save(s,i,phaseIndex,handshakePhase);
+	save(s,i,endIndex,length(tail));
 	set(s.deadlines,i,deadline);
-	response(s.data,dest,nonce) >> Int32 { save(s,i,Size,$) };
-	next waitFor(s,q,PollWrite,deadline)
+	response(s.data,dest,nonce) >> Int32 { save(s,i,sizeIndex,$) };
+	next waitFor(s,q,pollWrite,deadline)
 };
 discard = (q: var Loop): own InvalidRange { release(q); next InvalidRange() };
 
@@ -164,7 +164,7 @@ putPair = (b: var Buffer<Uint8>, dest: Int32, n: Int32) {
 headerSize = (n: Int32): Int32 { n < 126 ? 2 : n < 65536 ? 4 : 10 };
 frame = (s: var Sessions, i: Int32, op: Int32, n: Int32) {
 	dest = output(s,i);
-	save(s,i,Size,n + headerSize(n));
+	save(s,i,sizeIndex,n + headerSize(n));
 	put(s.data,dest,128 + op);
 	put(s.data,dest + 1,n < 126 ? n : n < 65536 ? 126 : 127);
 	n >> Int32 { $ >= 65536 ? (putPair(s.data,dest + 2,0),putPair(s.data,dest + 4,0),putPair(s.data,dest + 6,n :> 16)) };
@@ -178,21 +178,21 @@ enqueue = (s: var Sessions, i: Int32, op: Int32, b: Buffer<Uint8>): Int32 {
 };
 type Queued = Int32 | Busy | InvalidRange | Closed;
 export send = (s: var Sessions, q: Loop, binary: Bool, b: Buffer<Uint8>): own Queued {
-	!active(s,q) || read(s,slot(q),Phase) != Connected ? Closed()
-	: read(s,slot(q),Size) != 0 ? Busy()
+	!active(s,q) || read(s,slot(q),phaseIndex) != connectedPhase ? Closed()
+	: read(s,slot(q),sizeIndex) != 0 ? Busy()
 	: length(b) > s.frame || length(b) > s.message || (!binary && !utf8(b,0,length(b))) ? InvalidRange()
 	: enqueue(s,slot(q),binary ? 2 : 1,b)
 };
 startClose = (s: var Sessions, i: Int32): Int32 {
 	dest = output(s,i);
-	save(s,i,Phase,Closing);
+	save(s,i,phaseIndex,closingPhase);
 	frame(s,i,8,s.frame < 2 ? 0 : 2);
 	s.frame >> Int32 { $ >= 2 ? putPair(s.data,dest + 2,1000) };
 	next s.frame < 2 ? 0 : 1000
 };
 export close = (s: var Sessions, q: Loop): own Queued {
-	!active(s,q) || read(s,slot(q),Phase) != Connected ? Closed()
-	: read(s,slot(q),Size) != 0 ? Busy() : startClose(s,slot(q))
+	!active(s,q) || read(s,slot(q),phaseIndex) != connectedPhase ? Closed()
+	: read(s,slot(q),sizeIndex) != 0 ? Busy() : startClose(s,slot(q))
 };
 
 complete = (s: var Sessions, q: var Loop, status: Int32): own Complete {
@@ -201,28 +201,28 @@ complete = (s: var Sessions, q: var Loop, status: Int32): own Complete {
 };
 ready = (i: Int32): own Ready { [index=i] };
 deliver = (s: var Sessions, i: Int32, kind: Int32, start: Int32, n: Int32, now: Float64): own Result {
-	save(s,i,Validated,0);
-	save(s,i,Used,0);
-	save(s,i,Kind,0);
-	next read(s,i,Phase) == Closing ? ready(i) : (now >> Float64: own Result {
+	save(s,i,validatedIndex,0);
+	save(s,i,usedIndex,0);
+	save(s,i,kindIndex,0);
+	next read(s,i,phaseIndex) == closingPhase ? ready(i) : (now >> Float64: own Result {
 		set(s.deadlines,i,$ + Float64(s.timeout));
 		next Message([binary=kind == 2,data=extract(s.data,start,n)])
 	})
 };
 validate = (s: var Sessions, q: var Loop, i: Int32, kind: Int32, start: Int32, n: Int32, fin: Bool, now: Float64): own Result {
-	(kind == 1 ? utf8PrefixEnd(s.data,start + read(s,i,Validated),start + n) : start + n) >> (stop: Int32): own Result {
+	(kind == 1 ? utf8PrefixEnd(s.data,start + read(s,i,validatedIndex),start + n) : start + n) >> (stop: Int32): own Result {
 		stop < 0 || (fin && stop != start + n) ? reject(s,q,InvalidRange())
 			: fin ? deliver(s,i,kind,start,n,now)
-			: (stop >> Int32: own Result { save(s,i,Validated,$ - start); next ready(i) })
+			: (stop >> Int32: own Result { save(s,i,validatedIndex,$ - start); next ready(i) })
 	}
 };
 append = (s: var Sessions, q: var Loop, i: Int32, op: Int32, fin: Bool, src: Int32, n: Int32, now: Float64): own Result {
 	start = i * s.stride + s.input;
-	used = read(s,i,Used);
-	kind = op == 0 ? read(s,i,Kind) : op;
+	used = read(s,i,usedIndex);
+	kind = op == 0 ? read(s,i,kindIndex) : op;
 	copy(s.data,start + used,src,n);
-	save(s,i,Used,used + n);
-	save(s,i,Kind,kind);
+	save(s,i,usedIndex,used + n);
+	save(s,i,kindIndex,kind);
 	next validate(s,q,i,kind,start,used + n,fin,now)
 };
 validStatus = (c: Int32): Bool {
@@ -230,20 +230,20 @@ validStatus = (c: Int32): Bool {
 };
 control = (s: var Sessions, i: Int32, op: Int32, src: Int32, n: Int32, status: Int32): own Ready {
 	dest = output(s,i);
-	op >> Int32 { $ == 8 ? (save(s,i,Phase,Finishing),save(s,i,Status,status)) };
+	op >> Int32 { $ == 8 ? (save(s,i,phaseIndex,finishingPhase),save(s,i,statusIndex,status)) };
 	frame(s,i,op,n);
 	copy(s.data,dest + 2,src,n);
 	next ready(i)
 };
 processFrame = (s: var Sessions, q: var Loop, i: Int32, op: Int32, fin: Bool, src: Int32, n: Int32, now: Float64): own Result {
-	save(s,i,Start,src + n - i * s.stride);
+	save(s,i,startIndex,src + n - i * s.stride);
 	loop >> (j: Int32) {
 		j >= n ? break;
 		put(s.data,src + j,byte(s.data,src + j) ^ byte(s.data,src - 4 + (j & 3)))
 	};
 	next op == 8 ? ((n >= 2 ? pair(s.data,src) : 0) >> (status: Int32): own Result {
 		n == 1 || (n >= 2 && (!validStatus(status) || !utf8(s.data,src + 2,src + n))) ? reject(s,q,InvalidRange())
-		: read(s,i,Phase) == Closing ? complete(s,q,status) : control(s,i,8,src,n,status)
+		: read(s,i,phaseIndex) == closingPhase ? complete(s,q,status) : control(s,i,8,src,n,status)
 	}) : op == 9 ? control(s,i,10,src,n,0) : op == 10 ? ready(i)
 	: fin && op != 0 ? validate(s,q,i,op,src,n,true,now) : append(s,q,i,op,fin,src,n,now)
 };
@@ -253,25 +253,25 @@ transferBytes = (h: PollHandle, b: var Buffer<Uint8>, offset: Int32, n: Int32, w
 		| Listener { InvalidRange() } | Pending { InvalidRange() }
 };
 sent = (s: var Sessions, q: var Loop, i: Int32, offset: Int32, phase: Int32, now: Float64): own Result {
-	save(s,i,Offset,offset);
-	next offset < read(s,i,Size) ? waitFor(s,q,PollWrite,get(s.deadlines,i)) :
+	save(s,i,offsetIndex,offset);
+	next offset < read(s,i,sizeIndex) ? waitFor(s,q,pollWrite,get(s.deadlines,i)) :
 		(offset >> Int32: own Result {
-			save(s,i,Offset,0);
-			save(s,i,Size,0);
-			next phase == Finishing ? complete(s,q,read(s,i,Status)) :
-				phase == Handshake ? (now >> Float64: own Result {
-					save(s,i,Phase,Connected);
+			save(s,i,offsetIndex,0);
+			save(s,i,sizeIndex,0);
+			next phase == finishingPhase ? complete(s,q,read(s,i,statusIndex)) :
+				phase == handshakePhase ? (now >> Float64: own Result {
+					save(s,i,phaseIndex,connectedPhase);
 					set(s.deadlines,i,$ + Float64(s.timeout));
 					next Open([index=i])
 				}) : ready(i)
 		})
 };
 io = (s: var Sessions, q: var Loop, i: Int32, dest: Int32, n: Int32, writing: Bool, now: Float64): own Result {
-	mask = writing ? PollWrite : PollRead;
+	mask = writing ? pollWrite : pollRead;
 	next transferBytes(get(q.entries,i).handle,s.data,dest,n,writing)
 		>> (count: Int32): own Result {
-			count == 0 ? reject(s,q,IoError()) : writing ? sent(s,q,i,read(s,i,Offset) + count,read(s,i,Phase),now)
-				: (count >> Int32: own Result { save(s,i,End,read(s,i,End) + $); next ready(i) })
+			count == 0 ? reject(s,q,IoError()) : writing ? sent(s,q,i,read(s,i,offsetIndex) + count,read(s,i,phaseIndex),now)
+				: (count >> Int32: own Result { save(s,i,endIndex,read(s,i,endIndex) + $); next ready(i) })
 		} | WouldBlock { waitFor(s,q,mask,get(s.deadlines,i)) } | Interrupted { waitFor(s,q,mask,get(s.deadlines,i)) }
 		| EndOfFile { reject(s,q,Closed()) } | Closed { reject(s,q,Closed()) }
 		| Unsupported { reject(s,q,Unsupported()) } | InvalidRange { reject(s,q,InvalidRange()) } | IoError { reject(s,q,IoError()) }
@@ -279,9 +279,9 @@ io = (s: var Sessions, q: var Loop, i: Int32, dest: Int32, n: Int32, writing: Bo
 more = (s: var Sessions, q: var Loop, i: Int32, src: Int32, n: Int32, needed: Int32, now: Float64): own Result {
 	base = i * s.stride;
 	src >> Int32 { $ != base && n > 0 ? copy(s.data,base,src,n) };
-	save(s,i,Start,0);
-	save(s,i,End,n);
-	next n == 0 && src != base ? waitFor(s,q,PollRead,get(s.deadlines,i)) : io(s,q,i,base + n,needed - n,false,now)
+	save(s,i,startIndex,0);
+	save(s,i,endIndex,n);
+	next n == 0 && src != base ? waitFor(s,q,pollRead,get(s.deadlines,i)) : io(s,q,i,base + n,needed - n,false,now)
 };
 sizeAt = (b: Buffer<Uint8>, start: Int32, field: Int32): Int32 {
 	field < 126 ? field : field == 126 ? (pair(b,start + 2) >= 126 ? pair(b,start + 2) : -1)
@@ -295,18 +295,18 @@ parse = (s: var Sessions, q: var Loop, i: Int32, src: Int32, available: Int32, n
 	len = field & 127;
 	head = len < 126 ? 2 : len == 126 ? 4 : 10;
 	next field < 128 || (first & 112) != 0 || (op > 2 && op < 8) || op > 10 ||
-		(op >= 8 ? first < 128 || len > 125 : (op == 0) != (read(s,i,Kind) != 0)) ? reject(s,q,InvalidRange())
+		(op >= 8 ? first < 128 || len > 125 : (op == 0) != (read(s,i,kindIndex) != 0)) ? reject(s,q,InvalidRange())
 		: available < head ? more(s,q,i,src,available,head,now) : (sizeAt(s.data,src,len) >> (n: Int32): own Result {
-			n < 0 || n > s.frame || (op < 8 && n > s.message - read(s,i,Used)) ? reject(s,q,InvalidRange())
+			n < 0 || n > s.frame || (op < 8 && n > s.message - read(s,i,usedIndex)) ? reject(s,q,InvalidRange())
 			: available - head - 4 < n ? more(s,q,i,src,available,head + 4 + n,now)
 			: processFrame(s,q,i,op,first >= 128,src + head + 4,n,now)
 		})
 };
 drive = (s: var Sessions, q: var Loop, i: Int32, now: Float64): own Result {
-	src = i * s.stride + read(s,i,Start);
-	available = read(s,i,End) - read(s,i,Start);
+	src = i * s.stride + read(s,i,startIndex);
+	available = read(s,i,endIndex) - read(s,i,startIndex);
 	next now >= get(s.deadlines,i) ? reject(s,q,Closed())
-		: read(s,i,Size) > 0 ? io(s,q,i,output(s,i) + read(s,i,Offset),read(s,i,Size) - read(s,i,Offset),true,now)
+		: read(s,i,sizeIndex) > 0 ? io(s,q,i,output(s,i) + read(s,i,offsetIndex),read(s,i,sizeIndex) - read(s,i,offsetIndex),true,now)
 		: available < 2 ? more(s,q,i,src,available,2,now) : parse(s,q,i,src,available,now)
 };
 export step = (s: var Sessions, q: var Loop): own Result {

@@ -8,7 +8,7 @@ wait = (b: var Buffer<PollEntry>): Int32 {
 };
 start = (b: var Buffer<PollEntry>, p: Int32) {
 	@tcp.connect('127.0.0.1',p) >> (h: own Pending) {
-		set(b,1,[handle=forward(h),events=PollWrite,ready=0]); done
+		set(b,1,[handle=forward(h),events=pollWrite,ready=0]); done
 	} | Error { 'start' >> out }
 };
 chunks = (h: NativeHandle): { ...own Buffer<Uint8> | EndOfFile | IoError } {
@@ -41,8 +41,8 @@ exchange = (client: NativeHandle, peer: NativeHandle) {
 cycle = (b: var Buffer<PollEntry>, p: Int32, first: Bool) {
 	start(b,p);
 	expect(wait(b) == 2);
-	expect((get(b,0).ready & PollRead) != 0);
-	expect((get(b,1).ready & PollWrite) != 0);
+	expect((get(b,0).ready & pollRead) != 0);
+	expect((get(b,1).ready & pollWrite) != 0);
 	get(b,1).handle >> Pending {
 		@tcp.finishConnect($) >> (client: own NativeHandle) {
 			get(b,0).handle >> Listener {
@@ -59,7 +59,7 @@ run = (l: own Listener, p: Int32) {
 	expect(p > 0);
 	@socket.accept(l) >> WouldBlock { expect(true) } | NativeHandle { expect(false) } | Closed { expect(false) } | Interrupted { expect(false) }
 		| Unsupported { expect(false) } | IoError { expect(false) } | OutOfMemory { expect(false) };
-	set(b,0,[handle=l,events=PollRead,ready=0]);
+	set(b,0,[handle=l,events=pollRead,ready=0]);
 	loop >> (i: Int32) { i >= 100 ? break; cycle(b,p,i == 0) };
 	'ok' >> out
 };

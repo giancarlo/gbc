@@ -1,15 +1,15 @@
 fail = (): Void { runtime.exit(1) };
-Clients = 2;
-Ok = 75;
-Locked = 66;
-Failed = 69;
+clients = 2;
+statusOk = 75;
+statusLocked = 66;
+statusFailed = 69;
 
 update = (data: Buffer<Uint8>): Int32 {
 	@fs.tryLock('data.lock') >> (lock: own NativeHandle) {
-		status = @fs.write('data',data) >> Int32 { $ == 1 ? Ok : Failed } | Error { Failed };
-		next close(lock) >> Int32 { status } | Error { Failed }
-	} | Busy { Locked } | IoError { Failed } | Unsupported { Failed }
-		| InvalidRange { Failed } | OutOfMemory { Failed }
+		status = @fs.write('data',data) >> Int32 { $ == 1 ? statusOk : statusFailed } | Error { statusFailed };
+		next close(lock) >> Int32 { status } | Error { statusFailed }
+	} | Busy { statusLocked } | IoError { statusFailed } | Unsupported { statusFailed }
+		| InvalidRange { statusFailed } | OutOfMemory { statusFailed }
 };
 
 reply = (peer: NativeHandle, data: var Buffer<Uint8>) {
@@ -26,12 +26,12 @@ receive = (peer: NativeHandle): Bool {
 };
 
 again = (q: var @event.Loop) {
-	@event.rearm(q,PollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
+	@event.rearm(q,pollRead,0.0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() }
 };
 
 admit = (q: var @event.Loop, peer: own NativeHandle) {
-	@event.submit(q,peer,PollRead,0.0,1) >> Int64 {
-		@event.bytes(q) > Clients ? (!@event.cancel(q,$) ? fail())
+	@event.submit(q,peer,pollRead,0.0,1) >> Int64 {
+		@event.bytes(q) > clients ? (!@event.cancel(q,$) ? fail())
 	} | Busy { 'full:' >> out } | Closed { fail() } | InvalidRange { fail() }
 };
 
@@ -60,12 +60,12 @@ report = (q: @event.Loop) {
 };
 
 complete = (q: var @event.Loop) {
-	@event.flags(q) == @event.Cancelled ? ('cancel:' >> out, @event.release(q)) : dispatch(q);
+	@event.flags(q) == @event.cancelled ? ('cancel:' >> out, @event.release(q)) : dispatch(q);
 	report(q)
 };
 
 serve = (q: var @event.Loop, listener: own Listener, port: Int32) {
-	@event.submit(q,listener,PollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
+	@event.submit(q,listener,pollRead,0.0,0) >> Int64 { $ <= Int64(0) ? fail() } | Error { fail() };
 	port >> out;
 	':' >> out;
 	report(q);
@@ -80,7 +80,7 @@ main {
 	@tcp.listen('127.0.0.1',0,8) >> (listener: own Listener) {
 		port = @tcp.localPort(listener) >> Int32 { $ } | Error { -1 };
 		port < 1 ? fail();
-		@event.create(Clients + 2,Clients + 1) >> (q: own @event.Loop) {
+		@event.create(clients + 2,clients + 1) >> (q: own @event.Loop) {
 			serve(q,listener,port); done
 		} | Error { fail() }; done
 	} | Unsupported { 'Unsupported' >> out } | IoError { fail() }

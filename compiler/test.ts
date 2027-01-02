@@ -3494,8 +3494,8 @@ set(record.values, 0, 7); length(record.text) + get(record.values, 0) >> out }`,
 	s.test('shared expression facts preserve context isolation and semantic emissions', (a: TestApi) => {
 		const program = Program();
 		const parsed = program.parse(`identity = <T>(value: T): T { value };
-echo = (Int32): Int32 { $ };
-forward = (Float64): Float64 { identity($) };
+echo = (value): Int32 { $ };
+forward = (value): Float64 { identity($) };
 emit = (n: Int32): Void { n >> out };
 apply = <T, U>(value: T, f: (T): U): U { f(value) };
 pair = <T>(value: T): { T, T } { next value; next value };
@@ -7360,7 +7360,7 @@ main { recursive(2) >> out; generic(2) >> out }`);
 		reject(`main {
 			@unix.listen('x',1) >> (l: own Listener) {
 				b = Buffer<PollEntry>(1);
-				set(b,0,[handle=l,events=PollRead,ready=0]);
+				set(b,0,[handle=l,events=pollRead,ready=0]);
 				@socket.accept(l) >> NativeHandle { 'bad' >> out } | Error { 'error' >> out }
 			} | Error { 'error' >> out }
 		}`, 'used after move');
@@ -9503,7 +9503,53 @@ main { apply(twice, 5) >> out }`,
 		);
 	});
 
-	h('Identifiers', ({ p }) => {
+	s.test('destructuring a legacy module validates the imported value name', (a: TestApi) => {
+		const parsed = Program().parse('(Timeout) = @legacy;', {
+			loader: {
+				load: () => ({
+					symbol: { kind: 'variable', name: 'legacy', flags: 0 },
+					exports: { Timeout: { kind: 'variable', name: 'Timeout', flags: 0 } },
+					types: {},
+				}),
+				setMap() {},
+			},
+		});
+		a.equal(parsed.errors[0]?.message, 'Value name "Timeout" must start with a lowercase letter');
+	});
+
+	h('Identifiers', ({ p, compileError, modules }) => {
+		for (const src of [
+			'Timeout = -1; main { Timeout >> out }',
+			'export Timeout = (): Int32 { 1 };',
+			'main { Timeout: Int32 = 1 }',
+			'f = (Timeout: Int32) { Timeout };',
+			'main { 1 >> (Timeout: Int32) { Timeout >> out } }',
+			'external Timeout: (): Int32;',
+			'external f: (Timeout: Int32): Int32;',
+			'Timeout = @event;',
+		])
+			compileError({
+				src,
+				expected: 'Value name "Timeout" must start with a lowercase letter',
+			});
+
+		modules({
+			files: {
+				'/lib.gb': 'export Timeout = -1;',
+				'/main.gb': 'lib = @.lib; main {}',
+			},
+			entry: '/main.gb',
+			errors: 'module "/lib.gb" line 1: Value name "Timeout" must start with a lowercase letter',
+		});
+		modules({
+			files: {
+				'/lib.gb': 'export type Delay = [ms: Int32]; export timeout = -1;',
+				'/main.gb': '(Delay, timeout) = @.lib; main { d: Delay = [ms = timeout]; d.ms >> out }',
+			},
+			entry: '/main.gb',
+			out: ['-1'],
+		});
+
 		p(
 			'Identifiers must begin with a letter and can include alphanumeric characters or underscores. Lowercase identifiers (`x`, `count`) name values; uppercase identifiers (`Int`, `Point`) name types.',
 			({ match, throws }) => {

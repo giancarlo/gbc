@@ -1,7 +1,7 @@
 expect = (ok: Bool) { ok >> Bool { !$ ? 'bad' } >> out };
 wait = (b: var Buffer<PollEntry>) {
 	expect(poll(b,3000) >> Int32 { $ > 0 } | Error { false });
-	expect((get(b,0).ready & PollRead) != 0)
+	expect((get(b,0).ready & pollRead) != 0)
 };
 send = (h: NativeHandle) {
 	b = Buffer<Uint8>(5);
@@ -14,7 +14,7 @@ send = (h: NativeHandle) {
 exchange = (stream: own NativeHandle) {
 	send(stream);
 	b = Buffer<PollEntry>(1);
-	set(b,0,[handle=stream,events=PollRead,ready=0]);
+	set(b,0,[handle=stream,events=pollRead,ready=0]);
 	wait(b);
 	get(b,0).handle >> NativeHandle {
 		bytes = Buffer<Uint8>(6);
@@ -27,9 +27,9 @@ exchange = (stream: own NativeHandle) {
 run = (l: own Listener) {
 	b = Buffer<PollEntry>(2);
 	@tcp.listen('127.0.0.1',0,1) >> (tcp: own Listener) {
-		set(b,1,[handle=tcp,events=PollRead,ready=0]); done
+		set(b,1,[handle=tcp,events=pollRead,ready=0]); done
 	} | Error { 'tcp' >> out };
-	set(b,0,[handle=l,events=PollRead,ready=0]);
+	set(b,0,[handle=l,events=pollRead,ready=0]);
 	@unix.connect('server') >> (h: own NativeHandle) { exchange(h) } | Error { 'connect' >> out };
 	loop >> (i: Int32) {
 		i == 2 ? break;

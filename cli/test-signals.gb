@@ -11,7 +11,7 @@ ordinary = () {
 receive = (q: var @event.Loop, id: Int64, signal: Int32) {
 	expect(id > Int64(0));
 	expect(@event.step(q,2000) >> Int64 { $ == id } | Error { false });
-	expect(@event.flags(q) == PollRead);
+	expect(@event.flags(q) == pollRead);
 	get(q.entries,@event.slot(q)).handle >> NativeHandle {
 		expect(@process.readSignal($) >> Int32 { $ == signal } | Error { false });
 		expect(@process.readSignal($) >> WouldBlock { true } | Int32 { false } | Closed { false }
@@ -19,13 +19,13 @@ receive = (q: var @event.Loop, id: Int64, signal: Int32) {
 	} | Pending { 'pending' >> out } | Listener { 'listener' >> out }
 };
 run = (q: var @event.Loop, h: own NativeHandle) {
-	id = @event.submit(q,h,PollRead,0.0,0) >> Int64 { $ } | Error { Int64(-1) };
+	id = @event.submit(q,h,pollRead,0.0,0) >> Int64 { $ } | Error { Int64(-1) };
 	@process.signals() >> NativeHandle { 'overlap' >> out } | Busy { expect(true) }
 		| IoError { 'io' >> out } | Unsupported { 'unsupported' >> out } | OutOfMemory { 'oom' >> out };
 	ordinary();
-	receive(q,id,@process.SIGINT);
-	nextId = @event.rearm(q,PollRead,0.0) >> Int64 { $ } | Error { Int64(-1) };
-	receive(q,nextId,@process.SIGTERM);
+	receive(q,id,@process.sigint);
+	nextId = @event.rearm(q,pollRead,0.0) >> Int64 { $ } | Error { Int64(-1) };
+	receive(q,nextId,@process.sigterm);
 	@event.release(q)
 };
 cycle = (q: var @event.Loop) {
@@ -35,7 +35,7 @@ cycle = (q: var @event.Loop) {
 			| Unsupported { false } | InvalidRange { false } | Interrupted { false } | IoError { false }); done
 	} | Error { 'close' >> out };
 	@process.signals() >> (h: own NativeHandle) {
-		expect(@event.submit(q,h,PollRead,0.0,1) >> Busy { true } | Int64 { false } | Closed { false } | InvalidRange { false }); done
+		expect(@event.submit(q,h,pollRead,0.0,1) >> Busy { true } | Int64 { false } | Closed { false } | InvalidRange { false }); done
 	} | Error { 'submit' >> out };
 	@process.signals() >> (h: own NativeHandle) { run(q,h); done } | Error { 'subscribe' >> out }
 };
