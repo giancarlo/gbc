@@ -95,6 +95,37 @@ function isVoidLiteralNode(node: Node | undefined): boolean {
 		node.symbol.type?.kind === 'type' && node.symbol.type.family === 'void';
 }
 
+function storedBlock(node: Node | undefined) {
+	const type = node?.kind === 'ident' ? node.symbol.type : undefined;
+	return type?.kind === 'type' && type.family === 'data' ? type : undefined;
+}
+
+function acceptsStoredRecord(first: Type | undefined, block: RecordShape) {
+	if (!first || canAssign(first, block)) return true;
+	if (first.kind !== 'type' || first.family !== 'data') return false;
+	const bindings = new Map<string, Type>();
+	unifyTypeParam(first, block, { has: name => name !== 'Unknown' }, bindings);
+	return bindings.size > 0 && canAssign(reduceType(first, bindings), block);
+}
+
+function storedArguments(node: Node, params: readonly Symbol[]) {
+	const block = storedBlock(node);
+	if (!block) return;
+	if (params.slice(1).every(p => p.definition?.kind === 'parameter' && p.definition.value) &&
+		acceptsStoredRecord(params[0]?.type, block)) return;
+	const keys = dataMemberKeys(block.members);
+	if (keys.some(isOpaqueSlot)) return;
+	const fields = keys.map((key, index): Node => {
+		const field: NodeMap['ident' | 'number'] = Number.isNaN(Number(key))
+			? { ...node, kind: 'ident', symbol: { kind: 'variable', name: key, flags: 0 } }
+			: { ...node, kind: 'number', value: index };
+		return pipeSlot({ ...node, kind: '.', children: [node, field] }, block.members[key]?.type);
+	});
+	const names = keys.length === params.length && params.every(p => p.name && keys.includes(p.name))
+		? keys : namedPipeFields(keys, params);
+	return pipeArgumentNodes(fields, names);
+}
+
 export function bindCallArguments(params: readonly Symbol[], args: readonly Node[]) {
 	if (args.length === params.length && args.every(arg =>
 		arg.kind !== 'propdef' && !isVoidLiteralNode(arg) && (arg.kind !== 'data' || params.length === 1)))
@@ -102,7 +133,8 @@ export function bindCallArguments(params: readonly Symbol[], args: readonly Node
 
 	const first = args[0];
 	const list = args.length === 1 && first?.kind === 'data' && params.length !== 1
-		? dataItems(first) : args;
+		? dataItems(first)
+		: args.length === 1 && first && params.length > 1 ? storedArguments(first, params) ?? args : args;
 	const named = list.some(arg => arg.kind === 'propdef' && !!arg.label);
 	const errors: { message: string; position?: Node }[] = [];
 	const supplied = new Map<number, Node>();
@@ -848,6 +880,11 @@ function sameScalarType(left: Type, right: Type): boolean {
 		left.family === right.family && left.name === right.name && left.size === right.size;
 }
 
+export function integerArmFits(want: Type, got: Type) {
+	return want.kind === 'type' && got.kind === 'type' &&
+		isIntType(want) && isIntType(got) && want.size >= got.size;
+}
+
 function paramsMatch(
 	params: Symbol[] | undefined,
 	argTypes: (Type | undefined)[],
@@ -863,15 +900,7 @@ function paramsMatch(
 		if (canAssign(want, got) || (scalarCopies && sameScalarType(want, got))) continue;
 		// A narrower int arg adopts a wider int arm (`5` picks an `Int64` arm)
 		// — mirrors codegen's dispatch widen, tried only after exact matches.
-		if (
-			widen &&
-			want.kind === 'type' &&
-			got.kind === 'type' &&
-			isIntType(want) &&
-			isIntType(got) &&
-			want.size >= got.size
-		)
-			continue;
+		if (widen && integerArmFits(want, got)) continue;
 		return false;
 	}
 	return true;
@@ -1525,12 +1554,31 @@ export function createSemanticContext(
 	function selectCallFunction(fn: SymbolMap['function'], args: Node | undefined, resolve: (node: Node) => Type = resolver, select: typeof selectOverload = selectOverload): SymbolMap['function'] | undefined {
 		if (!fn.overloads) return fn;
 		const raw = argumentNodes(args);
-		if (raw.every(arg => arg.kind !== 'propdef' && arg.kind !== 'data' && !isVoidLiteralNode(arg)))
-			return select([fn, ...fn.overloads], raw.map(resolve));
-		const candidates = [fn, ...fn.overloads].filter(candidate =>
-			!bindCallArguments(candidate.parameters ?? [], argumentNodes(args)).errors.length);
-		return select(candidates, callArgumentTypes(fn, args, resolve), undefined,
-			candidate => callArgumentTypes(candidate, args, resolve));
+		const arms = [fn, ...fn.overloads];
+		if (raw.every(arg => arg.kind !== 'propdef' && arg.kind !== 'data' && !isVoidLiteralNode(arg))) {
+			const direct = select(arms, raw.map(resolve));
+			if (direct || raw.length !== 1 || !storedBlock(raw[0])) return direct;
+		}
+		return selectBoundOverload(arms, args, resolve, select);
+	}
+
+	function selectBoundOverload(arms: SymbolMap['function'][], args: Node | undefined, resolve: (node: Node) => Type, select: typeof selectOverload = selectOverload) {
+		const raw = argumentNodes(args);
+		const block = raw.length === 1 && storedBlock(raw[0]);
+		const intact: SymbolMap['function'][] = [];
+		const candidates = arms.filter(candidate => {
+			const bound = bindCallArguments(candidate.parameters ?? [], raw);
+			if (bound.errors.length) return false;
+			if (block && bound.arguments[0] === raw[0]) intact.push(candidate);
+			return true;
+		});
+		const typesFor = (candidate: SymbolMap['function']) => callArgumentTypes(candidate, args, resolve);
+		if (block) {
+			const match = select(intact, [], undefined, typesFor) ??
+				selectPipeOverload(candidates, block);
+			if (match) return match;
+		}
+		return select(candidates, [], undefined, typesFor);
 	}
 
 	function resolveCallReturn(fn: SymbolMap['function'], argTypes: Type[], select = selectOverload, typeParams?: Type[]) {
@@ -2677,7 +2725,7 @@ export function createSemanticContext(
 		borrowBindingOrigins,
 		borrowLastUses,
 		callArgumentTypes,
-		selectCallFunction,
+		selectCallFunction, selectBoundOverload,
 		resolveCallReturn,
 	};
 }

@@ -30,7 +30,7 @@ import type {
 } from './symbol-table.js';
 
 import { decodeEscapes } from './literals.js';
-import { movedPipeBuffer, collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, dataMemberKeys, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
+import { integerArmFits, movedPipeBuffer, collapsedValue, staticLength, isCopyType, argumentNodes, dataItems, dataMemberKeys, itemValue, bindCallArguments, carriedPipeArguments, createSemanticContext, mergeValueTypes, usesTupleDefaults, type BorrowOrigin } from './semantic.js';
 export { setDivByZero, reduceType, isKnownNonZeroNumber } from './semantic.js';
 
 function requiresOwner(type: Type) {
@@ -641,6 +641,15 @@ export function checker({
 		return (value === BT.Unknown || canAssign(target, value)) && checkBranches(arg);
 	}
 
+	function strictOverloadArguments(fn: SymbolMap['function']) {
+		return fn === stringSlice || (fn.flags & Flags.Intrinsic && fn.name === 'get');
+	}
+
+	function isOverloadedField(node: Node, arg: Node | undefined, chosen: SymbolMap['function']) {
+		return node.kind === 'call' && arg?.kind === '.' && arg.children[0] === node.children[1] &&
+			!!semantic.resolveFunctionType(node.children[0])?.overloads && !strictOverloadArguments(chosen);
+	}
+
 	function checkCallArgs(
 		chosen: SymbolMap['function'],
 		argTypes: Type[],
@@ -670,6 +679,7 @@ export function checker({
 			const typeB = reduceType(parameterType, bindings);
 			const arg = argNodes[i];
 			if (argumentFits(arg, typeA, typeB, resolve)) continue;
+			if (integerArmFits(typeB, typeA) && isOverloadedField(node, arg, chosen)) continue;
 			error(
 				`Argument of type "${typeToStr(
 					typeA,
@@ -3732,7 +3742,7 @@ export function checker({
 			return pipeOverloadError(overloads, stage, input, source) ??
 				(overloads.some(genericRecordParameter) ? 'No matching overload for this pipeline stage' : undefined);
 		}
-		if (match === stringSlice || (match.flags & Flags.Intrinsic && match.name === 'get'))
+		if (strictOverloadArguments(match))
 			return checkPipeArguments(match, stage, input, source, resolve);
 		if (usesTupleDefaults(input, match.parameters))
 			return checkPipeArguments(match, stage, input, source, resolve, true);

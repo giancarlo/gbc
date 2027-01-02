@@ -8200,6 +8200,40 @@ main { a = Buffer<Int32>(1); b = Buffer<Int32>(2); choose(right = b, left = a) >
 		}
 	});
 
+	s.test('stored data blocks bind like literals and bare pipes', (a: TestApi) => {
+		const program = Program();
+		const use = 'use = (a: Int32, b: Int32) { a + b >> out };';
+		for (const [fields, message] of [
+			['a = 1', 'missing argument for parameter "b"'],
+			['a = 1, b = true', 'not assignable'],
+		] as const) {
+			const bad = program.compile(`${use} main { o = [${fields}]; use(o) }`);
+			a.assert(bad.errors.some(e => e.message.includes(message)));
+			a.equal(bad.bytes, undefined);
+		}
+		const result = program.compile(`${use}
+			sub = (a: Int32, b: Int32): Int32 { a - b };
+			read = (r: [a: Int32, b: Int32]): Int32 { r.b };
+			type Box<T> = [x: T, y: Int32];
+			unbox = <T>(b: Box<T>, n: Int32 = 0): T { b.x };
+			nested = <T>(r: [b: Box<T>, z: Int32], n: Int32 = 0): T { r.b.x };
+			offset = (r: [a: Int32, b: Int32], n: Int32 = 6): Int32 { r.a + n };
+			pick = (a: Int32, b: Int32): Int32 { a + b } | (r: [a: Int32, b: Int32]): Int32 { r.a };
+			main {
+				o = [a = 1, b = 2]; use([a = 1, b = 2]); use(o); o >> use;
+				read(o) >> out; pick(o) >> out; offset(o) >> out;
+				box: Box<Int32> = [x = 9, y = 2]; unbox(box) >> out;
+				wrapped = [b = box, z = 3]; nested(wrapped) >> out;
+				r = [b = 2, a = 5]; sub([b = 2, a = 5]) >> out; sub(r) >> out; r >> sub >> out;
+				t = [7, 3]; sub([7, 3]) >> out; sub(t) >> out; t >> sub >> out; pick(t) >> out
+			}`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['3', '3', '3', '2', '1', '7', '9', '9', '3', '3', '3', '4', '4', '4', '10']);
+	});
+
 	s.test('bare pipe stages check record field types and allow retry', (a: TestApi) => {
 		const program = Program();
 		const f = 'f = (x: Int32, y: Int32): Int32 { x - y };';
@@ -8384,6 +8418,56 @@ main { [5,2] >> f >> out; v = [5,2]; v >> f >> out; make() >> f >> out; [5,2,4] 
 				a.equal(bad.ir, undefined);
 			}
 		}
+	});
+
+	s.test('stored projections check reordered typed initializers by label', (a: TestApi) => {
+		const program = Program();
+		const source = (fields: string) => `type Range = [s:String,start:Int32,end:Int32];
+main { r:Range = [s='abc',${fields}]; slice(r) >> out }`;
+		const bad = program.compile(source('end=1,start=2'));
+		a.equalValues(bad.errors.map(e => e.message), ['slice start must not exceed end']);
+		a.equal(bad.bytes, undefined);
+		const result = program.compile(source('end=2,start=1'));
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['b']);
+	});
+
+	s.test('stored record constructors prefer an intact argument over spreading', (a: TestApi) => {
+		for (const extra of ['', ', n:Int32=0']) {
+			const result = Program().compile(`extend Int32 (a:Int32,b:Int32):Int32 { a + b };
+extend Int32 (r:[a:Int32,b:Int32]${extra}):Int32 { 42 };
+main { o = [a=1,b=2]; Int32(o) >> out; t = [5,2]; Int32(t) >> out }`);
+			a.equalValues(result.errors, []);
+			a.assert(result.bytes);
+			const output: string[] = [];
+			a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+			a.equalValues(output, ['42', '7']);
+		}
+	});
+
+	s.test('intact record constructors retain declaration order with defaults', (a: TestApi) => {
+		const result = Program().compile(`extend Int32 (r:[a:Int32,b:Int32], n:Int32=0):Int32 { 42 };
+extend Int32 (r:[a:Int32,b:Int32]):Int32 { 7 };
+main { o = [a=1,b=2]; Int32(o) >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['42']);
+	});
+
+	s.test('stored tuple calls preserve unary arms and prefer exact arity over defaults', (a: TestApi) => {
+		const result = Program().compile(`f = (a: Int32, b: Int32): Int32 { a + b } | (r): Int32 { 42 };
+g = (x: Int32, y: Int32, z: Int32 = 8): Int32 { z } | (x: Int64, y: Int32): Int32 { y };
+main { v = [5,2]; f(v) >> out; v >> f >> out; g(v) >> out; v >> g >> out }`);
+		a.equalValues(result.errors, []);
+		a.assert(result.bytes);
+		const output: string[] = [];
+		a.equal(runWasm(result.bytes, value => output.push(value)).exitCode, 0);
+		a.equalValues(output, ['42', '42', '2', '2']);
 	});
 
 	s.test('overloaded tuple pipes prefer unary and exact arms to trailing defaults', (a: TestApi) => {
@@ -9980,6 +10064,7 @@ main {
 			compileError({ src: `export read = (s:String,i:Int32) { ${read} >> out }`, expected });
 		compileError({ src: "main { 'é' >> { get($,2) >> out } }", expected: 'byte length 2' });
 		compileError({ src: "main { 1 >> { ['é',2] >> get >> out } }", expected: 'byte length 2' });
+		compileError({ src: "main { pair = ['é',Uint8(0)]; get(pair) >> out }", expected: 'parameter of type "Int32"' });
 		compileError({ src: "main { pair = ['é',2]; pair >> get >> out }", expected: 'byte length 2' });
 		compileError({ src: "main { pair = [text='é',offset=2]; pair >> get >> out }", expected: 'byte length 2' });
 		compileError({ src: "export f = (s:'é'):Uint8 { get(s,2) }", expected: 'byte length 2' });

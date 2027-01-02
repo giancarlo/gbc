@@ -37,7 +37,7 @@ type ResolutionContext = Pick<ReturnType<typeof createSemanticContext>,
 	| 'scalarCtorType' | 'bufferCtorType' | 'resolveMemberType'
 	| 'numericValueType' | 'resolveCallReturn' | 'callArgumentTypes'
 	| 'pipeOwnerSources' | 'pipeArgumentTypes' | 'selectPipeOverload' | 'threadCall' | 'fallbackResultType'
-	| 'callTypeBindings' | 'functionTypeParameters' | 'resolver' | 'selectCallFunction' | 'returnedArguments' | 'borrowOrigins' | 'borrowBindingOrigins' | 'borrowLastUses'
+	| 'callTypeBindings' | 'functionTypeParameters' | 'resolver' | 'selectCallFunction' | 'selectBoundOverload' | 'returnedArguments' | 'borrowOrigins' | 'borrowBindingOrigins' | 'borrowLastUses'
 >;
 
 export interface ExpressionContext {

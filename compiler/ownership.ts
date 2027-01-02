@@ -9,7 +9,7 @@ import type { OwnershipMode, ResolvedType, Symbol, SymbolMap, Type } from './sym
 
 type EmissionType = Extract<ResolvedType, { family: 'emission' }>;
 
-type ConstructorResolution = Pick<ReturnType<typeof createSemanticContext>, 'selectOverload' | 'callArgumentTypes' | 'sameType' | 'reduceType' | 'functionTypeParameters'>;
+type ConstructorResolution = Pick<ReturnType<typeof createSemanticContext>, 'selectBoundOverload' | 'sameType' | 'reduceType' | 'functionTypeParameters'>;
 
 interface OwnershipResolution {
 	constructors: ReturnType<typeof createCtorLookup>;
@@ -674,11 +674,7 @@ export function createCtorLookup(root: Node) {
 			return [{ node, symbol: { ...symbol, constructorBindings: bindings, returnType: target } }];
 		});
 		if (!arms?.length) return;
-		const raw = argListFromCall(args);
-		const candidates = arms.map(arm => arm.symbol).filter(fn =>
-			!bindCallArguments(fn.parameters ?? [], raw).errors.length);
-		const chosen = semantic.selectOverload(candidates, [], undefined,
-			fn => semantic.callArgumentTypes(fn, args, resolve));
+		const chosen = semantic.selectBoundOverload(arms.map(arm => arm.symbol), args, resolve);
 		return arms.find(arm => arm.symbol === chosen);
 	}
 

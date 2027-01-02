@@ -272,6 +272,8 @@ export function numericResultType(lt: Type, rt: Type): Type | undefined {
 	return undefined;
 }
 
+type TypeParameterNames = Pick<ReadonlySet<string>, 'has'>;
+
 // Unify a (possibly generic) parameter type against a concrete argument type,
 // recording type-param → concrete-type bindings in `out`. Used by both the
 // checker (constraint checking) and the WASM backend (monomorphization), so the
@@ -279,7 +281,7 @@ export function numericResultType(lt: Type, rt: Type): Type | undefined {
 function unifyFunctionTypeParam(
 	paramType: Type | undefined,
 	argType: Type | undefined,
-	names: Set<string>,
+	names: TypeParameterNames,
 	out: Map<string, Type>,
 ): boolean {
 	if (paramType?.kind !== 'function' || argType?.kind !== 'function')
@@ -305,7 +307,7 @@ function unifyFunctionTypeParam(
 function bindNamedTypeParam(
 	paramType: Type,
 	argType: Type,
-	names: Set<string>,
+	names: TypeParameterNames,
 	out: Map<string, Type>,
 ): boolean {
 	if (!(
@@ -323,7 +325,7 @@ function bindNamedTypeParam(
 function unifyElementTypeParam(
 	paramType: Type,
 	argType: Type,
-	names: Set<string>,
+	names: TypeParameterNames,
 	out: Map<string, Type>,
 ): boolean {
 	if (!(
@@ -340,7 +342,7 @@ function unifyElementTypeParam(
 export function unifyTypeParam(
 	paramType: Type | undefined,
 	argType: Type | undefined,
-	names: Set<string>,
+	names: TypeParameterNames,
 	out: Map<string, Type>,
 ): void {
 	if (!paramType || !argType) return;
@@ -375,7 +377,7 @@ export function unifyTypeParam(
 function unifyRecordTypeParam(
 	paramType: Extract<ResolvedType, { family: 'data' }>,
 	argType: Extract<ResolvedType, { family: 'data' }>,
-	names: Set<string>,
+	names: TypeParameterNames,
 	out: Map<string, Type>,
 ) {
 	const pattern = paramType.generic;
