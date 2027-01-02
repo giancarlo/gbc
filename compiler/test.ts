@@ -13637,7 +13637,134 @@ main {
 		a.equalValues(output, ['0']);
 	});
 
-	h('SIMD vectors', ({ compileError, runtimeTrap }) => {
+	s.test('lowers byte equality masks to SIMD', (a: TestApi) => {
+		const source = `match = (b: Buffer<Uint8>, i: Int32, byte: Uint8): Uint32 {
+	equalMask(Vector<Uint8>(b, i), Vector<Uint8>(byte))
+};
+main { b = Buffer<Uint8>(17); match(b, 1, 255) >> out }`;
+		const { bytes } = Program().compile(source);
+		a.assert(bytes);
+		for (const opcode of [0x0f, 0x23, 0x64])
+			a.ok(bytes.some((byte, i) => byte === 0xfd && bytes[i + 1] === opcode));
+		for (const target of ['llvm', 'llvm-wasm'] as const) {
+			const { ir } = Program().compile(source, { target });
+			a.assert(ir);
+			a.ok(ir.includes('icmp eq <16 x i8>'));
+			a.ok(ir.includes('bitcast <16 x i1>'));
+		}
+	});
+
+	h('SIMD vectors', ({ compileError, runtimeTrap, testBlock }) => {
+		testBlock({
+			p: 'equalMask sets bit i for equal Uint8 lanes starting at byte offset zero.',
+			src: `#test {
+	b = Buffer<Uint8>(16);
+	set(b, 0, Uint8(255)); set(b, 15, Uint8(255));
+	v = Vector<Uint8>(b, 0);
+	equal(mask(b, 255), Uint32(32769));
+	equal(equalMask(v, v), Uint32(65535));
+	equal(mask(b, 1), Uint32(0))
+}
+export mask = (b: Buffer<Uint8>, byte: Uint8): Uint32 { equalMask(Vector<Uint8>(b, 0), Vector<Uint8>(byte)) }`,
+			out: [],
+		});
+		for (const [expr, expected] of [
+			['Vector<Uint8>(true ? Uint8(1) : Float32(1))', 'splat requires a Uint8 scalar'],
+			['Vector<Uint8>(b, true ? 0 : Int64(1))', 'index must be an Int32'],
+			['Vector<Uint8>(256)', 'splat requires a Uint8 scalar'],
+			['Vector<Uint8>(Float32(1))', 'splat requires a Uint8 scalar'],
+			['Vector<Uint8>(Buffer<Int32>(16), 0)', 'load requires Buffer<Uint8>'],
+			['Vector<Uint8>(b, Int64(0))', 'Vector load index must be an Int32'],
+			['Vector<Uint8>(b, -1)', 'index must be non-negative'],
+			['Vector<Uint8>(b, length(b) - 15)', 'requires 16 bytes'],
+			['Vector<Uint8>(Buffer<Uint8>(15), 0)', 'requires 16 bytes'],
+			['Vector<Float32>(1)', 'not assignable'],
+			['v + v', 'cannot be applied'],
+		] as const) compileError({
+			src: `main { b = Buffer<Uint8>(16); v = Vector<Uint8>(b, 0); equalMask(${expr}, v) >> out }`,
+			expected,
+		});
+		compileError({
+			src: `f = (flag: Bool): Uint32 {
+	a = [v = Vector<Uint8>(1), n = 0];
+	b = [x = Float32(1), n = 0];
+	r = flag ? a : b;
+	next equalMask(r.v, Vector<Uint8>(1))
+};
+main { f(false) >> out }`,
+			expected: 'not assignable',
+		});
+		compileError({
+			src: `f = (flag: Bool, other: Bool): Uint32 {
+	r = flag ? [x = Uint8(1), y = Uint8(1)] : [x = Uint8(1), y = Float32(1)];
+	next equalMask(Vector<Uint8>(other ? r.x : r.y), Vector<Uint8>(1))
+};
+main { f(false, false) >> out }`,
+			expected: 'splat requires a Uint8 scalar',
+		});
+		compileError({
+			src: `f = (flag: Bool): Uint32 {
+ r = flag ? [x = Uint8(1), n = 0] : [x = (flag ? Uint8(1) : Float32(1)), n = 0];
+ next equalMask(Vector<Uint8>(r.x), Vector<Uint8>(1))
+};
+main { f(false) >> out }`,
+			expected: 'splat requires a Uint8 scalar',
+		});
+		compileError({
+			src: `f = (flag: Bool): Uint32 {
+ r = flag ? [x = Uint8(1), n = 0] : [x = Float32(1), n = 0];
+ next equalMask(Vector<Uint8>(r.x), Vector<Uint8>(1))
+};
+main { f(false) >> out }`,
+			expected: 'splat requires a Uint8 scalar',
+		});
+		compileError({
+			src: `type Box<T> = [v:T,n:Int32];
+f = (flag: Bool): Uint32 {
+ a: Box<Vector<Uint8> > = [v = Vector<Uint8>(1), n = 0];
+ b: Box<Vector<Float32> > = [v = Vector<Float32>(1), n = 0];
+ r = flag ? a : b;
+ next equalMask(r.v, Vector<Uint8>(1))
+};
+main { f(false) >> out }`,
+			expected: 'not assignable',
+		});
+		compileError({
+			src: `f = (flag: Bool): Uint32 {
+	r = flag ? [v = Vector<Uint8>(1), n = 0] : [v = Vector<Float32>(1), n = 0];
+	next equalMask(r.v, Vector<Uint8>(1))
+};
+main { f(false) >> out }`,
+			expected: 'not assignable',
+		});
+		compileError({
+			src: 'f = (flag: Bool): Uint32 { equalMask(flag ? Vector<Uint8>(1) : Vector<Float32>(1), Vector<Uint8>(1)) }; main { f(false) >> out }',
+			expected: 'not assignable',
+		});
+		compileError({
+			src: 'f = (b: Buffer<Uint8>): Vector<Uint8> { Vector<Uint8>(b, length(b) + 1) }; main { b = Buffer<Uint8>(16); equalMask(f(b), f(b)) >> out }',
+			expected: 'requires 16 bytes',
+		});
+		compileError({
+			src: 'f = (b: Buffer<Uint8>): Void { simd.store(b, 1 + length(b), Vector<Uint8>(1)) }; main { b = Buffer<Uint8>(16); f(b) }',
+			expected: 'requires 16 bytes',
+		});
+		compileError({
+			src: 'f = (b: Buffer<Uint8>): Vector<Uint8> { Vector<Uint8>(b, length(b) - 15) }; main { b = Buffer<Uint8>(16); equalMask(f(b), f(b)) >> out }',
+			expected: 'requires 16 bytes',
+		});
+		compileError({
+			src: 'main { b = Buffer<Uint8>(16); simd.store(b, 1, Vector<Uint8>(1)) }',
+			expected: 'requires 16 bytes',
+		});
+		compileError({
+			src: 'main { simd.sum(Vector<Uint8>(1)) >> out }',
+			expected: 'not assignable',
+		});
+		compileError({
+			src: 'f = <T>(x: T): Uint32 { equalMask(x, x) }; main { f(1) >> out }',
+			expected: 'not assignable',
+		});
 		compileError({
 			src: `main { Vector<Int32>(1) }`,
 			expected: 'does not satisfy Vector element constraint',

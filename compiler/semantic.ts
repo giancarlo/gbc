@@ -1,3 +1,4 @@
+import { typeKey } from './specialization.js';
 import { astDispatchArms, inlinePipeOrder, text, type NumericOperationFacts } from '@cxl/gbc.sdk';
 
 import { childNodes } from './node.js';
@@ -307,7 +308,7 @@ function typeToStr(type?: Type): string {
 		return `{ ${elements.join(', ')} }`;
 	}
 	if (type?.kind === 'type' && type.family === 'union')
-		return type.members.map(m => m.name).join(' | ');
+		return type.members.map(memberName).join(' | ');
 	if (type?.kind === 'type' && type.family === 'buffer')
 		return `${type.name}<${typeToStr(type.elem)}>`;
 	if (type?.kind === 'type' && type.family === 'vector')
@@ -977,7 +978,7 @@ export function canAssign(to: Type, a: Type): boolean {
 			compatibleElements(to.elem, a.elem)
 		);
 	if (to.family === 'vector' && a.family === 'vector')
-		return canAssign(to.elem, a.elem);
+		return sameType(to.elem, a.elem);
 	return canAssignData(to, a);
 }
 
@@ -1003,6 +1004,7 @@ function isVectorArithmetic(
 	return (
 		isVectorType(left) &&
 		isVectorType(right) &&
+		sameType(left.elem, BT.Float32) &&
 		sameType(left, right) &&
 		(kind === '+' || kind === '-' || kind === '*' || kind === '/')
 	);
@@ -1156,6 +1158,12 @@ function unusedValueMessage(type: Type): string {
 		: 'value is not consumed: emit it with `next`, bind it, or pipe it to a consumer';
 }
 
+export function memberName(type: Type) {
+	if (type.kind === 'type' && (type.family === 'buffer' || type.family === 'data' && type.generic) &&
+		containsVector(type)) return typeKey(type);
+	return isVectorType(type) ? typeToStr(type) : type.name ?? '';
+}
+
 /**
  * Collapse a list of types into a single type. Identical types reduce to
  * one; otherwise builds a `union` type whose `size` is the largest member.
@@ -1170,7 +1178,8 @@ function unionOf(types: Type[], preferFirst = false): Type {
 			for (const member of type.members) add(member);
 			return;
 		}
-		if (!preferFirst || !seen.has(type.name)) seen.set(type.name, type);
+		const key = memberName(type);
+		if (!preferFirst || !seen.has(key)) seen.set(key, type);
 	};
 	for (const type of types) add(type);
 	const members = Array.from(seen.values());
@@ -1181,7 +1190,7 @@ function unionOf(types: Type[], preferFirst = false): Type {
 	const names: string[] = [];
 	for (const m of members) {
 		if (m.size > maxSize) maxSize = m.size;
-		names.push(m.name);
+		names.push(memberName(m));
 	}
 	return {
 		kind: 'type',
@@ -1193,6 +1202,16 @@ function unionOf(types: Type[], preferFirst = false): Type {
 	};
 }
 
+function containsVector(type: Type) {
+	return isVectorType(type) || (type.kind === 'type' &&
+		(type.family === 'data' || type.family === 'union' || type.family === 'buffer') &&
+		someType(type, isVectorType));
+}
+
+function needsValueMerge(left: Type, right: Type) {
+	return hasHandle(left) || hasHandle(right) || containsVector(left) || containsVector(right);
+}
+
 export function conditionalType(node: NodeMap['?'], resolve: (node: Node) => Type): Type {
 	const [, yes, no] = node.children;
 	if (yes.kind === 'break' || yes.kind === 'done') return no ? resolve(no) : BT.Void;
@@ -1200,19 +1219,20 @@ export function conditionalType(node: NodeMap['?'], resolve: (node: Node) => Typ
 	if (!no || no.kind === 'break' || no.kind === 'done') return left;
 	const right = resolve(no);
 	if (right === BT.Unknown) return BT.Unknown;
-	return hasHandle(left) || hasHandle(right) ? mergeValueTypes(left, right) : left;
+	return needsValueMerge(left, right) ? mergeValueTypes(left, right) : left;
 }
 
 export function mergeValueTypes(left: Type, right: Type): Type {
 	if (left.kind !== 'type' || right.kind !== 'type') return left;
 	if (left === right) return left;
-	if (left.name !== right.name || left.family !== right.family) return unionOf([left, right], true);
+	if (memberName(left) !== memberName(right) || left.family !== right.family) return unionOf([left, right], true);
 	if (left.family !== 'data' || right.family !== 'data' || left.name !== '__data' ||
-		(!hasHandle(left) && !hasHandle(right)) || canAssign(left, right)) return left;
+		!needsValueMerge(left, right) || canAssign(left, right)) return left;
 	const members = { ...left.members };
 	for (const [key, field] of Object.entries(members)) {
 		const other = right.members[key]?.type;
-		if (field.kind === 'variable' && field.type && other)
+		if (!other && field.type && containsVector(field.type)) delete members[key];
+		else if (field.kind === 'variable' && field.type && other)
 			members[key] = { ...field, type: mergeValueTypes(field.type, other) };
 	}
 	return { ...left, members };

@@ -416,12 +416,16 @@ export function checker({
 			const size = constantLength(buffer, ctor);
 			if (size !== undefined) return { minimum: size, limit: size };
 		}
+		return bufferBounds(buffer, ctor, node.end, measure.op === 'capacity', seen);
+	}
+
+	function bufferBounds(buffer: Node, ctor: Node | undefined, at: number, capacity: boolean, seen = new Set<Node>()) {
 		const dynamic = { minimum: 0, limit: maxInt32 };
 		if (ctor?.kind !== 'call' || ctor.children[0].kind !== 'typeident') return dynamic;
 		const target = resolveType(ctor.children[0]);
 		if (target?.kind !== 'type' || target.family !== 'buffer') return dynamic;
 		const size = indexBounds(ctor.children[1], new Set(seen)) ?? dynamic;
-		const bounds = measure.op === 'capacity' || !target.components?.length ? size : arrayBounds(buffer, node.end);
+		const bounds = capacity || !target.components?.length ? size : arrayBounds(buffer, at);
 		return { minimum: Math.max(0, bounds.minimum), limit: Math.min(bounds.limit, size.limit, dynamic.limit) };
 	}
 
@@ -664,6 +668,8 @@ export function checker({
 			return;
 		}
 		argTypes.forEach((_, i) => recordGrowth(chosen, argNodes[i], i, argNodes[1], node));
+		if (chosen.flags & Flags.Intrinsic && chosen.name === 'simd.store')
+			checkVectorRange(argNodes[0], argNodes[1], argTypes[2], node.end, resolve);
 		if (chosen === stringSlice) checkStringSlice(argNodes[0], argNodes[1], argNodes[2]);
 		if (isStringRead(chosen)) checkStringIndex(argNodes[0], argNodes[1]);
 		if (isUnset(chosen))
@@ -884,11 +890,82 @@ export function checker({
 			return;
 		}
 		if (!isVectorType(type)) return;
-		if (!sameType(type.elem, BT.Float32))
+		if (!sameType(type.elem, BT.Float32) && !sameType(type.elem, BT.Uint8))
 			error(
-				`Type argument "${typeToStr(type.elem)}" does not satisfy Vector element constraint "Float32"`,
+				`Type argument "${typeToStr(type.elem)}" does not satisfy Vector element constraint "Float32 | Uint8"`,
 				node,
 			);
+	}
+
+	function checkVectorRange(buffer: Node | undefined, index: Node | undefined, vector: Type | undefined, at: number, resolve: typeof resolver) {
+		if (!buffer || !index || !isVectorType(vector) || !sameType(vector.elem, BT.Uint8)) return;
+		if (!vectorBranchesFit(buffer, resolve(buffer), resolve))
+			error('Vector<Uint8> requires Buffer<Uint8>', buffer);
+		if (!vectorBranchesFit(index, BT.Int32, resolve))
+			error('Vector index must be an Int32', index);
+		pendingBounds.push(() => checkByteRange(buffer, index, vector.lanes, at));
+	}
+
+	function vectorBranchesFit(input: Node, target: Type, resolve: typeof resolver) {
+		const seen = new Map<Node, Set<string>>();
+		function check(value: Node, path: string): boolean {
+			let valid = true;
+			const source = initializer(value, (owner, suffix) => {
+				if (owner.kind !== '?') return;
+				const projection = suffix + path;
+				const paths = seen.get(owner) ?? new Set<string>();
+				if (paths.has(projection)) return;
+				seen.set(owner, paths.add(projection));
+				valid &&= branchesFit(owner, projection ? BT.Unknown : target, resolve, arm =>
+					(!projection || projectedFieldFits(resolve(arm), projection, target)) && check(arm, projection));
+			});
+			if (!path || source?.kind !== 'data') return valid;
+			const [key, ...rest] = path.slice(1).split('.');
+			const items = dataItems(source);
+			const item = items.find(field => field.kind === 'propdef' && field.symbol.name === key) ?? items[Number(key)];
+			if (item && !check(itemValue(item), rest.length ? '.' + rest.join('.') : '')) return false;
+			return valid;
+		}
+		return check(input, '');
+	}
+
+	function projectedFieldFits(type: Type, path: string, target: Type) {
+		for (const key of path.slice(1).split('.')) {
+			if (type.kind !== 'type' || type.family !== 'data') return false;
+			type = type.members[key]?.type ?? BT.Unknown;
+		}
+		return canAssign(target, type);
+	}
+
+	function checkByteRange(buffer: Node, index: Node, lanes: number, at: number) {
+		const bounds = indexBounds(index);
+		if (bounds && bounds.limit < 0) return error('Vector index must be non-negative', index);
+		const ctor = initializer(buffer);
+		const { limit } = bufferBounds(buffer, ctor, at, false);
+		if (Math.max(0, bounds?.minimum ?? 0) > limit - lanes ||
+			shortVectorTail(buffer, ctor, index, lanes, at))
+			error(`Vector<Uint8> requires ${lanes} bytes starting at the index`, index);
+	}
+
+	function shortVectorTail(buffer: Node, ctor: Node | undefined, index: Node, lanes: number, at: number) {
+		const source = initializer(index) ?? index;
+		const size = ctor?.kind === 'call' && ctor.children[0].kind === 'typeident' ? ctor.children[1] : undefined;
+		const end = (value: Node) => isSlotLimit(buffer, value, at) || (size && samePath(size, value));
+		if (end(index)) return true;
+		if (source.kind !== '-' && source.kind !== '+') return false;
+		const [left, right] = source.children;
+		const offset = end(left) ? right : source.kind === '+' && end(right) ? left : undefined;
+		const bounds = indexBounds(offset);
+		return bounds && (source.kind === '+' ? bounds.minimum > -lanes : bounds.limit < lanes);
+	}
+
+	function checkVectorSplat(elem: Type, actual: Type, argument: Node, resolve: typeof resolver) {
+		if (isTypeParam(actual)) return;
+		if (sameType(elem, BT.Uint8)) {
+			if ((!sameType(actual, BT.Uint8) && !literalFits(argument, BT.Uint8)) || !vectorBranchesFit(argument, BT.Uint8, resolve))
+				error('Vector<Uint8> splat requires a Uint8 scalar', argument);
+		} else if (!isNumericType(actual))
+			error(`Vector<${typeToStr(elem)}> splat requires a numeric scalar`, argument);
 	}
 
 	function checkVectorCtorArg(
@@ -903,11 +980,7 @@ export function checker({
 			const argument = args[0];
 			const actual = argument ? resolve(argument) : BT.Unknown;
 			if (template && hasUnresolvedType(actual)) return;
-			if (!isTypeParam(actual) && !isNumericType(actual))
-				error(
-					`Vector<${typeToStr(target.elem)}> splat requires a numeric scalar`,
-					argument ?? node,
-				);
+			checkVectorSplat(target.elem, actual, argument ?? node, resolve);
 			return;
 		}
 		if (args.length === 2) {
@@ -924,6 +997,7 @@ export function checker({
 					`Vector<${typeToStr(target.elem)}> load requires Buffer<${typeToStr(target.elem)}>`,
 					buffer ?? node,
 				);
+			else checkVectorRange(buffer, index, target, node.end, resolve);
 			return;
 		}
 		error(
@@ -1049,7 +1123,7 @@ export function checker({
 	}
 
 	function requiresSpecialization(fn: SymbolMap['function']) {
-		return genericFunction(fn) || isUnset(fn);
+		return genericFunction(fn) || isUnset(fn) || !!fn.parameters?.some(param => isVectorType(param.type));
 	}
 
 	function skipOrdinaryCall(fn: SymbolMap['function'], intrinsic: boolean, resolve: typeof resolver) {

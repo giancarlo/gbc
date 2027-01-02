@@ -8,6 +8,7 @@ import {
 	dispatchArms,
 	dispatchArgType,
 	literalType,
+	memberName,
 	mergeValueTypes,
 	numericOperation,
 	numericOperands,
@@ -256,6 +257,9 @@ const OP_F64_NEG = 0x9a;
 const OP_SIMD_PREFIX = 0xfd;
 const SIMD_V128_LOAD = 0x00;
 const SIMD_V128_STORE = 0x0b;
+const SIMD_I8X16_SPLAT = 0x0f;
+const SIMD_I8X16_EQ = 0x23;
+const SIMD_I8X16_BITMASK = 0x64;
 const SIMD_F32X4_SPLAT = 0x13;
 const SIMD_F32X4_EXTRACT_LANE = 0x1f;
 const SIMD_F32X4_ADD = 0xe4;
@@ -1362,11 +1366,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	}
 	function memberTag(t: Type): number {
 		if (t.kind !== 'type') return 0;
-		return memberTagByKey(t.family + '#' + t.name);
+		return memberTagByKey(memberKey(t));
 	}
 
 	function memberKey(t: Type): string {
-		return t.kind === 'type' ? t.family + '#' + t.name : '#';
+		return t.kind === 'type' ? t.family + '#' + memberName(t) : '#';
 	}
 	function resolveUnionMember(union: Type, have: Type): Type {
 		if (
@@ -1378,7 +1382,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				if (
 					m.kind === 'type' &&
 					m.family === have.family &&
-					m.name === have.name
+					memberName(m) === memberName(have)
 				)
 					return m;
 			for (const m of union.members)
@@ -3290,6 +3294,12 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 	): Type {
 		const foundation = compileFloatFoundation(name, args, fn);
 		if (foundation) return foundation;
+		if (name === 'equalMask') {
+			for (const arg of bufArgList(args)) compileExpr(arg, fn);
+			emitSimdOpcode(SIMD_I8X16_EQ, fn.body);
+			emitSimdOpcode(SIMD_I8X16_BITMASK, fn.body);
+			return BaseTypes.Uint32;
+		}
 		if (name === 'simd.sum') return compileVectorSum(args, fn);
 		if (name === 'simd.store') return compileVectorStore(args, fn);
 		switch (name) {
@@ -4154,8 +4164,11 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			const value = values[0];
 			if (!value) throw new Error('Vector splat requires a scalar');
 			const actual = compileExpr(value, fn);
-			coerceToFloat(actual, fn, BaseTypes.Float32);
-			emitSimdOpcode(SIMD_F32X4_SPLAT, fn.body);
+			if (target.lanes === 16) emitSimdOpcode(SIMD_I8X16_SPLAT, fn.body);
+			else {
+				coerceToFloat(actual, fn, BaseTypes.Float32);
+				emitSimdOpcode(SIMD_F32X4_SPLAT, fn.body);
+			}
 			return target;
 		}
 		const buffer = values[0];
@@ -4164,7 +4177,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 			throw new Error('Vector load requires a buffer and index');
 		compileVectorAddress(buffer, index, target, fn);
 		emitSimdOpcode(SIMD_V128_LOAD, fn.body);
-		uleb128(2, fn.body);
+		uleb128(target.lanes === 16 ? 0 : 2, fn.body);
 		uleb128(0, fn.body);
 		return target;
 	}
@@ -4178,7 +4191,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 		compileVectorAddress(buffer, index, vector, fn);
 		compileExpr(value, fn);
 		emitSimdOpcode(SIMD_V128_STORE, fn.body);
-		uleb128(2, fn.body);
+		uleb128(vector.lanes === 16 ? 0 : 2, fn.body);
 		uleb128(0, fn.body);
 		return BaseTypes.Void;
 	}
@@ -7661,7 +7674,7 @@ export function compileWasm(options: CompileWasmOptions): Uint8Array {
 				composes(inputType, dispatchType) ||
 				(inputType.kind === 'type' &&
 					inputType.family === dispatchType.family &&
-					inputType.name === dispatchType.name);
+					memberName(inputType) === memberName(dispatchType));
 			if (!matches) return;
 			fn.body.push(OP_I32_CONST, 1);
 			return dispatchType;

@@ -547,13 +547,13 @@ export function ProgramSymbolTable() {
 	const transferType = typeParam();
 	const simdType = typeParam();
 	const simdVector = vectorTypeOf(simdType);
+	const bytes = vectorTypeOf(BaseTypes.Uint8);
 	const simdSum: SymbolMap['function'] = {
 		kind: 'function',
 		name: 'simd.sum',
 		flags: Flags.Intrinsic,
-		typeParams: [simdType],
-		parameters: [param('value', simdVector)],
-		returnType: simdType,
+		parameters: [param('value', vectorTypeOf(BaseTypes.Float32))],
+		returnType: BaseTypes.Float32,
 	};
 	const simdStore: SymbolMap['function'] = {
 		kind: 'function',
@@ -691,6 +691,13 @@ export function ProgramSymbolTable() {
 			returnType: bufferTypeOf(transferType),
 			returnOwnership: 'own',
 			returnBorrowOrigins: [1],
+		},
+		equalMask: {
+			kind: 'function',
+			name: 'equalMask',
+			flags: Flags.Intrinsic,
+			parameters: [param('left', bytes), param('right', bytes)],
+			returnType: BaseTypes.Uint32,
 		},
 		simd: {
 			kind: 'variable',

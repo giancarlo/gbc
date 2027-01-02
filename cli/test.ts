@@ -3353,6 +3353,31 @@ function resourceSlotTests(s: TestApi, hasLinker: boolean) {
 		});
 	}
 
+	slotCase('vector union dispatch distinguishes lane types', `
+show = (v: Vector<Float32> | Vector<Uint8>): Void {
+	v >> Vector<Float32> { simd.sum($) >> out } | Vector<Uint8> { equalMask($, Vector<Uint8>(255)) >> out }
+};
+main { show(Vector<Uint8>(255)); show(Vector<Float32>(1)) }`, '655354');
+
+	slotCase('byte equality masks preserve lane order across backends', `match = (b: Buffer<Uint8>, i: Int32, byte: Uint8): Uint32 {
+	Vector<Uint8>(b, i) >> { equalMask($, Vector<Uint8>(byte)) }
+};
+identity = <T>(value: T): T { value };
+main {
+	b = Buffer<Uint8>(17);
+	simd.store(b, 1, identity(Vector<Uint8>(255)));
+	match(b, 1, 255) >> out;
+	match(b, 1, 0) >> out;
+	set(b, 1, Uint8(128)); set(b, 6, Uint8(128)); set(b, 16, Uint8(128));
+	match(b, 1, 128) >> out;
+	match(b, 0, 128) >> out
+}`, '6553503280166');
+
+	for (const i of [-1, 2, 2147483647])
+		slotCase(`byte vector load traps at dynamic index ${i}`, `
+			read = (b: Buffer<Uint8>, i: Int32): Uint32 { equalMask(Vector<Uint8>(b,i), Vector<Uint8>(0)) };
+			main { b = Buffer<Uint8>(17); read(b,${i}) >> out }`);
+
 	slotCase('String get preserves positional binding for carried records', `
 		main {
 			b = Buffer<Int32>(1); set(b,0,65);

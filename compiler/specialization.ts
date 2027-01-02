@@ -27,26 +27,26 @@ export function createSpecializationEnvironment(
 	};
 }
 
-export function createSpecializationKey() {
-	function typeKey(t: Type): string {
-		if (t.kind !== 'type') return 'fn';
-		if (t.family === 'data' && t.generic)
-			return t.name + '<' + t.generic.args.map(typeKey).join(',') + '>';
-		if (t.family === 'data')
-			return (
-				t.name + '[' +
-				Object.keys(t.members)
-					.map(k => `${k}:${typeKey(t.members[k]?.type ?? BaseTypes.Unknown)}`)
-					.join(',') +
-				']'
-			);
-		if (t.family === 'union')
-			return '(' + t.members.map(typeKey).join('|') + ')';
-		if (t.family === 'buffer' || t.family === 'vector')
-			return `${t.name}<${typeKey(t.elem)}>`;
-		return t.name;
-	}
+export function typeKey(t: Type): string {
+	if (t.kind !== 'type') return 'fn';
+	if (t.family === 'data' && t.generic)
+		return t.name + '<' + t.generic.args.map(typeKey).join(',') + '>';
+	if (t.family === 'data')
+		return (
+			t.name + '[' +
+			Object.keys(t.members)
+				.map(k => `${k}:${typeKey(t.members[k]?.type ?? BaseTypes.Unknown)}`)
+				.join(',') +
+			']'
+		);
+	if (t.family === 'union')
+		return '(' + t.members.map(typeKey).join('|') + ')';
+	if (t.family === 'buffer' || t.family === 'vector')
+		return `${t.name}<${typeKey(t.elem)}>`;
+	return t.name;
+}
 
+export function createSpecializationKey() {
 	const key = createKey<GbcSymbol, Type>(typeKey);
 	return (template: NodeMap['fn'], argTypes: Type[], bindings: Map<GbcSymbol, SymbolMap['function']>, constructorBindings?: Map<string, Type>) =>
 		key(template.symbol, constructorBindings ? [...constructorBindings.values(), ...argTypes] : argTypes, bindings);

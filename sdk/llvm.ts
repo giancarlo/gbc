@@ -54,7 +54,19 @@ type Integer = 'i8' | 'u8' | 'i16' | 'u16' | 'i32' | 'u32' | 'i64' | 'u64';
 type Float = 'float' | 'double';
 type Scalar = Integer | Float | 'i1' | 'ptr';
 const float32x4 = '<4 x float>';
-type Representation = Scalar | typeof float32x4 | 'i128';
+const uint8x16 = '<16 x i8>';
+type Vector = typeof float32x4 | typeof uint8x16;
+type Representation = Scalar | Vector | 'i128';
+
+function isVector(type: Representation): type is Vector {
+	return type === float32x4 || type === uint8x16;
+}
+
+function vectorType(elem: CheckedAstType | undefined) {
+	const type = scalar(elem);
+	return type === 'float' ? float32x4 : type === 'u8' ? uint8x16 : undefined;
+}
+
 type Variant = { type: Representation; character?: true; heap?: CheckedAstType };
 type Shape = Variant & { variants?: readonly Variant[] };
 type Value = Shape & { operand: string; tag?: string; slots?: string[] };
@@ -128,8 +140,7 @@ function scalar(type: CheckedAstType | undefined): Scalar | undefined {
 }
 
 function plainVariant(type: CheckedAstType | undefined): Variant | undefined {
-	const plain = type?.family === 'vector' && type.elem?.family === 'float' && type.elem.size === 4
-		? float32x4 : scalar(type);
+	const plain = type?.family === 'vector' ? vectorType(type.elem) : scalar(type);
 	if (plain) return { type: plain, character: type?.family === 'char' ? true : undefined, heap: plain === 'ptr' ? type : undefined };
 }
 
@@ -146,7 +157,7 @@ function abiShape(type: CheckedAstType | undefined): Shape | undefined {
 		variants.set(variantKey(value), value);
 	}
 	if (variants.size > 1) return {
-		type: variants.has(float32x4) ? 'i128' : 'u64', variants: [...variants.values()],
+		type: variants.has(float32x4) || variants.has(uint8x16) ? 'i128' : 'u64', variants: [...variants.values()],
 	};
 	return variants.values().next().value;
 }
@@ -180,12 +191,12 @@ function isUnsigned(type: Representation): boolean {
 }
 
 function irType(type: Representation) {
-	if (type === 'i1' || type === 'ptr' || type === float32x4 || type === 'i128' || isFloat(type)) return type;
+	if (type === 'i1' || type === 'ptr' || isVector(type) || type === 'i128' || isFloat(type)) return type;
 	return type === 'i64' || type === 'u64' ? 'i64' : 'i32';
 }
 
 function variantBits(type: Exclude<ReturnType<typeof irType>, 'ptr'>) {
-	return type === 'float' ? 'i32' : type === 'double' ? 'i64' : type === float32x4 ? 'i128' : type;
+	return type === 'float' ? 'i32' : type === 'double' ? 'i64' : isVector(type) ? 'i128' : type;
 }
 
 function abiType(shape: Shape): string {
@@ -202,7 +213,7 @@ function memoryType(shape: Shape): string {
 }
 
 function memberAlignment(type: Shape): string {
-	return type.type === float32x4 || type.type === 'i128' ? ', align 8' : '';
+	return isVector(type.type) || type.type === 'i128' ? ', align 8' : '';
 }
 
 function sizeOf(type: string): string {
@@ -487,7 +498,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 			const from = irType(input.type);
 			const to = irType(type);
 			if (from === to) return input.operand;
-			if (from === 'ptr' || to === 'ptr' || from === float32x4 || to === float32x4 ||
+			if (from === 'ptr' || to === 'ptr' || isVector(from) || isVector(to) ||
 			from === 'i128' || to === 'i128') return unsupported(node);
 			if (from === 'i32' && to === 'i64')
 				return cast(input, type, (isUnsigned(input.type) || (explicit && isUnsigned(type))) ? 'zext' : 'sext');
@@ -583,7 +594,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 		}
 
 		function integer(input: Value, node: Node): Integer {
-			if (input.type === 'i1' || input.type === 'ptr' || input.type === float32x4 || input.type === 'i128' ||
+			if (input.type === 'i1' || input.type === 'ptr' || isVector(input.type) || input.type === 'i128' ||
 				isFloat(input.type) || input.tag !== undefined) return unsupported(node);
 			return input.type;
 		}
@@ -740,7 +751,7 @@ export function compileLlvm<Context extends LlvmAstContext>(
 				return value('ptr', `select i1 ${input.operand}, ptr ${yes.operand}, ptr ${no.operand}`);
 			}
 			if (type?.family === 'char' || input.character) return characterString(input);
-			if (input.type === float32x4 || input.type === 'i128') return unsupported(node);
+			if (isVector(input.type) || input.type === 'i128') return unsupported(node);
 			const result = allocate(undefined, 32, 0, 1);
 			const data = payload(result.operand);
 			let count: string;
@@ -1147,36 +1158,54 @@ ${members.join('\n')}
 			return allocate(type, bytes, type.components?.length ? 0 : cap, cap, drop);
 		}
 
-		function vectorAddress(buffer: Value, offset: Value, node: Node): string {
+		function vectorLayout(elem: CheckedAstType | undefined, node: Node): { type: Vector; lane: string; lanes: number; align: number } {
+			const type = vectorType(elem) ?? unsupported(node);
+			return type === uint8x16 ? { type, lane: 'i8', lanes: 16, align: 1 } : { type, lane: 'float', lanes: 4, align: 4 };
+		}
+
+		function vectorAddress(buffer: Value, offset: Value, node: Node) {
+			const layout = vectorLayout(buffer.heap?.elem, node);
 			const pointer = operand(buffer, 'ptr', node);
 			const index = scalarArgument(offset, 'i32', node);
 			const len = length(buffer);
 			const past = register(`icmp ugt i32 ${index}, ${len}`);
 			const remaining = register(`sub i32 ${len}, ${index}`);
-			const short = register(`icmp ult i32 ${remaining}, 4`);
+			const short = register(`icmp ult i32 ${remaining}, ${layout.lanes}`);
 			trapIf(register(`or i1 ${past}, ${short}`));
-			return register(`getelementptr float, ptr ${payload(pointer)}, i32 ${index}`);
+			const address = register(`getelementptr ${layout.lane}, ptr ${payload(pointer)}, i32 ${index}`);
+			return { ...layout, address };
 		}
 
-		function vectorConstructor(arg: Node, node: Node): Value {
+		function vectorConstructor(arg: Node, node: Node, target: CheckedAstType): Value {
 			if (arg.kind === ',') {
 				const [buffer, index] = arg.children;
 				if (!buffer || !index || arg.children.length !== 2) return unsupported(node);
-				const address = vectorAddress(expr(buffer), expr(index), node);
-				return value(float32x4, `load ${float32x4}, ptr ${address}, align 4`);
+				const { address, type, align } = vectorAddress(expr(buffer), expr(index), node);
+				return value(type, `load ${type}, ptr ${address}, align ${align}`);
 			}
-			const lane = scalarArgument(expr(arg), 'float', arg);
-			const first = register(`insertelement ${float32x4} poison, float ${lane}, i32 0`);
-			return value(float32x4, `shufflevector ${float32x4} ${first}, ${float32x4} poison, <4 x i32> zeroinitializer`);
+			const { type, lane, lanes } = vectorLayout(target.elem, node);
+			const input = expr(arg);
+			const scalar = type === uint8x16 ? register(`trunc i32 ${scalarArgument(input, 'u8', arg)} to i8`)
+				: scalarArgument(input, 'float', arg);
+			const first = register(`insertelement ${type} poison, ${lane} ${scalar}, i32 0`);
+			return value(type, `shufflevector ${type} ${first}, ${type} poison, <${lanes} x i32> zeroinitializer`);
 		}
 
 		function vectorStore(args: readonly Value[], node: Node, assigned?: Node): undefined {
 			const [buffer, index, vector] = args;
 			if (!buffer || !index) return unsupported(node);
-			const address = vectorAddress(buffer, index, node);
+			const { address, type, align } = vectorAddress(buffer, index, node);
 			const input = assigned ? expr(assigned) : vector;
 			if (!input) return unsupported(node);
-			instruction(`store ${float32x4} ${operand(input, float32x4, node)}, ptr ${address}, align 4`);
+			instruction(`store ${type} ${operand(input, type, node)}, ptr ${address}, align ${align}`);
+		}
+
+		function equalMask(args: readonly Value[], node: Node) {
+			const [left, right] = args;
+			if (!left || !right) return unsupported(node);
+			const equal = register(`icmp eq ${uint8x16} ${operand(left, uint8x16, node)}, ${operand(right, uint8x16, node)}`);
+			const bits = register(`bitcast <16 x i1> ${equal} to i16`);
+			return value('u32', `zext i16 ${bits} to i32`);
 		}
 
 		function vectorSum(input: Value, node: Node): Value {
@@ -2035,6 +2064,8 @@ ${members.join('\n')}
 				case 'out_buffer':
 					emitOutput(args[0] ?? unsupported(node), node);
 					return;
+				case 'equalMask':
+					return equalMask(args, node);
 				case 'simd.sum':
 					return args[0] ? vectorSum(args[0], node) : unsupported(node);
 				case 'simd.store':
@@ -2048,7 +2079,7 @@ ${members.join('\n')}
 
 		function construct(node: Nodes['call'], arg: Node): Value {
 			const target = facts?.types.get(node);
-			if (target?.family === 'vector') return vectorConstructor(arg, node);
+			if (target?.family === 'vector') return vectorConstructor(arg, node, target);
 			if (arg.kind === ',') return unsupported(node);
 			if (target?.family === 'buffer') return buffer(target, expr(arg), node);
 			if (target?.family === 'string') return asString(expr(arg), arg, facts?.types.get(arg));
@@ -2116,7 +2147,7 @@ ${members.join('\n')}
 
 		function print(input: Value, node: Node): void {
 			const { type, operand } = input;
-			if (input.tag !== undefined || type === float32x4 || type === 'i128') return unsupported(node);
+			if (input.tag !== undefined || isVector(type) || type === 'i128') return unsupported(node);
 			if (target === 'wasm32') runtime.add(wasmOutput);
 			else {
 				runtime.add('declare i64 @write(i32, ptr, i64)');
