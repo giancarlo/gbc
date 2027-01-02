@@ -3680,6 +3680,8 @@ export function checker({
 			if (m.kind === 'type' && m.family === 'void') return false;
 			const expected = fn && genericRecordParameter(fn)
 				? reduceType(accept, callTypeBindings(fn, [m])) : accept;
+			if (source?.kind === '?' && expected.kind === 'type' && expected.family === 'data')
+				return !argumentFits(source, m, expected, resolve);
 			return !covers(expected, m);
 		});
 		if (uncovered)

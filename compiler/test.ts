@@ -679,6 +679,27 @@ main { s = [z = 1, y = 7, x = 42]; forward(s) >> out; s.y >> out }`;
 				a.equalValues(runBorrowedCall(a, src, { debug }), ['1', '42', '7', '7']);
 			}
 		});
+		s.test(`conditional record pipeline inputs check both arms (debug=${debug})`, (a: TestApi) => {
+			for (const generic of [false, true]) {
+				const source = (arms: string, value: string, pipe: boolean) => `type Point=[x:Int32,y:Int32];
+show=(a:Point) { a.y >> out };
+test=${generic ? '<T>(flag:Bool,v:T)' : '(flag:Bool)'} {
+	${pipe ? `(flag ? ${arms}) >> show` : `show(flag ? ${arms})`}
+};
+main { test(true${generic ? ',' + value : ''}); test(false${generic ? ',' + value : ''}) }`;
+				const good = '[x=1,y=2]';
+				const bad = generic ? '[x=1,y=v]' : '[x=1,y=true]';
+				for (const arms of [`${good} : ${bad}`, `${bad} : ${good}`]) {
+					for (const pipe of [false, true]) {
+						const result = Program({ debug }).compile(source(arms, 'true', pipe));
+						a.ok(result.errors.some(e => e.message.includes(pipe ? 'pipe stage does not consume' : 'not assignable')));
+						a.equal(result.bytes, undefined);
+					}
+				}
+				const reordered = `[y=${generic ? 'v' : '7'},x=42]`;
+				a.equalValues(runBorrowedCall(a, source(`${good} : ${reordered}`, '7', true), { debug }), ['2', '7']);
+			}
+		});
 		s.test(`conditional record arguments reject incompatible fields in either arm (debug=${debug})`, (a: TestApi) => {
 			for (const arms of ['[x=8,y=9] : r', 'r : [x=8,y=9]']) {
 				const result = Program({ debug }).compile(`type Point=[x:Int32,y:Int32];
